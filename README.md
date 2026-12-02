@@ -1,6 +1,6 @@
 # PP远程 PPDesk
 
-仓库地址：<https://github.com/prompt2app/ppdesk> · 许可证：[MIT](LICENSE)
+仓库地址：<https://github.com/prompt2app/ppdesk> · 许可证：[AGPL-3.0](LICENSE)
 
 跨平台（macOS / Windows）远程桌面协助工具，使用方式和常见的「设备 ID + 验证码」类远程软件一样：把本机 ID 和验证码告诉伙伴，伙伴输入后就能看到并操作你的电脑。名称、界面和图标都是原创的。
 
@@ -206,4 +206,7 @@ npm run dist:win:zip  # dist/PPDesk-<版本>-win-x64.zip（免安装版，在 Ma
 
 ## 许可
 
-[MIT](LICENSE) © 2026 prompt2app
+[GNU AGPL-3.0-only](LICENSE) © 2026 prompt2app
+
+- 0.1.7 及以前发布的版本仍按当时的 MIT 许可；之后的版本按 AGPL-3.0-only 发布。
+- 修改本项目（包括 `server/` 信令服务器）后通过网络对外提供服务的，按 AGPL 第 13 条需要向使用者提供修改后的对应源码。

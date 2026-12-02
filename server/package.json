@@ -3,7 +3,7 @@
   "version": "0.1.7",
   "description": "PP远程 PPDesk 信令服务器（Node 22 + ws）",
   "main": "index.js",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "private": true,
   "engines": {
     "node": ">=22"

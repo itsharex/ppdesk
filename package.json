@@ -4,7 +4,7 @@
   "version": "0.1.7",
   "description": "PP远程（PPDesk）：跨平台（macOS / Windows）远程桌面协助工具。https://github.com/prompt2app/ppdesk",
   "main": "src/main/main.js",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "homepage": "https://github.com/prompt2app/ppdesk",
   "repository": {
     "type": "git",

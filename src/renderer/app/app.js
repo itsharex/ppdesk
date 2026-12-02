@@ -985,7 +985,7 @@
   }
 
   function aboutDialog() {
-    openModal({ title: '关于', body: aboutHtml(true) + '<p class="modal-text" style="text-align:center;color:#86868b;font-size:12px;margin-top:12px">开源协议 MIT</p>', actions: [{ text: '好的', kind: 'primary' }] });
+    openModal({ title: '关于', body: aboutHtml(true) + '<p class="modal-text" style="text-align:center;color:#86868b;font-size:12px;margin-top:12px">开源协议 AGPL-3.0</p>', actions: [{ text: '好的', kind: 'primary' }] });
   }
 
   function settingsDialog() {
