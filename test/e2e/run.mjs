@@ -346,9 +346,12 @@ async function main() {
   // 记录 viewer 每条通道发出的鼠标移动（鼠标移动应走 input 通道，停下后经 ctrl 补发最后位置）
   await viewer.evaluate(() => {
     window.__e2eMm = { ctrl: 0, input: 0 };
+    window.__e2eSent = []; // 'ctrl:mm' / 'input:mm' / 'ctrl:wh' …（看发送顺序）
     const send0 = RTCDataChannel.prototype.send;
     RTCDataChannel.prototype.send = function (d) {
       if (typeof d === 'string' && d.indexOf('{"t":"mm"') === 0 && this.label in window.__e2eMm) window.__e2eMm[this.label]++;
+      const m = typeof d === 'string' && /^\{"t":"(mm|wh)"/.exec(d);
+      if (m && window.__e2eSent.length < 5000) window.__e2eSent.push(this.label + ':' + m[1]);
       return send0.apply(this, arguments);
     };
   });
@@ -513,6 +516,16 @@ async function main() {
     const mmc = await viewer.evaluate(() => window.__e2eMm);
     assert(mmc.input > 0, '鼠标移动应走 input 通道：' + JSON.stringify(mmc));
     assert(mmc.ctrl > 0, '点击前 / 停下后应经 ctrl 可靠发送位置：' + JSON.stringify(mmc));
+  }
+  {
+    // 移动后马上滚轮：滚轮前位置要经 ctrl 可靠送到（input 通道的移动可能丢，滚轮会滚到别的窗口）
+    await sleep(300);
+    await viewer.evaluate(() => { window.__e2eSent.length = 0; });
+    await viewer.mouse.move(box.x + box.width * 0.4, box.y + box.height * 0.6, { steps: 3 });
+    await viewer.mouse.wheel(0, 120);
+    const seq = await waitFor(() => viewer.evaluate(() => (window.__e2eSent.indexOf('ctrl:wh') >= 0 ? window.__e2eSent.slice() : null)), '滚轮已发出', 3000, 50);
+    const iw = seq.indexOf('ctrl:wh');
+    assert(seq[iw - 1] === 'ctrl:mm', '滚轮前应经 ctrl 补发位置：' + seq.join(','));
   }
   const kdA = evts.find((e) => e.t === 'kd' && e.code === 'KeyA');
   assert(kdA.mapped === 'A', 'KeyA 应映射为 nut-js Key.A');
@@ -868,7 +881,9 @@ for (const fn of cleanups.reverse()) {
 
 // 过滤非应用问题（浏览器内部的 WebRTC 统计弃用提示等不会出现在 error 级别）
 // 「Window move completed without beginning」是 macOS 在测试期间有人拖动/点击测试窗口时打印的系统警告，与应用无关
-const realErrors = errors.filter((e) => !/Autofill\.|Request Autofill|Window move completed without beginning/.test(e));
+// 「SharedImageManager::ProduceOverlay … non-existent mailbox」「Invalid mailbox」是 Chromium GPU 进程在视频画面销毁瞬间偶发的内部日志
+// （会话结束时 video 层已释放、合成器还在用旧帧），5 次里约 1 次，与应用逻辑无关
+const realErrors = errors.filter((e) => !/Autofill\.|Request Autofill|Window move completed without beginning|ProduceOverlay: Trying to Produce a Overlay representation from a non-existent mailbox|skia_output_device_buffer_queue\.cc:\d+\] Invalid mailbox/.test(e));
 if (realErrors.length) {
   console.log('\n收集到的错误：');
   for (const e of realErrors) console.log('  ' + e);

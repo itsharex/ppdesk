@@ -55,6 +55,7 @@
     file: null,
     input: null,             // 被控端新版本才有：鼠标移动专用的不可靠通道（旧版被控端没有，全走 ctrl）
     mmSeq: 0,                // 鼠标移动序号（被控端据此丢掉迟到的旧移动）
+    unsettledMove: null,     // 最后一次经 input 通道发出、还没经 ctrl 补发的移动
     connected: false,
     endedByPeer: false,
     quality: 'balanced',
@@ -221,6 +222,7 @@
 
   function teardown() {
     clearAllTimers();
+    st.unsettledMove = null;
     releaseAll();
     if (st.sampler) { st.sampler.stop(); st.sampler = null; }
     renderPath(null);
@@ -954,11 +956,15 @@
 
   function flushInput() {
     st.rafId = 0;
+    var wheel = !!(st.wheelX || st.wheelY);
     if (st.pendingMove) {
-      sendMove(st.pendingMove);
+      // 滚轮作用在指针所在的窗口上：要滚动时位置经 ctrl 可靠发出，免得这次移动恰好丢了、滚到别的窗口
+      sendMove(st.pendingMove, wheel);
       st.pendingMove = null;
+    } else if (wheel) {
+      settleMoveNow();
     }
-    if (st.wheelX || st.wheelY) {
+    if (wheel) {
       sendInput({ t: 'wh', dx: Math.round(st.wheelX), dy: Math.round(st.wheelY) });
       st.wheelX = 0;
       st.wheelY = 0;
@@ -979,6 +985,14 @@
     }
   }
 
+  /** 最后一次经 input 通道发出的移动还没经 ctrl 补发过：现在补发（停下 MOVE_SETTLE_MS 后 / 滚轮前） */
+  function settleMoveNow() {
+    var msg = st.unsettledMove;
+    st.unsettledMove = null;
+    clearTimer('moveSettle');
+    if (msg && st.mmSeq === msg.q) sendCtrl(msg);
+  }
+
   function bindInput(ch) {
     st.input = ch;
     ch.onclose = function () { if (st.input === ch) st.input = null; };
@@ -993,10 +1007,10 @@
     var msg = { t: 'mm', x: p.x, y: p.y, q: seq, fromPlatform: myPlatform };
     var fast = !reliable && st.pressedButtons.size === 0 && st.input && st.input.readyState === 'open';
     if (fast && R.sendJson(st.input, msg)) {
-      setTimer('moveSettle', function () {
-        if (st.mmSeq === seq) sendCtrl(msg);
-      }, MOVE_SETTLE_MS);
+      st.unsettledMove = msg;
+      setTimer('moveSettle', settleMoveNow, MOVE_SETTLE_MS);
     } else {
+      st.unsettledMove = null;
       clearTimer('moveSettle');
       sendCtrl(msg);
     }
