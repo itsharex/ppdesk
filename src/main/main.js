@@ -229,8 +229,13 @@ function applyLoginItem(enabled) {
 }
 
 // ---------- 权限 ----------
-function checkPermissions() {
-  if (!IS_MAC) return { screen: 'granted', accessibility: true };
+async function checkPermissions() {
+  if (!IS_MAC) {
+    // Windows 没有系统级授权，但抓屏仍可能失败（远程桌面 RDP 窗口最小化/断开、锁屏、显卡驱动等），实际试一次
+    let n = 0;
+    try { n = isFakeScreen() ? 1 : (await getDisplays()).length; } catch (e) { log('[permission] 抓屏自检失败', e && e.message); }
+    return { screen: n > 0 ? 'granted' : 'denied', accessibility: true, captureOk: n > 0 };
+  }
   let screen = 'unknown';
   let accessibility = false;
   try {
@@ -665,8 +670,8 @@ function setupSecurity() {
   const allow = (wc, permission, url, details) => {
     const r = wc && sm ? sm.roleOf(wc) : null;
     const pageUrl = url || (wc ? wc.getURL() : '');
-    if (permission === 'media') {
-      // 只放行本应用 host 页面，且只要视频（桌面采集）
+    if (permission === 'media' || permission === 'display-capture') {
+      // 只放行本应用 host 页面，且只要视频（桌面采集；新版 Electron 对 chromeMediaSource:'desktop' 报的是 display-capture）
       if (!r || r.role !== 'host' || !isOwnPage(pageUrl, 'host')) return false;
       const types = (details && details.mediaTypes) || [];
       return !types.includes('audio');
@@ -681,12 +686,14 @@ function setupSecurity() {
   };
   ses.setPermissionRequestHandler((wc, permission, callback, details) => {
     const url = (details && details.requestingUrl) || (wc ? wc.getURL() : '');
-    callback(allow(wc, permission, url, details));
+    const ok = allow(wc, permission, url, details);
+    if (!ok || permission === 'media') log('[permission] request', permission, ok ? '允许' : '拒绝', url, JSON.stringify((details && details.mediaTypes) || []));
+    callback(ok);
   });
   ses.setPermissionCheckHandler((wc, permission, origin, details) => {
     const url = (details && details.requestingUrl) || (wc ? wc.getURL() : '');
-    if (permission === 'media') {
-      return allow(wc, 'media', url, { mediaTypes: details && details.mediaType ? [details.mediaType] : ['video'] });
+    if (permission === 'media' || permission === 'display-capture') {
+      return allow(wc, permission, url, { mediaTypes: details && details.mediaType ? [details.mediaType] : ['video'] });
     }
     return allow(wc, permission, url, details);
   });
@@ -717,6 +724,7 @@ app.on('will-quit', () => {
 });
 
 app.whenReady().then(() => {
+  require('./filelog').init(app.getPath('userData'));
   store = new Store(app.getPath('userData'), {
     safeStorage,
     log: (...a) => log('[store]', ...a),

@@ -176,7 +176,7 @@ async function main() {
 
   stepLog('启动 A（被控端，假屏幕 + 假输入）和 B（控制端）');
   const A = await launch('A', DIR_A, {
-    PPDESK_FAKE_SCREEN: '1',
+    ...(process.env.E2E_REAL_SCREEN ? {} : { PPDESK_FAKE_SCREEN: '1' }),
     PPDESK_FAKE_INPUT: '1',
     PPDESK_DOWNLOAD_DIR: DL_A,
   });

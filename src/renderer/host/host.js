@@ -45,7 +45,7 @@
   var logEl = document.getElementById('log');
   function log() {
     var parts = Array.prototype.map.call(arguments, function (a) {
-      if (a instanceof Error) return a.message;
+      if (a instanceof Error || (a && a.name && a.message !== undefined)) return (a.name || 'Error') + ': ' + a.message;
       if (typeof a === 'object') { try { return JSON.stringify(a); } catch (e) { return String(a); } }
       return String(a);
     });
@@ -664,7 +664,12 @@
     log('会话', state.session.connId, '控制端', state.session.peerId, state.session.peerName || '');
 
     var displays = await ED.getDisplays();
-    if (!Array.isArray(displays) || !displays.length) throw new Error('没有可用的显示器');
+    if (!Array.isArray(displays) || !displays.length) {
+      // 没有可抓的屏幕：mac 未授权屏幕录制，或 Windows 远程桌面会话已断开/最小化
+      log('没有可用的显示器');
+      close('capture-failed');
+      return;
+    }
     state.displays = displays;
     state.current = displays.find(function (d) { return d.primary; }) || displays[0];
 

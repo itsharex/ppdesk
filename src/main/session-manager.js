@@ -334,6 +334,7 @@ class SessionManager extends EventEmitter {
     const wc = win.webContents;
     const wcId = wc.id;
     this.wcRoles.set(wcId, { role: 'viewer', sess: c });
+    require('./filelog').attachWebContents(wc, 'viewer');
     // 只有进入远程画面后才忽略本地菜单快捷键（Cmd+Q / Cmd+W 等转发给远端），
     // 验证码阶段保留，mac 上 ⌘V 粘贴验证码依赖「编辑」菜单。由 viewer 通过 setCaptureKeys 切换。
     wc.setIgnoreMenuShortcuts(false);
@@ -862,6 +863,7 @@ class SessionManager extends EventEmitter {
     const wc = win.webContents;
     const wcId = wc.id;
     this.wcRoles.set(wcId, { role: 'host', sess: h });
+    require('./filelog').attachWebContents(wc, 'host');
     wc.on('did-start-loading', () => {
       h.subscribed = false;
     });

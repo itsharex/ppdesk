@@ -62,6 +62,7 @@ async function getDisplays() {
       bounds: Object.assign({}, d.bounds),
     });
   });
+  console.log('[displays] 显示器', all.length, '个，采集源', sources.length, '个：', JSON.stringify(sources.map((s) => ({ id: s.id, display_id: s.display_id, name: s.name }))), '→ 可用', result.filter((r) => r.sourceId).length);
   // 主显示器排在最前
   result.sort((a, b) => (b.primary ? 1 : 0) - (a.primary ? 1 : 0));
   return result.filter((r) => r.sourceId);
