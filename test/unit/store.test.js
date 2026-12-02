@@ -1,0 +1,148 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { Store, genTempCode, CODE_CHARS } = require('../../src/main/store');
+
+function tmpDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'easydesk-store-'));
+}
+const quiet = { log: () => {} };
+
+test('临时码：8 位，只含规定字符集（无 0/O/1/I）', () => {
+  assert.equal(CODE_CHARS, 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789');
+  const seen = new Set();
+  for (let i = 0; i < 2000; i++) {
+    const c = genTempCode();
+    assert.equal(c.length, 8);
+    for (const ch of c) {
+      assert.ok(CODE_CHARS.includes(ch), `非法字符 ${ch}`);
+      seen.add(ch);
+    }
+  }
+  // 2000*8 次抽样应覆盖全部 32 个字符
+  assert.equal(seen.size, CODE_CHARS.length);
+});
+
+test('默认值与 SPEC 一致', () => {
+  const s = new Store(tmpDir(), quiet);
+  assert.equal(s.get('allowRemote'), false);
+  assert.equal(s.get('verifyMode'), 'temp');
+  assert.equal(s.get('refreshAfterSession'), true);
+  assert.equal(s.get('requireConfirm'), false);
+  assert.equal(s.get('launchAtLogin'), false);
+  assert.equal(s.get('defaultQuality'), 'balanced');
+  assert.equal(s.get('deviceId'), null);
+  assert.match(s.get('tempCode'), /^[A-HJ-NP-Z2-9]{8}$/);
+  assert.deepEqual(s.getDevices(), []);
+});
+
+test('原子写：写 tmp 再 rename，不留临时文件，重新加载数据一致', () => {
+  const dir = tmpDir();
+  const s = new Store(dir, quiet);
+  s.set({ deviceId: '835948575', deviceKey: 'ab'.repeat(32), allowRemote: true, deviceName: '测试机' });
+  const files = fs.readdirSync(dir);
+  assert.deepEqual(files, ['config.json']);
+  const s2 = new Store(dir, quiet);
+  assert.equal(s2.get('deviceId'), '835948575');
+  assert.equal(s2.get('allowRemote'), true);
+  assert.equal(s2.get('deviceName'), '测试机');
+  assert.equal(s2.get('tempCode'), s.get('tempCode'));
+});
+
+test('原子写：rename 前崩溃（只留下 tmp）不会破坏原文件', () => {
+  const dir = tmpDir();
+  const s = new Store(dir, quiet);
+  s.set({ deviceName: '原名' });
+  fs.writeFileSync(path.join(dir, 'config.json.99999.tmp'), '{"deviceName":"半截');
+  const s2 = new Store(dir, quiet);
+  assert.equal(s2.get('deviceName'), '原名');
+});
+
+test('配置文件损坏时回退默认值且不抛错', () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, 'config.json'), '{not json');
+  const s = new Store(dir, quiet);
+  assert.equal(s.get('verifyMode'), 'temp');
+  JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+});
+
+test('非法字段被丢弃', () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({
+    deviceId: '012', verifyMode: 'xx', defaultQuality: 'ultra', serverUrl: 'http://a', tempCode: 'abc',
+    devices: [{ id: '123456789', name: 'ok' }, { id: 'bad' }, null],
+  }));
+  const s = new Store(dir, quiet);
+  assert.equal(s.get('deviceId'), null);
+  assert.equal(s.get('verifyMode'), 'temp');
+  assert.equal(s.get('defaultQuality'), 'balanced');
+  assert.equal(s.get('serverUrl'), 'ws://127.0.0.1:7788');
+  assert.match(s.get('tempCode'), /^[A-Z2-9]{8}$/);
+  assert.equal(s.getDevices().length, 1);
+});
+
+test('refreshTempCode 生成新码并持久化', () => {
+  const dir = tmpDir();
+  const s = new Store(dir, quiet);
+  const old = s.get('tempCode');
+  let changed = false;
+  for (let i = 0; i < 5 && !changed; i++) changed = s.refreshTempCode() !== old;
+  assert.ok(changed);
+  assert.equal(new Store(dir, quiet).get('tempCode'), s.get('tempCode'));
+});
+
+test('固定密码：safeStorage 可用时加密保存', () => {
+  const fake = {
+    isEncryptionAvailable: () => true,
+    encryptString: (t) => Buffer.from('X' + t),
+    decryptString: (b) => b.toString().slice(1),
+  };
+  const dir = tmpDir();
+  const s = new Store(dir, { safeStorage: fake, log: () => {} });
+  s.setFixedPassword('Secret#1');
+  assert.ok(s.hasFixedPassword());
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+  assert.match(raw.fixedPassword, /^enc:/);
+  assert.ok(!raw.fixedPassword.includes('Secret'));
+  assert.equal(new Store(dir, { safeStorage: fake, log: () => {} }).getFixedPassword(), 'Secret#1');
+  s.setFixedPassword('');
+  assert.ok(!s.hasFixedPassword());
+  assert.equal(s.getFixedPassword(), '');
+});
+
+test('固定密码：safeStorage 不可用时明文保存并记日志', () => {
+  const logs = [];
+  const s = new Store(tmpDir(), { safeStorage: { isEncryptionAvailable: () => false }, log: (...a) => logs.push(a.join(' ')) });
+  s.setFixedPassword('abcdef');
+  assert.equal(s.getFixedPassword(), 'abcdef');
+  assert.ok(logs.some((l) => l.includes('明文')));
+});
+
+test('历史设备：upsert 更新时间、收藏、备注、删除', () => {
+  const s = new Store(tmpDir(), quiet);
+  s.upsertDevice({ id: '111111111', name: 'A', platform: 'mac' });
+  s.upsertDevice({ id: '222222222', name: 'B', platform: 'win' });
+  assert.deepEqual(s.getDevices().map((d) => d.id), ['222222222', '111111111']);
+  s.upsertDevice({ id: '111111111', name: 'A2' });
+  const d = s.getDevices()[0];
+  assert.equal(d.id, '111111111');
+  assert.equal(d.name, 'A2');
+  assert.equal(d.platform, 'mac');
+  assert.ok(s.updateDevice('222222222', { favorite: true, remark: '财务' }));
+  assert.equal(s.getDevices().find((x) => x.id === '222222222').remark, '财务');
+  s.removeDevice('111111111');
+  assert.deepEqual(s.getDevices().map((x) => x.id), ['222222222']);
+});
+
+test('历史设备最多 200 条，超出时优先删除非收藏', () => {
+  const s = new Store(tmpDir(), quiet);
+  s.upsertDevice({ id: '100000000', name: 'fav' });
+  s.updateDevice('100000000', { favorite: true, lastConnectedAt: 0 });
+  for (let i = 1; i <= 205; i++) s.upsertDevice({ id: String(100000000 + i), name: 'd' + i });
+  const list = s.getDevices();
+  assert.equal(list.length, 200);
+  assert.ok(list.some((x) => x.id === '100000000'), '收藏设备被删除了');
+});

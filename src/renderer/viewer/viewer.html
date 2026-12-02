@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; style-src 'self' 'unsafe-inline'">
+  <title>易连远程</title>
+  <link rel="stylesheet" href="viewer.css">
+</head>
+<body class="state-connecting">
+  <!-- 画面区域 -->
+  <div id="stage" class="fit">
+    <div id="canvas-wrap">
+      <video id="video" autoplay playsinline muted></video>
+    </div>
+  </div>
+
+  <!-- 连接流程面板 -->
+  <div id="panel" class="panel-layer">
+    <div class="card" id="card-connecting">
+      <div class="spinner"></div>
+      <div class="card-title">正在连接 <span class="peer-id-text"></span>…</div>
+      <div class="card-sub">正在通过服务器联系对方设备</div>
+      <div class="card-actions"><button class="btn ghost" data-action="close">取消</button></div>
+    </div>
+
+    <form class="card" id="card-auth" autocomplete="off">
+      <div class="device-badge">
+        <span class="device-icon" id="auth-platform-icon"></span>
+        <div>
+          <div class="device-name" id="auth-host-name">远程设备</div>
+          <div class="device-id peer-id-text"></div>
+        </div>
+      </div>
+      <label class="field-label" for="code-input">请输入对方提供的验证码</label>
+      <input id="code-input" class="code-input" type="text" maxlength="32" spellcheck="false"
+             autocomplete="off" autocapitalize="characters" placeholder="8 位验证码" aria-describedby="auth-error">
+      <div class="field-hint">不区分大小写；对方设置了固定密码时也可输入固定密码</div>
+      <div class="auth-error" id="auth-error" role="alert"></div>
+      <div class="card-actions">
+        <button type="button" class="btn ghost" data-action="close">取消</button>
+        <button type="submit" class="btn primary" id="code-submit" disabled>连接</button>
+      </div>
+    </form>
+
+    <div class="card" id="card-waiting">
+      <div class="spinner"></div>
+      <div class="card-title" id="waiting-title">验证通过，正在等待对方画面…</div>
+      <div class="card-sub" id="waiting-sub">正在建立点对点连接</div>
+      <div class="card-actions"><button class="btn ghost" data-action="close">取消</button></div>
+    </div>
+
+    <div class="card" id="card-ended">
+      <div class="ended-icon" id="ended-icon"></div>
+      <div class="card-title" id="ended-title">连接已断开</div>
+      <div class="card-sub" id="ended-reason"></div>
+      <div class="card-actions">
+        <button class="btn ghost" data-action="close">关闭窗口</button>
+        <button class="btn primary" id="btn-reconnect" data-action="reconnect">重新连接</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 顶部悬浮工具栏 -->
+  <div id="toolbar-wrap">
+    <div id="toolbar" role="toolbar" aria-label="远程控制工具栏">
+      <div class="tb-peer" title="对方设备">
+        <span class="dot"></span><span id="tb-peer-name"></span>
+      </div>
+      <span class="tb-sep"></span>
+
+      <div class="tb-item has-menu" id="menu-display">
+        <button class="tb-btn" data-menu="display" title="显示器">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+          <span id="tb-display-label">显示器</span>
+          <svg class="caret" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
+        </button>
+        <div class="menu" id="display-list"></div>
+      </div>
+
+      <div class="tb-item has-menu" id="menu-quality">
+        <button class="tb-btn" data-menu="quality" title="画质">
+          <svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
+          <span id="tb-quality-label">均衡</span>
+          <svg class="caret" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
+        </button>
+        <div class="menu" id="quality-list">
+          <button class="menu-item" data-quality="smooth"><span class="check"></span>流畅<small>2 Mbps · 30 帧</small></button>
+          <button class="menu-item" data-quality="balanced"><span class="check"></span>均衡<small>5 Mbps · 30 帧</small></button>
+          <button class="menu-item" data-quality="hd"><span class="check"></span>高清<small>12 Mbps · 60 帧</small></button>
+        </div>
+      </div>
+
+      <button class="tb-btn" id="btn-scale" data-action="scale" title="切换 适应窗口 / 原始大小">
+        <svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+        <span id="tb-scale-label">适应窗口</span>
+      </button>
+
+      <button class="tb-btn icon-only" id="btn-fullscreen" data-action="fullscreen" title="全屏">
+        <svg class="ic-enter" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+        <svg class="ic-exit" viewBox="0 0 24 24"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
+      </button>
+
+      <div class="tb-item has-menu" id="menu-keys">
+        <button class="tb-btn" data-menu="keys" title="快捷键">
+          <svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
+          <span>快捷键</span>
+          <svg class="caret" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
+        </button>
+        <div class="menu" id="keys-list"></div>
+      </div>
+
+      <button class="tb-btn" id="btn-clip" data-action="clip" title="剪贴板同步">
+        <svg viewBox="0 0 24 24"><rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4V3h6v1"/><path d="M9 11h6M9 15h4"/></svg>
+        <span>剪贴板</span>
+        <span class="switch" aria-hidden="true"><span></span></span>
+      </button>
+
+      <button class="tb-btn" id="btn-file" data-action="file" title="发送文件到对方电脑（也可直接拖入窗口）">
+        <svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 001 1h14a1 1 0 001-1v-3"/></svg>
+        <span>发送文件</span>
+      </button>
+      <input type="file" id="file-input" multiple hidden>
+
+      <span class="tb-sep"></span>
+      <div class="tb-stats" id="tb-stats" title="延迟 · 码率 · 分辨率 · 帧率">
+        <span id="st-rtt">-- ms</span>
+        <span id="st-bitrate">--</span>
+        <span id="st-res">--</span>
+        <span id="st-fps">-- fps</span>
+        <span id="st-path" class="path"></span>
+      </div>
+      <span class="tb-sep"></span>
+
+      <button class="tb-btn danger" id="btn-disconnect" data-action="disconnect" title="断开连接">
+        <svg viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M6.3 7.5a8 8 0 1011.4 0"/></svg>
+        <span>断开</span>
+      </button>
+      <button class="tb-btn icon-only" id="btn-collapse" data-action="collapse" title="收起工具栏">
+        <svg viewBox="0 0 24 24"><path d="M7 14l5-5 5 5"/></svg>
+      </button>
+    </div>
+    <button id="toolbar-handle" data-action="expand" title="展开工具栏">
+      <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
+    </button>
+  </div>
+
+  <!-- 网络提示条 -->
+  <div id="banner" class="banner" role="status"></div>
+
+  <!-- 文件传输列表 -->
+  <div id="transfers" class="transfers">
+    <div class="transfers-head">
+      <span>文件传输</span>
+      <button class="link-btn" id="transfers-clear">清除已完成</button>
+    </div>
+    <div id="transfers-list"></div>
+  </div>
+
+  <!-- 拖拽提示 -->
+  <div id="drop-hint"><div>松开鼠标，把文件发送到对方电脑的「下载」目录</div></div>
+
+  <div id="toasts"></div>
+
+  <script src="../common/rtc-common.js"></script>
+  <script src="viewer.js"></script>
+</body>
+</html>

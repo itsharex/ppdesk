@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; style-src 'self' 'unsafe-inline'">
+  <title>易连远程</title>
+  <link rel="stylesheet" href="overlay.css">
+</head>
+<body>
+  <div id="bar" class="bar" role="status" aria-live="polite">
+    <span class="rec" aria-hidden="true"></span>
+    <span id="count" class="count"></span>
+    <button id="prev" class="nav" title="上一个会话" aria-label="上一个会话"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+    <span id="text" class="text"></span>
+    <button id="next" class="nav" title="下一个会话" aria-label="下一个会话"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+    <span id="timer" class="timer">00:00:00</span>
+    <button id="disconnect" class="btn">断开</button>
+    <button id="disconnect-all" class="btn all">全部断开</button>
+  </div>
+  <script src="../common/rtc-common.js"></script>
+  <script src="overlay.js"></script>
+</body>
+</html>

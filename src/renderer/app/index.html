@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; style-src 'self' 'unsafe-inline'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>易连远程</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="app" id="app">
+    <!-- 左侧栏 -->
+    <aside class="sidebar">
+      <div class="sidebar-top drag">
+        <div class="brand">
+          <span class="brand-logo" data-icon="logo"></span>
+          <span class="brand-name">易连远程</span>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <div class="nav-group" id="group-devices">
+          <button class="nav-group-head" data-toggle-group="group-devices" type="button">
+            <span class="nav-chevron" data-icon="chevronDown"></span>
+            <span>我的设备</span>
+          </button>
+          <div class="nav-group-body">
+            <button class="nav-item" data-page="local" type="button">
+              <span class="nav-icon" id="nav-local-icon"></span>
+              <span class="nav-text" id="nav-local-name">本机</span>
+            </button>
+            <button class="nav-item" data-page="all" type="button">
+              <span class="nav-icon" data-icon="devices"></span>
+              <span class="nav-text">全部设备</span>
+              <span class="nav-count" id="nav-all-count"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="nav-group" id="group-assist">
+          <button class="nav-group-head" data-toggle-group="group-assist" type="button">
+            <span class="nav-chevron" data-icon="chevronDown"></span>
+            <span>远程协助</span>
+          </button>
+          <div class="nav-group-body">
+            <button class="nav-item active" data-page="assist" type="button">
+              <span class="nav-icon" data-icon="assist"></span>
+              <span class="nav-text">开始协助</span>
+            </button>
+            <button class="nav-item" data-page="fav" type="button">
+              <span class="nav-icon" data-icon="star"></span>
+              <span class="nav-text">收藏设备</span>
+              <span class="nav-count" id="nav-fav-count"></span>
+            </button>
+          </div>
+        </div>
+      </nav>
+
+      <div class="sidebar-foot">
+        <span class="status-dot" id="foot-dot"></span>
+        <span id="foot-status">正在连接服务器…</span>
+        <span class="foot-version" id="foot-version"></span>
+      </div>
+    </aside>
+
+    <!-- 右侧主区域 -->
+    <main class="main">
+      <header class="topbar drag">
+        <h1 class="page-title" id="page-title">远程协助</h1>
+        <div class="pill-group">
+          <button class="pill-btn" id="btn-sessions" type="button" title="会话">
+            <span data-icon="sessions"></span>
+            <span class="badge badge-blue hidden" id="badge-sessions"></span>
+          </button>
+          <button class="pill-btn" id="btn-notice" type="button" title="通知">
+            <span data-icon="bell"></span>
+            <span class="badge hidden" id="badge-notice"></span>
+          </button>
+          <button class="pill-btn" id="btn-account" type="button" title="账号">
+            <span data-icon="user"></span>
+          </button>
+          <button class="pill-btn" id="btn-menu" type="button" title="菜单">
+            <span data-icon="menu"></span>
+          </button>
+        </div>
+      </header>
+
+      <div class="content" id="content">
+        <!-- mac 权限提示条 -->
+        <div class="perm-banner hidden" id="perm-banner">
+          <span class="perm-banner-icon" data-icon="warn"></span>
+          <div class="perm-banner-text">
+            <strong>还差一步：授予系统权限</strong>
+            <span id="perm-banner-desc">伙伴需要「屏幕录制」权限才能看到本机画面，需要「辅助功能」权限才能操作鼠标键盘。</span>
+          </div>
+          <div class="perm-banner-actions">
+            <button class="btn btn-small btn-primary hidden" id="perm-btn-screen" type="button">授权屏幕录制</button>
+            <button class="btn btn-small btn-primary hidden" id="perm-btn-access" type="button">授权辅助功能</button>
+            <button class="btn btn-small" id="perm-btn-recheck" type="button">重新检测</button>
+          </div>
+        </div>
+
+        <!-- 开始协助 -->
+        <section class="page active" id="page-assist">
+          <div class="card" id="card-self">
+            <div class="card-head">
+              <h2 class="card-title">本设备</h2>
+              <label class="allow-switch">
+                <span>允许他人远程协助</span>
+                <span class="switch">
+                  <input type="checkbox" id="sw-allow">
+                  <span class="slider"></span>
+                </span>
+              </label>
+            </div>
+            <div class="card-body self-body" id="self-body">
+              <div class="self-col">
+                <div class="field-label">本设备 ID</div>
+                <div class="big-number" id="self-id">连接服务器中…</div>
+              </div>
+              <div class="self-col">
+                <button class="verify-select" id="btn-verify" type="button">
+                  <span>验证方式：</span><span id="verify-label">仅使用临时验证码</span>
+                  <span class="verify-arrows" data-icon="updown"></span>
+                </button>
+                <div class="code-row">
+                  <div class="big-number code-text" id="self-code">--------</div>
+                  <button class="icon-btn" id="btn-eye" type="button" title="显示 / 隐藏验证码"><span data-icon="eye"></span></button>
+                  <button class="icon-btn" id="btn-gear" type="button" title="验证码设置"><span data-icon="gear"></span></button>
+                  <button class="btn btn-outline btn-share" id="btn-share" type="button">复制并分享</button>
+                </div>
+                <div class="hint" id="code-hint">每次远控结束刷新</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" id="card-partner">
+            <div class="card-head card-head-col">
+              <h2 class="card-title">远控伙伴设备</h2>
+              <p class="card-desc">通过其他设备的【设备 ID】及【设备验证码】启动远程控制</p>
+            </div>
+            <div class="divider"></div>
+            <div class="card-body">
+              <div class="field-label">伙伴的设备 ID</div>
+              <div class="connect-row">
+                <input class="input input-id" id="partner-id" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="11" placeholder="请输入设备 ID">
+                <button class="btn btn-primary btn-connect" id="btn-connect" type="button" disabled>连接</button>
+              </div>
+              <div class="recent" id="recent-wrap">
+                <div class="recent-head">
+                  <span class="field-label">最近连接</span>
+                  <button class="link-btn" id="recent-more" type="button">全部设备</button>
+                </div>
+                <div class="recent-list" id="recent-list"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 全部设备 -->
+        <section class="page" id="page-all">
+          <div class="toolbar">
+            <div class="search">
+              <span data-icon="search"></span>
+              <input class="search-input" id="search-all" type="text" placeholder="搜索设备名、备注或 ID" spellcheck="false">
+            </div>
+            <span class="toolbar-count" id="count-all"></span>
+            <button class="btn btn-small" id="btn-refresh-all" type="button"><span data-icon="refresh"></span>刷新状态</button>
+          </div>
+          <div class="device-grid" id="grid-all"></div>
+        </section>
+
+        <!-- 收藏设备 -->
+        <section class="page" id="page-fav">
+          <div class="toolbar">
+            <div class="search">
+              <span data-icon="search"></span>
+              <input class="search-input" id="search-fav" type="text" placeholder="搜索收藏的设备" spellcheck="false">
+            </div>
+            <span class="toolbar-count" id="count-fav"></span>
+            <button class="btn btn-small" id="btn-refresh-fav" type="button"><span data-icon="refresh"></span>刷新状态</button>
+          </div>
+          <div class="device-grid" id="grid-fav"></div>
+        </section>
+
+        <!-- 本机 -->
+        <section class="page" id="page-local">
+          <div id="local-root"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div class="popover-layer" id="popover-layer"></div>
+  <div class="modal-layer" id="modal-layer"></div>
+  <div class="toast-layer" id="toast-layer"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

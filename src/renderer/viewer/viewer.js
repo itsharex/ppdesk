@@ -1,0 +1,1175 @@
+/*
+ * 易连远程 EasyDesk — 控制端会话窗口
+ * 连接中 → 验证码 → 等待画面 → 远程画面（工具栏/输入转发/剪贴板/文件）→ 断开
+ */
+(function () {
+  'use strict';
+
+  var ED = window.easydesk;
+  var R = window.EDRtc;
+  var $ = function (id) { return document.getElementById(id); };
+
+  var CONNECT_TIMEOUT = 30000;   // 迟迟收不到 challenge
+  var VERIFY_TIMEOUT = 45000;    // 提交验证码后迟迟没有结果（含对方确认 30s）
+  var OFFER_TIMEOUT = 30000;     // 验证通过后迟迟收不到 offer
+  var ICE_TIMEOUT = 15000;       // 15s 未建立点对点连接 → 提示 TURN
+  var DISCONNECT_GRACE = 10000;
+  var PING_INTERVAL = 2000;
+
+  var ICONS = {
+    mac: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>',
+    win: '<svg viewBox="0 0 24 24"><path d="M3 5.5l7.5-1v7H3zM12.5 4.2L21 3v8.5h-8.5zM3 13h7.5v6.8L3 18.8zM12.5 13H21v8l-8.5-1.2z"/></svg>',
+    other: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>',
+    error: '<svg viewBox="0 0 24 24"><path d="M12 8v5M12 16.5v.01"/><circle cx="12" cy="12" r="9"/></svg>',
+    info: '<svg viewBox="0 0 24 24"><path d="M12 11v5M12 7.5v.01"/><circle cx="12" cy="12" r="9"/></svg>'
+  };
+
+  var query = R.getQuery();
+  var myPlatform = (ED && ED.platform) || R.detectPlatform();
+
+  var st = {
+    phase: 'connecting',     // connecting | auth | waiting | streaming | ended
+    session: null,
+    sessionPromise: null,
+    peerId: query.peerId || '',
+    hostName: '',
+    hostPlatform: '',
+    hasChallenge: false,
+    verifying: false,
+    pc: null,
+    iceQueue: null,
+    earlyIce: [],
+    ctrl: null,
+    file: null,
+    connected: false,
+    endedByPeer: false,
+    quality: 'balanced',
+    scale: 'fit',
+    clipSync: true,
+    lastClip: null,
+    displays: [],
+    currentDisplay: null,
+    fullscreen: false,
+    rttApp: null,
+    sampler: null,
+    timers: {},
+    pressedKeys: new Set(),
+    pressedButtons: new Set(),
+    pendingMove: null,
+    wheelX: 0,
+    wheelY: 0,
+    rafId: 0,
+    pan: { vx: 0, vy: 0 }
+  };
+
+  // ================================================================ 工具
+
+  function setTimer(name, fn, ms) {
+    clearTimer(name);
+    st.timers[name] = setTimeout(function () { st.timers[name] = null; fn(); }, ms);
+  }
+  function clearTimer(name) {
+    if (st.timers[name]) { clearTimeout(st.timers[name]); clearInterval(st.timers[name]); st.timers[name] = null; }
+  }
+  function clearAllTimers() { Object.keys(st.timers).forEach(clearTimer); }
+
+  function toast(msg, ms) {
+    var box = $('toasts');
+    var el = document.createElement('div');
+    el.className = 'toast';
+    el.textContent = msg;
+    box.appendChild(el);
+    while (box.children.length > 4) box.removeChild(box.firstChild);
+    setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, ms || 3000);
+  }
+
+  function banner(msg) {
+    var b = $('banner');
+    if (msg) { b.textContent = msg; b.classList.add('show'); }
+    else { b.textContent = ''; b.classList.remove('show'); }
+  }
+
+  function setPhase(phase) {
+    st.phase = phase;
+    document.body.className = document.body.className.replace(/\bstate-\w+\b/g, '').trim() + ' state-' + phase;
+    if (phase !== 'streaming') { closeMenus(); document.body.classList.remove('dragging'); }
+  }
+
+  function peerLabel() {
+    var id = R.formatId(st.peerId);
+    return st.hostName ? st.hostName + '（' + id + '）' : id;
+  }
+
+  function updateTitle(prefix) {
+    var t = (prefix ? prefix + ' - ' : '') + peerLabel() + ' - 易连远程';
+    try { ED.setTitle(t); } catch (e) { /* ignore */ }
+    document.title = t;
+  }
+
+  function sendCtrl(obj) { return R.sendJson(st.ctrl, obj); }
+
+  /** 输入消息统一带 fromPlatform，主进程据此做 Meta/Control 跨平台映射 */
+  function sendInput(obj) {
+    obj.fromPlatform = myPlatform;
+    return sendCtrl(obj);
+  }
+
+  // ================================================================ 结束原因
+
+  function reasonInfo(reason, extra) {
+    var r = String(reason || '');
+    var map = {
+      offline: ['对方设备不在线', '请确认对方已打开易连远程，并且设备 ID 输入正确。'],
+      self: ['不能远程控制本机', '请输入远控伙伴的设备 ID。', 'noretry'],
+      'rate-limited': ['连接请求过于频繁', '请稍等一分钟后再试。'],
+      invalid: ['设备 ID 无效', '请检查伙伴的 9 位设备 ID。', 'noretry'],
+      disabled: ['对方未开启远程协助', '请让对方在「开始协助」页打开「允许他人远程协助」开关。'],
+      rejected: ['对方拒绝了本次远程控制请求', '对方未在 30 秒内同意，或点击了拒绝。'],
+      locked: ['验证失败次数过多', '为保障安全，请 10 分钟后再试。'],
+      'too-many': ['验证码错误次数过多', '本次连接已结束，请向对方确认验证码后重新连接。'],
+      'ice-failed': ['无法建立点对点连接', '无法建立点对点连接，可能需要配置 TURN 服务器。\n双方网络可能都处于严格的 NAT / 防火墙之后。'],
+      'ice-timeout': ['无法建立点对点连接', '无法建立点对点连接，可能需要配置 TURN 服务器。'],
+      'network-lost': ['网络连接已中断', '与对方的连接已断开，请检查网络后重新连接。'],
+      'peer-offline': ['对方已离线', '对方设备与服务器的连接已断开。'],
+      'peer-closed': ['对方已结束远程控制', ''],
+      'host-closed': ['对方已结束远程控制', ''],
+      'capture-failed': ['对方无法共享屏幕', '对方可能尚未授予「屏幕录制」权限。'],
+      'capture-ended': ['对方屏幕共享已停止', ''],
+      'host-error': ['对方会话启动失败', '请稍后重新连接。'],
+      timeout: ['连接超时', '服务器长时间没有响应，请检查网络后重试。'],
+      'verify-timeout': ['验证超时', '对方长时间没有响应。'],
+      'no-offer': ['对方没有响应', '验证已通过，但对方没有发送画面。'],
+      'session-missing': ['会话已结束', '请回到主界面重新发起连接。', 'noretry'],
+      kicked: ['本机已在其他地方登录', ''],
+      'server-offline': ['未连接到服务器', '本机与信令服务器的连接已断开，请检查网络或服务器地址。'],
+      busy: ['对方正忙', '对方同时被远程控制的会话已达上限，请稍后再试。'],
+      'host-disconnected': ['对方已结束远程控制', '对方在悬浮条上点击了「断开」。'],
+      'host-crashed': ['对方会话异常退出', '请重新连接。'],
+      closed: ['对方已结束远程控制', '']
+    };
+    var hit = map[r];
+    if (!hit) {
+      if (/user|disconnect|closed|hangup|bye/i.test(r)) hit = ['对方已结束远程控制', ''];
+      else hit = ['连接已断开', r ? '原因：' + r : ''];
+    }
+    return { title: hit[0], detail: extra || hit[1], retry: hit[2] !== 'noretry' };
+  }
+
+  /**
+   * 进入「已结束」状态。opts.fromPeer=true 表示是对方/服务器结束的（不需要再通知对方）。
+   */
+  function end(reason, opts) {
+    opts = opts || {};
+    if (st.phase === 'ended') return;
+    var wasStreaming = st.phase === 'streaming';
+    if (!opts.fromPeer) {
+      // 本地判定的结束（ICE 失败、超时等）：尽量告知对方，避免对方空等
+      try { ED.sendSignal({ kind: 'hangup', reason: String(reason || 'viewer-closed') }); } catch (e) { /* ignore */ }
+    }
+    teardown();
+    setPhase('ended');
+    banner('');
+    var info = reasonInfo(reason, opts.detail);
+    $('ended-title').textContent = info.title;
+    $('ended-reason').textContent = info.detail;
+    var normalEnd = /^(peer-closed|host-closed|host-disconnected|closed)$/.test(String(reason));
+    $('ended-icon').innerHTML = normalEnd ? ICONS.info : ICONS.error;
+    $('ended-icon').classList.toggle('info', normalEnd);
+    $('btn-reconnect').style.display = info.retry ? '' : 'none';
+    updateTitle(wasStreaming ? '已断开' : info.title);
+    if (st.fullscreen) setFullScreen(false);
+  }
+
+  function teardown() {
+    clearAllTimers();
+    releaseAll();
+    if (st.sampler) { st.sampler.stop(); st.sampler = null; }
+    cancelAnimationFrame(st.rafId);
+    st.rafId = 0;
+    failPendingTransfers('连接已断开');
+    var pc = st.pc;
+    st.pc = null;
+    if (pc) {
+      pc.onconnectionstatechange = null;
+      pc.oniceconnectionstatechange = null;
+      try { pc.close(); } catch (e) { /* ignore */ }
+    }
+    st.ctrl = null;
+    st.file = null;
+    var v = $('video');
+    if (v.srcObject) {
+      v.srcObject.getTracks().forEach(function (t) { t.stop(); });
+      v.srcObject = null;
+    }
+  }
+
+  // ================================================================ 验证码
+
+  var codeInput = $('code-input');
+  var codeSubmit = $('code-submit');
+
+  function normalizeCode(v) {
+    return String(v || '').replace(/\s+/g, '').toUpperCase();
+  }
+
+  function setAuthMsg(msg, neutral) {
+    var el = $('auth-error');
+    el.textContent = msg || '';
+    el.style.color = neutral ? '#86868b' : '';
+    codeInput.classList.toggle('invalid', !!msg && !neutral);
+  }
+
+  function refreshSubmit() {
+    var code = normalizeCode(codeInput.value);
+    codeSubmit.disabled = st.verifying || !st.hasChallenge || code.length < 6;
+    codeSubmit.textContent = st.verifying ? '验证中…' : '连接';
+    codeInput.disabled = st.verifying;
+  }
+
+  codeInput.addEventListener('input', function () {
+    var start = codeInput.selectionStart;
+    var v = normalizeCode(codeInput.value).slice(0, 32);
+    if (codeInput.value !== v) {
+      codeInput.value = v;
+      try { codeInput.setSelectionRange(start, start); } catch (e) { /* ignore */ }
+    }
+    if (codeInput.classList.contains('invalid')) setAuthMsg('');
+    refreshSubmit();
+  });
+
+  $('card-auth').addEventListener('submit', function (e) {
+    e.preventDefault();
+    submitCode();
+  });
+
+  function submitCode() {
+    var code = normalizeCode(codeInput.value);
+    if (st.verifying || !st.hasChallenge) return;
+    if (code.length < 6) { setAuthMsg('请输入 8 位验证码'); return; }
+    st.verifying = true;
+    st.hasChallenge = false;   // 每个 challenge 只能用一次，失败后对方会发新的
+    setAuthMsg('');
+    refreshSubmit();
+    try {
+      ED.submitCode(code);
+    } catch (err) {
+      st.verifying = false;
+      st.hasChallenge = true;
+      setAuthMsg('提交失败：' + (err && err.message ? err.message : err));
+      refreshSubmit();
+      return;
+    }
+    setTimer('confirmHint', function () {
+      if (st.verifying) setAuthMsg('验证码已提交，正在等待对方确认…', true);
+    }, 2500);
+    setTimer('verify', function () { if (st.verifying) end('verify-timeout'); }, VERIFY_TIMEOUT);
+  }
+
+  function onChallenge(data) {
+    clearTimer('connect');
+    st.hasChallenge = true;
+    if (typeof data.hostName === 'string' && data.hostName) st.hostName = data.hostName;
+    if (typeof data.hostPlatform === 'string') st.hostPlatform = data.hostPlatform;
+    $('tb-peer-name').textContent = peerLabel();
+    renderKeysMenu();
+    if (st.phase === 'connecting') {
+      setPhase('auth');
+      $('auth-host-name').textContent = st.hostName || '远程设备';
+      $('auth-platform-icon').innerHTML = ICONS[st.hostPlatform] || ICONS.other;
+      updateTitle('输入验证码');
+      setTimeout(function () { codeInput.focus(); }, 30);
+    }
+    // 收到新 challenge（首次或验证失败后）都允许再次提交
+    if (st.phase === 'auth' && !st.verifying) {
+      refreshSubmit();
+      codeInput.focus();
+      codeInput.select();
+    }
+  }
+
+  function onAuthResult(data) {
+    clearTimer('verify');
+    clearTimer('confirmHint');
+    st.verifying = false;
+    if (data.ok) {
+      setPhase('waiting');
+      $('waiting-title').textContent = '验证通过，正在等待对方画面…';
+      $('waiting-sub').textContent = '正在建立点对点连接';
+      updateTitle('连接中');
+      try {
+        ED.rememberDevice({ id: st.peerId, name: st.hostName || R.formatId(st.peerId), platform: st.hostPlatform || '' });
+      } catch (e) { /* ignore */ }
+      setTimer('offer', function () { if (!st.pc) end('no-offer'); }, OFFER_TIMEOUT);
+      return;
+    }
+    var reason = data.reason;
+    if (reason === 'bad-code') {
+      var remaining = Number(data.remaining);
+      if (isFinite(remaining) && remaining <= 0) { end('too-many', { fromPeer: true }); return; }
+      if (st.phase !== 'auth') setPhase('auth');
+      setAuthMsg(isFinite(remaining) ? '验证码错误，还可以尝试 ' + remaining + ' 次' : '验证码错误，请重新输入');
+      refreshSubmit();
+      codeInput.focus();
+      codeInput.select();
+      return;
+    }
+    end(reason || 'rejected', { fromPeer: true });
+  }
+
+  // ================================================================ WebRTC
+
+  async function onOffer(data) {
+    if (st.phase === 'ended') return;
+    if (st.pc) { console.warn('[viewer] 重复的 offer，忽略'); return; }
+    clearTimer('offer');
+    var session = await st.sessionPromise;
+    if (st.phase === 'ended') return;
+    var iceServers = session && Array.isArray(session.iceServers) ? session.iceServers : [];
+    var pc = new RTCPeerConnection({ iceServers: iceServers });
+    st.pc = pc;
+    st.iceQueue = R.createIceQueue(pc);
+    st.earlyIce.forEach(function (c) { st.iceQueue.add(c); });
+    st.earlyIce = [];
+
+    pc.ontrack = function (e) {
+      try { e.receiver.jitterBufferTarget = 0; } catch (err) { /* 旧版本 */ }
+      try { e.receiver.playoutDelayHint = 0; } catch (err) { /* ignore */ }
+      var v = $('video');
+      v.srcObject = (e.streams && e.streams[0]) || new MediaStream([e.track]);
+      v.play().catch(function () { /* muted autoplay，忽略 */ });
+    };
+    pc.ondatachannel = function (e) {
+      var ch = e.channel;
+      if (ch.label === 'ctrl') bindCtrl(ch);
+      else if (ch.label === 'file') bindFile(ch);
+    };
+    pc.onicecandidate = function (e) {
+      if (e.candidate) ED.sendSignal({ kind: 'ice', candidate: e.candidate.toJSON() });
+    };
+    pc.onconnectionstatechange = onConnectionState;
+
+    setTimer('ice', function () {
+      if (st.pc === pc && !st.connected) end('ice-failed');
+    }, ICE_TIMEOUT);
+
+    try {
+      await pc.setRemoteDescription(R.toDescription('offer', data.sdp));
+      await st.iceQueue.flush();
+      var answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      ED.sendSignal({ kind: 'answer', sdp: pc.localDescription.sdp });
+    } catch (e) {
+      console.error('[viewer] 处理 offer 失败', e);
+      if (st.pc === pc) end('ice-failed', { detail: '协商失败：' + (e && e.message ? e.message : e) });
+    }
+  }
+
+  function onRemoteIce(candidate) {
+    if (!candidate) return;
+    if (!st.iceQueue) { st.earlyIce.push(candidate); return; }
+    st.iceQueue.add(candidate);
+  }
+
+  function onConnectionState() {
+    var pc = st.pc;
+    if (!pc) return;
+    var s = pc.connectionState;
+    if (s === 'connected') {
+      st.connected = true;
+      clearTimer('ice');
+      clearTimer('disconnect');
+      banner('');
+      document.querySelector('.tb-peer').classList.remove('warn');
+      if (st.phase === 'waiting') $('waiting-sub').textContent = '已连接，正在接收画面…';
+      if (!st.sampler) {
+        st.sampler = R.createStatsSampler(pc, 'inbound', onStats, 1000);
+        st.sampler.start();
+      }
+    } else if (s === 'disconnected') {
+      if (st.connected) {
+        banner('网络不稳定，正在尝试恢复连接…');
+        document.querySelector('.tb-peer').classList.add('warn');
+        setTimer('disconnect', function () {
+          if (st.pc && st.pc.connectionState !== 'connected') end('network-lost');
+        }, DISCONNECT_GRACE);
+      }
+    } else if (s === 'failed') {
+      end(st.connected ? 'network-lost' : 'ice-failed');
+    }
+  }
+
+  function onVideoReady() {
+    if (st.phase !== 'waiting') return;
+    setPhase('streaming');
+    updateTitle('');
+    applyScale();
+    focusStage();
+  }
+
+  var video = $('video');
+  video.addEventListener('loadeddata', onVideoReady);
+  video.addEventListener('playing', onVideoReady);
+  video.addEventListener('resize', function () {
+    if (st.scale === 'original') applyScale();
+  });
+
+  // ================================================================ ctrl 通道
+
+  function bindCtrl(ch) {
+    st.ctrl = ch;
+    ch.onopen = function () {
+      sendCtrl({ t: 'quality', level: st.quality });
+      syncClipboardToPeer();
+      clearTimer('ping');
+      st.timers.ping = setInterval(function () { sendCtrl({ t: 'ping', ts: Date.now() }); }, PING_INTERVAL);
+      sendCtrl({ t: 'ping', ts: Date.now() });
+    };
+    ch.onmessage = function (e) {
+      var msg = R.parseJson(e.data);
+      if (!msg || typeof msg.t !== 'string') return;
+      switch (msg.t) {
+        case 'displays': onDisplays(msg); break;
+        case 'clip': onRemoteClip(msg.text); break;
+        case 'toast': if (msg.msg) toast(String(msg.msg), 4000); break;
+        case 'ping': sendCtrl({ t: 'pong', ts: msg.ts }); break;
+        case 'pong':
+          if (typeof msg.ts === 'number') { st.rttApp = Math.max(0, Date.now() - msg.ts); renderRtt(); }
+          break;
+        default: break;
+      }
+    };
+    ch.onclose = function () {
+      if (st.ctrl !== ch || st.phase === 'ended') return;
+      // 稍等片刻，通常 bye 会带着更准确的原因先到
+      setTimer('ctrlClosed', function () {
+        if (st.phase !== 'ended') end('peer-closed', { fromPeer: true });
+      }, 1200);
+    };
+  }
+
+  function onDisplays(msg) {
+    if (!Array.isArray(msg.list)) return;
+    var prev = st.currentDisplay;
+    st.displays = msg.list;
+    st.currentDisplay = msg.current;
+    renderDisplays();
+    if (prev != null && String(prev) !== String(msg.current)) toast('已切换到 ' + displayName(msg.current));
+  }
+
+  function displayName(id) {
+    for (var i = 0; i < st.displays.length; i++) {
+      if (String(st.displays[i].id) === String(id)) return '显示器 ' + (i + 1);
+    }
+    return '显示器';
+  }
+
+  function renderDisplays() {
+    var list = $('display-list');
+    list.innerHTML = '';
+    var title = document.createElement('div');
+    title.className = 'menu-title';
+    title.textContent = '选择要查看的显示器';
+    list.appendChild(title);
+    if (!st.displays.length) {
+      var em = document.createElement('div');
+      em.className = 'menu-empty';
+      em.textContent = '暂无显示器信息';
+      list.appendChild(em);
+    }
+    st.displays.forEach(function (d, i) {
+      var b = document.createElement('button');
+      b.className = 'menu-item' + (String(d.id) === String(st.currentDisplay) ? ' selected' : '');
+      b.dataset.displayId = String(d.id);
+      var check = document.createElement('span');
+      check.className = 'check';
+      b.appendChild(check);
+      b.appendChild(document.createTextNode('显示器 ' + (i + 1) + (d.primary ? '（主）' : '')));
+      var small = document.createElement('small');
+      small.textContent = (d.width || '?') + '×' + (d.height || '?');
+      b.appendChild(small);
+      b.title = d.name || '';
+      list.appendChild(b);
+    });
+    $('tb-display-label').textContent = st.displays.length > 1 ? displayName(st.currentDisplay) : '显示器';
+  }
+
+  // ================================================================ 剪贴板
+
+  function syncClipboardToPeer() {
+    if (!st.clipSync || !st.ctrl || st.ctrl.readyState !== 'open') return;
+    ED.readClipboard().then(function (text) {
+      if (typeof text !== 'string' || !text) return;
+      if (text === st.lastClip) return;
+      if (R.byteLength(text) > R.CLIP_MAX) return;
+      st.lastClip = text;
+      sendCtrl({ t: 'clip', text: text });
+    }).catch(function () { /* ignore */ });
+  }
+
+  function onRemoteClip(text) {
+    if (!st.clipSync || typeof text !== 'string') return;
+    st.lastClip = text;
+    ED.writeClipboard(text).catch(function () { /* ignore */ });
+  }
+
+  function setClipSync(on) {
+    st.clipSync = !!on;
+    $('btn-clip').classList.toggle('on', st.clipSync);
+    $('btn-clip').title = st.clipSync ? '剪贴板同步：已开启（点击关闭）' : '剪贴板同步：已关闭（点击开启）';
+    if (st.clipSync) syncClipboardToPeer();
+  }
+
+  // ================================================================ 统计
+
+  function renderRtt(statsRtt) {
+    var rtt = st.rttApp != null ? st.rttApp : statsRtt;
+    var el = $('st-rtt');
+    if (rtt == null) { el.textContent = '-- ms'; el.className = ''; return; }
+    el.textContent = rtt + ' ms';
+    el.className = rtt < 60 ? 'good' : rtt < 150 ? 'mid' : 'bad';
+  }
+
+  function onStats(s) {
+    renderRtt(s.rtt);
+    $('st-bitrate').textContent = R.formatBitrate(s.bitrate);
+    $('st-res').textContent = s.width && s.height ? s.width + '×' + s.height : '--';
+    $('st-fps').textContent = (s.fps || 0) + ' fps';
+    $('st-path').textContent = s.relay ? '中继' : 'P2P';
+  }
+
+  // ================================================================ 坐标换算与鼠标
+
+  /** 客户端坐标 → 远端显示器 0..1 坐标；考虑 object-fit:contain 黑边与原始大小滚动 */
+  function mapPoint(clientX, clientY) {
+    var p = R.mapToVideo(clientX, clientY, video.getBoundingClientRect(), video.videoWidth, video.videoHeight);
+    if (!p) return null;
+    // 只认可见区域（原始大小模式下画面可能超出窗口）
+    var stageRect = $('stage').getBoundingClientRect();
+    var visible = clientX >= stageRect.left && clientX < stageRect.right && clientY >= stageRect.top && clientY < stageRect.bottom;
+    return { x: p.x, y: p.y, inside: visible && p.inside };
+  }
+
+  function clamp01(v) { return Math.min(1, Math.max(0, v)); }
+
+  function isOverUi(target) {
+    return !!(target && target.closest && target.closest('#toolbar-wrap, #transfers, #toasts, .panel-layer'));
+  }
+
+  function scheduleFlush() {
+    if (!st.rafId) st.rafId = requestAnimationFrame(flushInput);
+  }
+
+  function flushInput() {
+    st.rafId = 0;
+    if (st.pendingMove) {
+      sendInput({ t: 'mm', x: st.pendingMove.x, y: st.pendingMove.y });
+      st.pendingMove = null;
+    }
+    if (st.wheelX || st.wheelY) {
+      sendInput({ t: 'wh', dx: Math.round(st.wheelX), dy: Math.round(st.wheelY) });
+      st.wheelX = 0;
+      st.wheelY = 0;
+    }
+    if (st.pan.vx || st.pan.vy) {
+      var stage = $('stage');
+      stage.scrollLeft += st.pan.vx;
+      stage.scrollTop += st.pan.vy;
+      st.rafId = requestAnimationFrame(flushInput);
+    }
+  }
+
+  function flushMoveNow() {
+    if (st.pendingMove) {
+      sendInput({ t: 'mm', x: st.pendingMove.x, y: st.pendingMove.y });
+      st.pendingMove = null;
+    }
+  }
+
+  function updatePan(e) {
+    st.pan.vx = 0;
+    st.pan.vy = 0;
+    if (st.scale !== 'original') return;
+    var stage = $('stage');
+    var r = stage.getBoundingClientRect();
+    var edge = 28;
+    var speed = 14;
+    if (stage.scrollWidth > stage.clientWidth) {
+      if (e.clientX - r.left < edge) st.pan.vx = -speed;
+      else if (r.left + stage.clientWidth - e.clientX < edge) st.pan.vx = speed;
+    }
+    if (stage.scrollHeight > stage.clientHeight) {
+      if (e.clientY - r.top < edge && !isOverUi(e.target)) st.pan.vy = -speed;
+      else if (r.top + stage.clientHeight - e.clientY < edge) st.pan.vy = speed;
+    }
+    if (st.pan.vx || st.pan.vy) scheduleFlush();
+  }
+
+  window.addEventListener('mousemove', function (e) {
+    if (st.phase !== 'streaming') return;
+    var dragging = st.pressedButtons.size > 0;
+    if (!dragging && isOverUi(e.target)) { st.pan.vx = st.pan.vy = 0; return; }
+    updatePan(e);
+    var p = mapPoint(e.clientX, e.clientY);
+    if (!p) return;
+    if (!p.inside && !dragging) return;
+    st.pendingMove = { x: clamp01(p.x), y: clamp01(p.y) };
+    scheduleFlush();
+  });
+
+  video.addEventListener('mousedown', function (e) {
+    if (st.phase !== 'streaming' || e.button > 2) return;
+    var p = mapPoint(e.clientX, e.clientY);
+    if (!p || !p.inside) return;
+    e.preventDefault();
+    closeMenus();
+    focusStage();
+    st.pendingMove = { x: clamp01(p.x), y: clamp01(p.y) };
+    flushMoveNow();
+    st.pressedButtons.add(e.button);
+    sendInput({ t: 'md', b: e.button });
+  });
+
+  window.addEventListener('mouseup', function (e) {
+    if (!st.pressedButtons.has(e.button)) return;
+    st.pressedButtons.delete(e.button);
+    if (st.phase !== 'streaming') return;
+    var p = mapPoint(e.clientX, e.clientY);
+    if (p) st.pendingMove = { x: clamp01(p.x), y: clamp01(p.y) };
+    flushMoveNow();
+    sendInput({ t: 'mu', b: e.button });
+  });
+
+  // 鼠标侧键（后退/前进）会让页面导航，屏蔽
+  window.addEventListener('auxclick', function (e) { if (st.phase === 'streaming') e.preventDefault(); });
+  window.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
+  video.addEventListener('wheel', function (e) {
+    if (st.phase !== 'streaming') return;
+    e.preventDefault();
+    var p = mapPoint(e.clientX, e.clientY);
+    if (!p || !p.inside) return;
+    var k = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? window.innerHeight : 1;
+    st.wheelX += e.deltaX * k;
+    st.wheelY += e.deltaY * k;
+    scheduleFlush();
+  }, { passive: false });
+
+  // ================================================================ 键盘
+
+  var MODIFIER_CODES = { ShiftLeft: 1, ShiftRight: 1, ControlLeft: 1, ControlRight: 1, AltLeft: 1, AltRight: 1, MetaLeft: 1, MetaRight: 1, CapsLock: 1, Fn: 1 };
+
+  function capturingKeys() {
+    return st.phase === 'streaming';
+  }
+
+  window.addEventListener('keydown', function (e) {
+    if (!capturingKeys()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.code || e.code === 'Unidentified') return;
+    closeMenus();
+    st.pressedKeys.add(e.code);
+    sendInput({ t: 'kd', code: e.code, key: e.key || '' });
+  }, true);
+
+  window.addEventListener('keyup', function (e) {
+    if (!capturingKeys()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.code || e.code === 'Unidentified') return;
+    st.pressedKeys.delete(e.code);
+    sendInput({ t: 'ku', code: e.code, key: e.key || '' });
+    // macOS：按住 Cmd 时普通键不会触发 keyup，Cmd 抬起时补发
+    if (myPlatform === 'mac' && (e.code === 'MetaLeft' || e.code === 'MetaRight')) {
+      Array.from(st.pressedKeys).forEach(function (code) {
+        if (MODIFIER_CODES[code]) return;
+        st.pressedKeys.delete(code);
+        sendInput({ t: 'ku', code: code, key: '' });
+      });
+    }
+  }, true);
+
+  function releaseAll() {
+    var had = st.pressedKeys.size || st.pressedButtons.size;
+    st.pressedKeys.clear();
+    st.pressedButtons.clear();
+    st.pan.vx = st.pan.vy = 0;
+    if (st.ctrl && st.ctrl.readyState === 'open') sendInput({ t: 'release-all' });
+    return had;
+  }
+
+  function onFocusChange(focused) {
+    if (!focused) {
+      releaseAll();
+    } else {
+      syncClipboardToPeer();
+    }
+  }
+
+  window.addEventListener('blur', function () { onFocusChange(false); });
+  window.addEventListener('focus', function () { onFocusChange(true); });
+  document.addEventListener('visibilitychange', function () { if (document.hidden) releaseAll(); });
+  if (ED && typeof ED.onWindowFocus === 'function') {
+    ED.onWindowFocus(function (focused) { onFocusChange(!!focused); });
+  }
+
+  function focusStage() {
+    if (document.activeElement && document.activeElement !== document.body && document.activeElement.blur) {
+      document.activeElement.blur();
+    }
+  }
+
+  // ================================================================ 工具栏
+
+  function closeMenus() {
+    Array.prototype.forEach.call(document.querySelectorAll('.tb-item.open'), function (el) { el.classList.remove('open'); });
+  }
+
+  function setQuality(level) {
+    if (!R.isQuality(level)) return;
+    st.quality = level;
+    $('tb-quality-label').textContent = R.QUALITY[level].label;
+    Array.prototype.forEach.call(document.querySelectorAll('[data-quality]'), function (b) {
+      b.classList.toggle('selected', b.dataset.quality === level);
+    });
+  }
+
+  function applyScale() {
+    var stage = $('stage');
+    stage.classList.toggle('original', st.scale === 'original');
+    stage.classList.toggle('fit', st.scale === 'fit');
+    $('tb-scale-label').textContent = st.scale === 'fit' ? '适应窗口' : '原始大小';
+    $('btn-scale').classList.toggle('active', st.scale === 'original');
+    if (st.scale === 'original' && video.videoWidth) {
+      var dpr = window.devicePixelRatio || 1;
+      video.style.width = Math.round(video.videoWidth / dpr) + 'px';
+      video.style.height = Math.round(video.videoHeight / dpr) + 'px';
+    } else {
+      video.style.width = '';
+      video.style.height = '';
+      stage.scrollLeft = 0;
+      stage.scrollTop = 0;
+    }
+  }
+
+  function setFullScreen(on) {
+    try { ED.setFullScreen(!!on); } catch (e) { /* ignore */ }
+    st.fullscreen = !!on;
+    document.body.classList.toggle('fullscreen', st.fullscreen);
+    setTimeout(syncFullScreen, 400);
+  }
+
+  function syncFullScreen() {
+    if (!ED || typeof ED.isFullScreen !== 'function') return;
+    ED.isFullScreen().then(function (fs) {
+      st.fullscreen = !!fs;
+      document.body.classList.toggle('fullscreen', st.fullscreen);
+      $('btn-fullscreen').title = st.fullscreen ? '退出全屏' : '全屏';
+    }).catch(function () { /* ignore */ });
+  }
+  window.addEventListener('resize', function () {
+    clearTimer('fsSync');
+    st.timers.fsSync = setTimeout(syncFullScreen, 200);
+  });
+
+  // 快捷键菜单：按被控端系统给出常用组合
+  var COMBOS = {
+    win: [
+      { label: 'Ctrl + Alt + Del', keys: ['ControlLeft', 'AltLeft', 'Delete'] },
+      { label: 'Win 键（开始菜单）', keys: ['MetaLeft'] },
+      { label: 'Win + D 显示桌面', keys: ['MetaLeft', 'KeyD'] },
+      { label: 'Win + E 文件资源管理器', keys: ['MetaLeft', 'KeyE'] },
+      { label: 'Win + L 锁定电脑', keys: ['MetaLeft', 'KeyL'] },
+      { label: 'Win + R 运行', keys: ['MetaLeft', 'KeyR'] },
+      { label: 'Alt + Tab 切换窗口', keys: ['AltLeft', 'Tab'] },
+      { label: 'Alt + F4 关闭窗口', keys: ['AltLeft', 'F4'] },
+      { label: 'Ctrl + Shift + Esc 任务管理器', keys: ['ControlLeft', 'ShiftLeft', 'Escape'] },
+      { label: 'PrintScreen 截屏', keys: ['PrintScreen'] }
+    ],
+    mac: [
+      { label: 'Cmd 键', keys: ['MetaLeft'] },
+      { label: 'Cmd + Space 聚焦搜索', keys: ['MetaLeft', 'Space'] },
+      { label: 'Cmd + Tab 切换应用', keys: ['MetaLeft', 'Tab'] },
+      { label: 'Cmd + Q 退出应用', keys: ['MetaLeft', 'KeyQ'] },
+      { label: 'Cmd + W 关闭窗口', keys: ['MetaLeft', 'KeyW'] },
+      { label: 'Cmd + Option + Esc 强制退出', keys: ['MetaLeft', 'AltLeft', 'Escape'] },
+      { label: 'Ctrl + Cmd + Q 锁定屏幕', keys: ['ControlLeft', 'MetaLeft', 'KeyQ'] },
+      { label: 'Cmd + Shift + 3 截屏', keys: ['MetaLeft', 'ShiftLeft', 'Digit3'] },
+      { label: 'Ctrl + ↑ 调度中心', keys: ['ControlLeft', 'ArrowUp'] }
+    ]
+  };
+
+  function renderKeysMenu() {
+    var list = $('keys-list');
+    list.innerHTML = '';
+    var groups = st.hostPlatform === 'win' ? ['win'] : st.hostPlatform === 'mac' ? ['mac'] : ['win', 'mac'];
+    groups.forEach(function (g) {
+      var title = document.createElement('div');
+      title.className = 'menu-title';
+      title.textContent = '发送到对方（' + R.platformLabel(g) + '）';
+      list.appendChild(title);
+      COMBOS[g].forEach(function (c, i) {
+        var b = document.createElement('button');
+        b.className = 'menu-item';
+        b.dataset.combo = g + ':' + i;
+        var check = document.createElement('span');
+        check.className = 'check';
+        b.appendChild(check);
+        b.appendChild(document.createTextNode(c.label));
+        list.appendChild(b);
+      });
+    });
+  }
+
+  function sendCombo(group, idx) {
+    var c = COMBOS[group] && COMBOS[group][idx];
+    if (!c) return;
+    // 菜单里的组合键本来就是按对方系统写的，fromPlatform 用对方系统，主进程就不会再做 Meta/Control 互换
+    if (sendCtrl({ t: 'combo', keys: c.keys.slice(), fromPlatform: group })) toast('已发送 ' + c.label.split(' ').slice(0, 5).join(' '));
+  }
+
+  var toolbar = $('toolbar-wrap');
+  // 工具栏按钮不抢焦点（保持键盘转发）
+  toolbar.addEventListener('mousedown', function (e) { e.preventDefault(); });
+
+  toolbar.addEventListener('click', function (e) {
+    var menuBtn = e.target.closest('[data-menu]');
+    if (menuBtn) {
+      var item = menuBtn.parentElement;
+      var wasOpen = item.classList.contains('open');
+      closeMenus();
+      if (!wasOpen) item.classList.add('open');
+      return;
+    }
+    var q = e.target.closest('[data-quality]');
+    if (q) {
+      closeMenus();
+      setQuality(q.dataset.quality);
+      sendCtrl({ t: 'quality', level: st.quality });
+      toast('画质已切换为「' + R.QUALITY[st.quality].label + '」');
+      return;
+    }
+    var d = e.target.closest('[data-display-id]');
+    if (d) {
+      closeMenus();
+      if (String(d.dataset.displayId) !== String(st.currentDisplay)) {
+        // 显示器 id 可能是数字或字符串，按 displays 列表里原始类型发回
+        var target = st.displays.find(function (x) { return String(x.id) === d.dataset.displayId; });
+        sendCtrl({ t: 'switch-display', id: target ? target.id : d.dataset.displayId });
+        toast('正在切换显示器…', 1500);
+      }
+      return;
+    }
+    var combo = e.target.closest('[data-combo]');
+    if (combo) {
+      closeMenus();
+      var parts = combo.dataset.combo.split(':');
+      sendCombo(parts[0], Number(parts[1]));
+      return;
+    }
+    var act = e.target.closest('[data-action]');
+    if (!act) return;
+    closeMenus();
+    switch (act.dataset.action) {
+      case 'scale':
+        st.scale = st.scale === 'fit' ? 'original' : 'fit';
+        applyScale();
+        break;
+      case 'fullscreen':
+        setFullScreen(!st.fullscreen);
+        break;
+      case 'clip':
+        setClipSync(!st.clipSync);
+        toast(st.clipSync ? '剪贴板同步已开启' : '剪贴板同步已关闭');
+        break;
+      case 'file':
+        $('file-input').click();
+        break;
+      case 'disconnect':
+        disconnect();
+        break;
+      case 'collapse':
+        toolbar.classList.add('collapsed');
+        break;
+      case 'expand':
+        toolbar.classList.remove('collapsed');
+        break;
+      default:
+        break;
+    }
+  });
+
+  document.addEventListener('mousedown', function (e) {
+    if (!e.target.closest || !e.target.closest('.tb-item')) closeMenus();
+  });
+
+  function disconnect() {
+    releaseAll();
+    try { ED.close('user'); } catch (e) { /* ignore */ }
+  }
+
+  // 连接流程卡片里的按钮
+  $('panel').addEventListener('click', function (e) {
+    var act = e.target.closest('[data-action]');
+    if (!act) return;
+    if (act.dataset.action === 'close') {
+      try { ED.close(st.phase === 'ended' ? 'ended' : 'user-cancel'); } catch (err) { /* ignore */ }
+    } else if (act.dataset.action === 'reconnect') {
+      reconnect();
+    }
+  });
+
+  /**
+   * 重新连接：重新加载本窗口。主进程监听到 viewer 页面再次加载后，会结束旧会话、
+   * 生成新的 connId 并重新发起 connect（URL 里的旧 connId 不再使用，以 getSession 为准）。
+   * 如果主进程已不认识这个窗口，getSession 会失败，页面提示用户回主界面重新连接。
+   */
+  function reconnect() {
+    $('btn-reconnect').disabled = true;
+    window.location.reload();
+  }
+
+  // ================================================================ 文件发送
+
+  var transfers = [];
+  var sendingFiles = false;
+
+  function bindFile(ch) {
+    st.file = ch;
+    ch.binaryType = 'arraybuffer';
+    ch.onopen = function () { pumpFiles(); };
+    ch.onmessage = function (e) {
+      var msg = R.parseJson(e.data);
+      if (!msg || msg.t !== 'file-done') return;
+      var tf = transfers.find(function (x) { return x.id === msg.id; });
+      if (!tf) return;
+      if (msg.path) {
+        tf.status = 'done';
+        tf.path = msg.path;
+        toast('「' + tf.name + '」已发送到对方');
+      } else {
+        tf.status = 'failed';
+        tf.error = msg.error || '对方保存失败';
+      }
+      renderTransfer(tf);
+    };
+    ch.onclose = function () { failPendingTransfers('连接已断开'); };
+  }
+
+  function enqueueFiles(fileList) {
+    if (st.phase !== 'streaming') return;
+    var files = Array.prototype.slice.call(fileList || []);
+    if (!files.length) return;
+    files.forEach(function (f) {
+      var tf = { id: R.uuid(), file: f, name: f.name, size: f.size, sent: 0, status: 'queued', path: '', error: '', el: null };
+      transfers.push(tf);
+      renderTransfer(tf);
+    });
+    $('transfers').classList.add('show');
+    pumpFiles();
+  }
+
+  async function pumpFiles() {
+    if (sendingFiles) return;
+    sendingFiles = true;
+    try {
+      for (;;) {
+        var tf = transfers.find(function (x) { return x.status === 'queued'; });
+        if (!tf) break;
+        var ch = st.file;
+        if (!ch || ch.readyState !== 'open') break;
+        tf.status = 'sending';
+        renderTransfer(tf);
+        try {
+          await R.sendFile(ch, tf.file, {
+            id: tf.id,
+            onProgress: function (sent) { tf.sent = sent; renderTransfer(tf); }
+          });
+          if (tf.status === 'sending') {
+            tf.status = 'waiting';
+            renderTransfer(tf);
+          }
+        } catch (e) {
+          tf.status = 'failed';
+          tf.error = (e && e.message) || '发送失败';
+          renderTransfer(tf);
+        }
+        tf.file = null;
+      }
+    } finally {
+      sendingFiles = false;
+    }
+  }
+
+  function failPendingTransfers(why) {
+    transfers.forEach(function (tf) {
+      if (tf.status === 'queued' || tf.status === 'sending' || tf.status === 'waiting') {
+        tf.status = 'failed';
+        tf.error = why;
+        tf.file = null;
+        renderTransfer(tf);
+      }
+    });
+  }
+
+  function renderTransfer(tf) {
+    if (!tf.el) {
+      tf.el = document.createElement('div');
+      tf.el.className = 'tf';
+      tf.el.innerHTML = '<div class="tf-row"><span class="tf-name"></span><span class="tf-size"></span></div>' +
+        '<div class="tf-bar"><span></span></div><div class="tf-status"></div>';
+      tf.el.querySelector('.tf-name').textContent = tf.name;
+      tf.el.querySelector('.tf-name').title = tf.name;
+      tf.el.querySelector('.tf-size').textContent = R.formatBytes(tf.size);
+      $('transfers-list').appendChild(tf.el);
+    }
+    var pct = tf.size ? Math.floor((tf.sent / tf.size) * 100) : (tf.status === 'queued' ? 0 : 100);
+    if (tf.status === 'done') pct = 100;
+    tf.el.className = 'tf ' + tf.status;
+    tf.el.querySelector('.tf-bar span').style.width = pct + '%';
+    var text;
+    switch (tf.status) {
+      case 'queued': text = '等待发送…'; break;
+      case 'sending': text = '发送中 ' + pct + '%（' + R.formatBytes(tf.sent) + ' / ' + R.formatBytes(tf.size) + '）'; break;
+      case 'waiting': text = '等待对方保存…'; break;
+      case 'done': text = '已保存到对方：' + tf.path; break;
+      case 'failed': text = '失败：' + tf.error; break;
+      default: text = '';
+    }
+    var s = tf.el.querySelector('.tf-status');
+    s.textContent = text;
+    s.title = text;
+  }
+
+  $('transfers-clear').addEventListener('click', function () {
+    transfers = transfers.filter(function (tf) {
+      if (tf.status === 'done' || tf.status === 'failed') {
+        if (tf.el && tf.el.parentNode) tf.el.parentNode.removeChild(tf.el);
+        return false;
+      }
+      return true;
+    });
+    if (!transfers.length) $('transfers').classList.remove('show');
+  });
+
+  $('file-input').addEventListener('change', function (e) {
+    enqueueFiles(e.target.files);
+    e.target.value = '';
+  });
+
+  // 拖拽发送
+  var dragDepth = 0;
+  function hasFiles(e) {
+    var types = e.dataTransfer && e.dataTransfer.types;
+    return !!types && Array.prototype.indexOf.call(types, 'Files') >= 0;
+  }
+  window.addEventListener('dragenter', function (e) {
+    e.preventDefault();
+    if (st.phase !== 'streaming' || !hasFiles(e)) return;
+    dragDepth++;
+    document.body.classList.add('dragging');
+  });
+  window.addEventListener('dragover', function (e) {
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = st.phase === 'streaming' ? 'copy' : 'none';
+  });
+  window.addEventListener('dragleave', function (e) {
+    e.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) document.body.classList.remove('dragging');
+  });
+  window.addEventListener('drop', function (e) {
+    e.preventDefault();
+    dragDepth = 0;
+    document.body.classList.remove('dragging');
+    if (st.phase !== 'streaming' || !e.dataTransfer) return;
+    var files = [];
+    var skippedDir = false;
+    var items = e.dataTransfer.items;
+    var list = e.dataTransfer.files;
+    for (var i = 0; i < list.length; i++) {
+      var entry = items && items[i] && items[i].webkitGetAsEntry ? items[i].webkitGetAsEntry() : null;
+      if (entry && entry.isDirectory) { skippedDir = true; continue; }
+      files.push(list[i]);
+    }
+    if (skippedDir) toast('暂不支持发送文件夹，请压缩后再发送');
+    if (!st.file || st.file.readyState !== 'open') { toast('文件通道尚未就绪，请稍后再试'); return; }
+    enqueueFiles(files);
+  });
+
+  // ================================================================ 信令
+
+  function onSignal(data) {
+    if (!data || typeof data !== 'object') return;
+    switch (data.kind) {
+      case 'challenge':
+        if (st.phase === 'connecting' || st.phase === 'auth') onChallenge(data);
+        break;
+      case 'auth-result':
+        if (st.phase === 'auth' || st.phase === 'connecting') onAuthResult(data);
+        break;
+      case 'offer':
+        onOffer(data).catch(function (e) { console.error(e); });
+        break;
+      case 'ice':
+        onRemoteIce(data.candidate);
+        break;
+      case 'connect-error':
+        end(data.reason || 'offline', { fromPeer: true });
+        break;
+      case 'bye':
+        end(data.reason || 'peer-closed', { fromPeer: true });
+        break;
+      case 'toast':
+        if (data.msg) toast(String(data.msg), 4000);
+        break;
+      default:
+        break;
+    }
+  }
+
+  // ================================================================ 启动
+
+  function init() {
+    Array.prototype.forEach.call(document.querySelectorAll('.peer-id-text'), function (el) {
+      el.textContent = R.formatId(st.peerId);
+    });
+    $('tb-peer-name').textContent = R.formatId(st.peerId);
+    setPhase('connecting');
+    setClipSync(true);
+    setQuality('balanced');
+    renderKeysMenu();
+    renderDisplays();
+    refreshSubmit();
+
+    if (!ED) {
+      end('session-missing', { fromPeer: true, detail: '窗口缺少 easydesk 接口。' });
+      return;
+    }
+    // 先订阅信令，避免 challenge 在 getSession 返回前到达而丢失
+    ED.onSignal(onSignal);
+    updateTitle('正在连接');
+    setTimer('connect', function () { if (st.phase === 'connecting') end('timeout'); }, CONNECT_TIMEOUT);
+
+    st.sessionPromise = Promise.resolve().then(function () { return ED.getSession(); }).then(function (s) {
+      if (!s || !s.connId) throw new Error('no session');
+      st.session = s;
+      if (s.peerId) st.peerId = String(s.peerId);
+      if (s.peerName && !st.hostName) st.hostName = String(s.peerName);
+      if (R.isQuality(s.defaultQuality)) setQuality(s.defaultQuality);
+      Array.prototype.forEach.call(document.querySelectorAll('.peer-id-text'), function (el) {
+        el.textContent = R.formatId(st.peerId);
+      });
+      $('tb-peer-name').textContent = peerLabel();
+      updateTitle(st.phase === 'connecting' ? '正在连接' : '');
+      return s;
+    }).catch(function (e) {
+      console.error('[viewer] getSession 失败', e);
+      end('session-missing', { fromPeer: true });
+      return null;
+    });
+    syncFullScreen();
+  }
+
+  init();
+})();

@@ -1,0 +1,460 @@
+// 易连远程 端到端测试：信令服务器 + 两个 Electron 实例（A 被控端 / B 控制端）
+// 运行：npm run e2e
+// 被控端使用 EASYDESK_FAKE_SCREEN / EASYDESK_FAKE_INPUT，不需要真实的屏幕录制、辅助功能权限。
+import { _electron as electron } from 'playwright';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const PORT = Number(process.env.E2E_PORT || 8877);
+const SERVER_URL = `ws://127.0.0.1:${PORT}`;
+const SHOTS = path.join(ROOT, 'test', 'screenshots');
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'easydesk-e2e-'));
+const DIR_A = path.join(TMP, 'userA');
+const DIR_B = path.join(TMP, 'userB');
+const DL_A = path.join(TMP, 'downloadsA');
+const DL_B = path.join(TMP, 'downloadsB');
+fs.mkdirSync(SHOTS, { recursive: true });
+
+const errors = [];
+const cleanups = [];
+let step = 0;
+
+function log(...a) {
+  console.log(`[e2e ${new Date().toISOString().slice(11, 23)}]`, ...a);
+}
+function stepLog(name) {
+  step++;
+  log(`步骤 ${step}：${name}`);
+}
+function assert(cond, msg) {
+  if (!cond) throw new Error('断言失败：' + msg);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(fn, desc, timeout = 15000, interval = 150) {
+  const t0 = Date.now();
+  let last;
+  while (Date.now() - t0 < timeout) {
+    try {
+      last = await fn();
+      if (last) return last;
+    } catch (e) {
+      last = e;
+    }
+    await sleep(interval);
+  }
+  throw new Error(`等待超时（${timeout}ms）：${desc}${last instanceof Error ? '，最后错误：' + last.message : ''}`);
+}
+
+// ---------------------------------------------------------------- 信令服务器
+async function startServer() {
+  const busy = await fetch(`http://127.0.0.1:${PORT}/health`).then(() => true, () => false);
+  if (busy) throw new Error(`端口 ${PORT} 已被占用，请先停掉占用它的进程（或设 E2E_PORT 换端口）`);
+  const proc = spawn(process.execPath, [path.join(ROOT, 'server', 'index.js')], {
+    env: {
+      ...process.env,
+      PORT: String(PORT),
+      HOST: '127.0.0.1',
+      DATA_FILE: path.join(TMP, 'server', 'devices.json'),
+      ICE_SERVERS: '[]', // 同机测试只用 host 候选，不依赖外网 STUN
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  proc.stdout.on('data', (d) => process.env.E2E_VERBOSE && process.stdout.write('[server] ' + d));
+  proc.stderr.on('data', (d) => {
+    const s = String(d);
+    process.stderr.write('[server:err] ' + s);
+    errors.push(`[server stderr] ${s.trim()}`);
+  });
+  cleanups.push(() => {
+    if (proc.exitCode === null) proc.kill('SIGTERM');
+  });
+  await waitFor(async () => {
+    if (proc.exitCode !== null) throw new Error('服务器已退出，端口可能被占用');
+    const r = await fetch(`http://127.0.0.1:${PORT}/health`);
+    return r.ok && (await r.json());
+  }, '信令服务器 /health');
+  log(`信令服务器已启动 pid=${proc.pid} 端口 ${PORT}`);
+  return proc;
+}
+
+// ---------------------------------------------------------------- Electron 实例
+function watchPage(tag, page) {
+  const label = () => {
+    try {
+      return `${tag}:${path.basename(new URL(page.url()).pathname) || 'blank'}`;
+    } catch (_) {
+      return tag;
+    }
+  };
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') errors.push(`[${label()} console.error] ${msg.text()}`);
+    if (process.env.E2E_VERBOSE) console.log(`  [${label()} ${msg.type()}] ${msg.text()}`);
+  });
+  page.on('pageerror', (err) => errors.push(`[${label()} pageerror] ${err.message}`));
+}
+
+async function launch(tag, userData, extraEnv) {
+  const env = { ...process.env, EASYDESK_SERVER: SERVER_URL, EASYDESK_USER_DATA: userData, ...extraEnv };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const app = await electron.launch({ args: [ROOT], cwd: ROOT, env, timeout: 60000 });
+  cleanups.push(() => app.close().catch(() => {}));
+  const proc = app.process();
+  proc.stderr.on('data', (d) => {
+    const s = String(d);
+    if (process.env.E2E_VERBOSE) process.stderr.write(`[${tag} stderr] ${s}`);
+    for (const line of s.split('\n')) {
+      // Chromium 自身的噪声（GPU / 共享内存 / 安全提示等）不算应用错误
+      if (!line.trim()) continue;
+      if (/^\[\d+:\d+\/[\d.]+:(INFO|WARNING|VERBOSE)/.test(line)) continue;
+      // Chromium 内部 ERROR 日志里已知无害的：会话关闭时 SCTP/DataChannel 中止
+      if (/:ERROR:.*(dcsctp_transport|rtc_data_channel)\.cc.*(User-Initiated Abort|Close called)/.test(line)) continue;
+      // macOS 输入法框架噪声、Playwright 调试器断开提示
+      if (/IMKCFRunLoopWakeUpReliable|Debugger ending on|For help, see: https:\/\/nodejs.org/.test(line)) continue;
+      if (/DevTools listening|Electron Security Warning|ExtensionDisabledByDefault|Failed to load the ANGLE|task_policy_set|CoreText note|SetApplicationIsDaemon|Unable to open the Keychain/.test(line)) continue;
+      errors.push(`[${tag} main stderr] ${line}`);
+    }
+  });
+  proc.stdout.on('data', (d) => process.env.E2E_VERBOSE && process.stdout.write(`[${tag} stdout] ${d}`));
+  app.on('window', (p) => watchPage(tag, p));
+  const main = await app.firstWindow();
+  watchPage(tag, main);
+  await main.waitForLoadState('domcontentloaded');
+
+  // 剪贴板打桩：两个实例在同一台机器上共享系统剪贴板，而且不能动用户的剪贴板。
+  // 让 clipboard.readText 返回 globalThis.__e2eClip，writeText 记录到 globalThis.__e2eWrites。
+  await app.evaluate(({ clipboard }) => {
+    globalThis.__e2eClip = '';
+    globalThis.__e2eWrites = [];
+    clipboard.readText = () => globalThis.__e2eClip;
+    clipboard.writeText = (t) => {
+      globalThis.__e2eWrites.push(String(t));
+    };
+  });
+  return { app, main, tag };
+}
+
+function windowsOf(inst, file) {
+  return inst.app.windows().filter((p) => {
+    try {
+      return p.url().includes(`/renderer/${file}/`);
+    } catch (_) {
+      return false;
+    }
+  });
+}
+
+function readInputLog() {
+  const f = path.join(DIR_A, 'input-log.jsonl');
+  if (!fs.existsSync(f)) return [];
+  return fs
+    .readFileSync(f, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l));
+}
+
+function readConfig(dir) {
+  return JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+}
+
+const fmt = (id) => id.replace(/^(\d{3})(\d{3})(\d{3})$/, '$1 $2 $3');
+
+async function shot(page, name) {
+  const file = path.join(SHOTS, `e2e-${name}.png`);
+  await page.screenshot({ path: file }).catch((e) => log('截图失败', name, e.message));
+}
+
+// ---------------------------------------------------------------- 主流程
+async function main() {
+  await startServer();
+
+  stepLog('启动 A（被控端，假屏幕 + 假输入）和 B（控制端）');
+  const A = await launch('A', DIR_A, {
+    EASYDESK_FAKE_SCREEN: '1',
+    EASYDESK_FAKE_INPUT: '1',
+    EASYDESK_DOWNLOAD_DIR: DL_A,
+  });
+  const B = await launch('B', DIR_B, { EASYDESK_DOWNLOAD_DIR: DL_B });
+
+  // 等两边都注册上
+  const idA = await waitFor(async () => {
+    const t = (await A.main.textContent('#self-id')) || '';
+    const d = t.replace(/\s/g, '');
+    return /^\d{9}$/.test(d) ? d : null;
+  }, 'A 显示设备 ID', 20000);
+  const idB = await waitFor(async () => {
+    const d = ((await B.main.textContent('#self-id')) || '').replace(/\s/g, '');
+    return /^\d{9}$/.test(d) ? d : null;
+  }, 'B 显示设备 ID', 20000);
+  assert(idA !== idB, 'A、B 的 ID 应不同');
+  log(`A=${fmt(idA)}  B=${fmt(idB)}`);
+
+  stepLog('A 打开「允许他人远程协助」');
+  assert(readConfig(DIR_A).allowRemote === false, '默认应关闭允许远程协助');
+  await A.main.click('.allow-switch .switch');
+  await waitFor(() => readConfig(DIR_A).allowRemote === true, 'A 的 allowRemote 写入配置');
+  assert(await A.main.isChecked('#sw-allow'), '开关应为选中');
+  const codeA = (await A.main.textContent('#self-code')).trim();
+  assert(/^[A-HJ-NP-Z2-9]{8}$/.test(codeA), `A 的验证码格式不对：${codeA}`);
+  assert(codeA === readConfig(DIR_A).tempCode, '界面验证码与配置一致');
+  log(`A 验证码 ${codeA}`);
+  await sleep(600); // 等开关动画和提示结束再截图
+  await shot(A.main, '01-host-main');
+
+  stepLog('B 输入 A 的 ID 并点击连接');
+  await B.main.click('#partner-id');
+  await B.main.keyboard.type(idA, { delay: 20 });
+  assert((await B.main.inputValue('#partner-id')) === fmt(idA), 'ID 输入框应自动 3-3-3 格式化');
+  assert(await B.main.isEnabled('#btn-connect'), '9 位后连接按钮可用');
+  const viewerPromise = B.app.waitForEvent('window', { timeout: 15000 });
+  await B.main.click('#btn-connect');
+  const viewer = await viewerPromise;
+  await viewer.waitForLoadState('domcontentloaded');
+  assert(viewer.url().includes('/renderer/viewer/viewer.html'), 'B 打开了 viewer 窗口');
+
+  stepLog('先输入错误验证码，应提示错误并可重试');
+  await viewer.waitForSelector('#code-input', { state: 'visible', timeout: 15000 });
+  await shot(viewer, '02-viewer-auth');
+  const wrong = codeA === 'WRONG234' ? 'WRONG235' : 'WRONG234';
+  await viewer.fill('#code-input', wrong);
+  await viewer.click('#code-submit');
+  await waitFor(async () => /验证码错误/.test((await viewer.textContent('#auth-error')) || ''), '错误提示');
+  const errText = await viewer.textContent('#auth-error');
+  assert(/4/.test(errText), `应提示剩余 4 次：${errText}`);
+  log(`错误提示：${errText.trim()}`);
+  await shot(viewer, '03-viewer-bad-code');
+
+  stepLog('输入正确验证码（小写，验证不区分大小写），等待真实画面');
+  await viewer.fill('#code-input', codeA.toLowerCase());
+  await waitFor(() => viewer.isEnabled('#code-submit'), '提交按钮可用', 5000);
+  await viewer.click('#code-submit');
+  const vsize = await waitFor(
+    () => viewer.evaluate(() => {
+      const v = document.getElementById('video');
+      return v && v.videoWidth > 0 ? { w: v.videoWidth, h: v.videoHeight } : null;
+    }),
+    'video.videoWidth > 0（收到被控端画面）',
+    30000
+  );
+  log(`收到画面 ${vsize.w}x${vsize.h}`);
+  assert(vsize.w === 1280 && vsize.h === 720, '假屏幕应为 1280x720');
+  // 等画面真的在动（假屏幕带时间戳动画）
+  await sleep(1200);
+  await shot(viewer, '04-viewer-streaming');
+  const hostWins = windowsOf(A, 'host');
+  assert(hostWins.length === 1, 'A 应有 1 个 host 窗口');
+  await waitFor(() => windowsOf(A, 'overlay').length === 1, 'A 显示悬浮条');
+  const overlay = windowsOf(A, 'overlay')[0];
+  await waitFor(async () => ((await overlay.textContent('body')) || '').includes(fmt(idB)), '悬浮条显示控制端 ID');
+  await shot(overlay, '05-host-overlay');
+
+  stepLog('A 主界面显示活动会话');
+  await waitFor(() => A.main.locator('#badge-sessions').evaluate((e) => !e.classList.contains('hidden') && e.textContent.trim() === '1'), 'A 会话角标显示 1', 5000);
+  await waitFor(() => B.main.locator('#badge-sessions').evaluate((e) => !e.classList.contains('hidden') && e.textContent.trim() === '1'), 'B 会话角标显示 1', 5000);
+
+  stepLog('在画面上移动、点击、按键，检查 A 的 input-log.jsonl');
+  const box = await viewer.locator('#video').boundingBox();
+  assert(box && box.width > 0, 'video 尺寸');
+  const before = readInputLog().length;
+  await viewer.mouse.move(box.x + box.width * 0.3, box.y + box.height * 0.5);
+  await sleep(100);
+  await viewer.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.5, { steps: 5 });
+  await sleep(100);
+  await viewer.mouse.down({ button: 'left' });
+  await sleep(50);
+  await viewer.mouse.up({ button: 'left' });
+  await viewer.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.5, { button: 'right' });
+  await viewer.mouse.wheel(0, 120);
+  await viewer.keyboard.press('KeyA');
+  await viewer.keyboard.down('Shift');
+  await viewer.keyboard.press('Digit1');
+  await viewer.keyboard.up('Shift');
+  const evts = await waitFor(() => {
+    const all = readInputLog().slice(before);
+    const has = (fn) => all.some(fn);
+    const ok =
+      has((e) => e.t === 'mm') &&
+      has((e) => e.t === 'md' && e.b === 0) &&
+      has((e) => e.t === 'mu' && e.b === 0) &&
+      has((e) => e.t === 'md' && e.b === 2) &&
+      has((e) => e.t === 'wh') &&
+      has((e) => e.t === 'kd' && e.code === 'KeyA') &&
+      has((e) => e.t === 'ku' && e.code === 'KeyA') &&
+      has((e) => e.t === 'kd' && e.code === 'ShiftLeft');
+    return ok ? all : null;
+  }, 'input-log 出现 mm/md/mu/wh/kd/ku', 10000);
+  const mms = evts.filter((e) => e.t === 'mm');
+  for (const m of mms) {
+    assert(m.x >= 0 && m.x <= 1 && m.y >= 0 && m.y <= 1, `mm 坐标应在 0..1：${JSON.stringify(m)}`);
+    assert(m.displayId === 'fake-1', 'mm 应带假显示器 displayId');
+  }
+  const lastMm = mms[mms.length - 1];
+  assert(Math.abs(lastMm.x - 0.5) < 0.02 && Math.abs(lastMm.y - 0.5) < 0.02, `中心点换算应约为 0.5：${JSON.stringify(lastMm)}`);
+  assert(lastMm.px === 640 && lastMm.py === 360, `像素坐标应为 640,360：${lastMm.px},${lastMm.py}`);
+  const kdA = evts.find((e) => e.t === 'kd' && e.code === 'KeyA');
+  assert(kdA.mapped === 'A', 'KeyA 应映射为 nut-js Key.A');
+  log(`输入事件 ${evts.length} 条，最后一次移动 x=${lastMm.x.toFixed(3)} y=${lastMm.y.toFixed(3)} → (${lastMm.px},${lastMm.py})`);
+
+  stepLog('快捷键菜单：发送组合键');
+  await viewer.click('#menu-keys [data-menu="keys"]');
+  await sleep(200);
+  await shot(viewer, '06-viewer-keys-menu');
+  // 被控端是 mac：菜单只列 mac 组合键，「Cmd + Shift + 3」按对方系统编写，⌘ 应映射到 LeftSuper
+  await viewer.locator('#keys-list [data-combo]', { hasText: 'Shift + 3' }).first().click();
+  const combo = await waitFor(() => readInputLog().find((e) => e.t === 'combo'), 'input-log 出现 combo', 5000);
+  assert(combo.keys.join('+') === 'MetaLeft+ShiftLeft+Digit3', `combo 键：${combo.keys}`);
+  assert(combo.mapped[0] === 'LeftSuper', `combo 映射：${combo.mapped}`);
+
+  stepLog('剪贴板同步：B → A');
+  const clipB = 'e2e 控制端剪贴板 ' + crypto.randomBytes(4).toString('hex');
+  await B.app.evaluate(({ BrowserWindow }, text) => {
+    globalThis.__e2eClip = text;
+    const w = BrowserWindow.getAllWindows().find((x) => x.webContents.getURL().includes('/viewer/'));
+    w.emit('blur');
+    w.emit('focus');
+  }, clipB);
+  await waitFor(() => A.app.evaluate((_e, t) => globalThis.__e2eWrites.includes(t), clipB), 'A 收到 B 的剪贴板', 8000);
+
+  stepLog('剪贴板同步：A → B');
+  const clipA = 'e2e 被控端剪贴板 ' + crypto.randomBytes(4).toString('hex');
+  await A.app.evaluate((_e, t) => {
+    globalThis.__e2eClip = t;
+  }, clipA);
+  await waitFor(() => B.app.evaluate((_e, t) => globalThis.__e2eWrites.includes(t), clipA), 'B 收到 A 的剪贴板', 8000);
+
+  stepLog('发送文件到 A 的下载目录（含重名）');
+  const srcDir = path.join(TMP, 'send');
+  fs.mkdirSync(srcDir);
+  const payload = crypto.randomBytes(200 * 1024 + 123);
+  const srcFile = path.join(srcDir, 'e2e 测试文件.bin');
+  fs.writeFileSync(srcFile, payload);
+  fs.mkdirSync(DL_A, { recursive: true });
+  fs.writeFileSync(path.join(DL_A, 'e2e 测试文件.bin'), 'existing');
+  await viewer.setInputFiles('#file-input', srcFile);
+  const savedPath = path.join(DL_A, 'e2e 测试文件 (1).bin');
+  await waitFor(() => fs.existsSync(savedPath) && fs.statSync(savedPath).size === payload.length, '文件完整写入', 20000);
+  assert(fs.readFileSync(savedPath).equals(payload), '文件内容一致');
+  assert(fs.readFileSync(path.join(DL_A, 'e2e 测试文件.bin'), 'utf8') === 'existing', '原同名文件未被覆盖');
+  await waitFor(async () => /已发送到对方/.test((await viewer.textContent('#toasts')) || ''), 'viewer 提示「已发送到对方」', 10000);
+  await shot(viewer, '07-viewer-file-sent');
+  log('文件已保存到', savedPath);
+
+  stepLog('B 点击断开');
+  const tempBefore = readConfig(DIR_A).tempCode;
+  const closed = viewer.waitForEvent('close', { timeout: 10000 });
+  await viewer.click('#btn-disconnect');
+  await closed;
+  await waitFor(() => windowsOf(A, 'host').length === 0, 'A 的 host 窗口关闭', 10000);
+  await waitFor(() => windowsOf(A, 'overlay').length === 0, 'A 的悬浮条关闭', 10000);
+  const tempAfter = await waitFor(() => {
+    const t = readConfig(DIR_A).tempCode;
+    return t !== tempBefore ? t : null;
+  }, 'A 的临时码刷新');
+  await waitFor(async () => (await A.main.textContent('#self-code')).trim() === tempAfter, 'A 界面显示新验证码');
+  log(`A 临时码 ${tempBefore} → ${tempAfter}`);
+  const lastRelease = readInputLog().filter((e) => e.t === 'release-all').pop();
+  assert(lastRelease, '会话结束应 release-all');
+
+  stepLog('B 的历史设备里有 A');
+  const devB = readConfig(DIR_B).devices;
+  assert(devB.some((d) => d.id === idA && d.platform), 'B 的配置里有 A');
+  await waitFor(async () => ((await B.main.textContent('#recent-list')) || '').includes(fmt(idA)), 'B 最近连接显示 A');
+  await B.main.click('.nav-item[data-page="all"]');
+  await waitFor(async () => ((await B.main.textContent('#grid-all')) || '').includes(fmt(idA)), 'B 全部设备页显示 A');
+  await shot(B.main, '08-controller-devices');
+
+  stepLog('A 关闭允许远程协助后，B 再连接应被拒绝（disabled）');
+  await A.main.click('.allow-switch .switch');
+  await waitFor(() => readConfig(DIR_A).allowRemote === false, 'A 的 allowRemote=false');
+  await B.main.click('.nav-item[data-page="assist"]');
+  const v2Promise = B.app.waitForEvent('window', { timeout: 15000 });
+  await B.main.locator('#recent-list .recent-item', { hasText: fmt(idA) }).first().click();
+  const viewer2 = await v2Promise;
+  await viewer2.waitForLoadState('domcontentloaded');
+  await waitFor(async () => /未开启远程协助/.test((await viewer2.textContent('#card-ended')) || ''), 'viewer 显示「对方未开启远程协助」', 15000);
+  await shot(viewer2, '09-viewer-disabled');
+
+  stepLog('A 重新允许后，viewer 点「重新连接」（换新 connId 重新发起）');
+  await A.main.click('.allow-switch .switch');
+  await waitFor(() => readConfig(DIR_A).allowRemote === true, 'A 的 allowRemote=true');
+  const codeA2 = readConfig(DIR_A).tempCode;
+  await viewer2.click('#btn-reconnect');
+  await viewer2.waitForSelector('#code-input', { state: 'visible', timeout: 15000 });
+  await viewer2.fill('#code-input', codeA2);
+  await waitFor(() => viewer2.isEnabled('#code-submit'), '提交按钮可用', 5000);
+  await viewer2.click('#code-submit');
+  await waitFor(
+    () => viewer2.evaluate(() => document.getElementById('video').videoWidth > 0),
+    '重新连接后收到画面',
+    30000
+  );
+
+  stepLog('A 在悬浮条上点「断开」，B 显示对方已结束');
+  const ov = await waitFor(() => windowsOf(A, 'overlay')[0], 'A 的悬浮条', 10000);
+  await ov.waitForSelector('#disconnect', { state: 'visible' });
+  await ov.click('#disconnect');
+  await waitFor(async () => /对方已结束远程控制/.test((await viewer2.textContent('#card-ended')) || ''), 'viewer 显示「对方已结束远程控制」', 10000);
+  await waitFor(() => windowsOf(A, 'host').length === 0, 'A 的 host 窗口关闭', 10000);
+  await shot(viewer2, '10-viewer-host-disconnected');
+  const c2 = viewer2.waitForEvent('close', { timeout: 5000 });
+  await viewer2.click('#card-ended [data-action="close"]');
+  await c2;
+
+  stepLog('同一 ID 连本机应被拒绝');
+  const self = await A.main.evaluate((id) => window.easydesk.connect(id), idA);
+  assert(self && !self.ok && /本机/.test(self.error), '不能连接本机');
+
+  await sleep(500);
+}
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, async () => {
+    for (const fn of cleanups.reverse()) await Promise.resolve().then(fn).catch(() => {});
+    process.exit(130);
+  });
+}
+
+// 等待中的 waitForEvent 先于 await 失败时不让进程直接崩溃（否则跳过清理留下子进程）
+process.on('unhandledRejection', (e) => {
+  errors.push(`[e2e unhandledRejection] ${e && e.message ? e.message.split('\n')[0] : e}`);
+});
+
+let failed = null;
+try {
+  await main();
+} catch (e) {
+  failed = e;
+}
+
+for (const fn of cleanups.reverse()) {
+  try {
+    await fn();
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+// 过滤非应用问题（浏览器内部的 WebRTC 统计弃用提示等不会出现在 error 级别）
+const realErrors = errors.filter((e) => !/Autofill\.|Request Autofill/.test(e));
+if (realErrors.length) {
+  console.log('\n收集到的错误：');
+  for (const e of realErrors) console.log('  ' + e);
+}
+fs.rmSync(TMP, { recursive: true, force: true });
+
+if (failed) {
+  console.error('\nE2E 失败：', failed.stack || failed.message);
+  process.exit(1);
+}
+if (realErrors.length) {
+  console.error(`\nE2E 失败：有 ${realErrors.length} 条错误输出`);
+  process.exit(1);
+}
+console.log(`\nE2E 全部通过（${step} 个步骤），截图在 test/screenshots/e2e-*.png`);
+process.exit(0);

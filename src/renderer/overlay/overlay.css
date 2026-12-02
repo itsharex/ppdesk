@@ -1,0 +1,77 @@
+/* 易连远程 — 被控端顶部悬浮条（透明无边框窗口，可拖动） */
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  font: 13px/1 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-user-select: none;
+  user-select: none;
+}
+body { display: flex; align-items: center; justify-content: center; padding: 4px; }
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  height: 38px;
+  padding: 0 6px 0 14px;
+  border-radius: 19px;
+  background: rgba(24, 24, 28, .9);
+  border: 1px solid rgba(255, 255, 255, .12);
+  color: #f2f2f7;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .25);
+  -webkit-app-region: drag;
+  white-space: nowrap;
+}
+.bar.hidden { visibility: hidden; }
+.rec {
+  flex: none;
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  background: #ff453a;
+  box-shadow: 0 0 0 3px rgba(255, 69, 58, .25);
+  animation: pulse 1.6s ease-in-out infinite;
+}
+@keyframes pulse { 50% { opacity: .35; } }
+.count {
+  flex: none;
+  padding: 3px 7px;
+  border-radius: 9px;
+  background: #1f6fff;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.text b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.timer { flex: none; color: #aeaeb2; font-variant-numeric: tabular-nums; font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
+.timer::before { content: "·"; margin-right: 8px; color: #636366; font-family: inherit; }
+button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
+.nav {
+  flex: none;
+  width: 22px; height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #d1d1d6;
+  display: flex; align-items: center; justify-content: center;
+}
+.nav:hover { background: rgba(255, 255, 255, .14); }
+.nav svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.btn {
+  flex: none;
+  height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 13px;
+  background: #ff453a;
+  color: #fff;
+  font-weight: 600;
+  font-size: 12.5px;
+}
+.btn:hover { background: #e0352b; }
+.btn.all { background: rgba(255, 69, 58, .18); color: #ff6961; }
+.btn.all:hover { background: rgba(255, 69, 58, .3); }
+.single .count, .single .nav, .single .all { display: none; }

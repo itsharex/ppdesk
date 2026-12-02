@@ -1,0 +1,40 @@
+'use strict';
+// 控制端会话窗口 preload：暴露 window.easydesk（见 SPEC 第 6 节 viewer-preload.js）
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+const platform = process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'linux';
+
+function subscribe(channel, cb, onSubscribe) {
+  if (typeof cb !== 'function') return () => {};
+  const listener = (_e, data) => cb(data);
+  ipcRenderer.on(channel, listener);
+  if (onSubscribe) onSubscribe();
+  return () => ipcRenderer.removeListener(channel, listener);
+}
+
+contextBridge.exposeInMainWorld('easydesk', {
+  platform,
+  getSession: () => ipcRenderer.invoke('viewer:getSession'),
+  submitCode: (code) => ipcRenderer.send('viewer:submitCode', code),
+  sendSignal: (data) => ipcRenderer.send('session:sendSignal', data),
+  // 订阅后主进程才开始投递（之前收到的 challenge 等消息会排队补发）
+  onSignal: (cb) => subscribe('session:signal', cb, () => ipcRenderer.send('session:subscribe')),
+  close: (reason) => ipcRenderer.send('viewer:close', typeof reason === 'string' ? reason : 'closed'),
+  setTitle: (title) => ipcRenderer.send('viewer:setTitle', String(title)),
+  readClipboard: () => ipcRenderer.invoke('clip:read'),
+  writeClipboard: (text) => ipcRenderer.invoke('clip:write', text),
+  setFullScreen: (v) => ipcRenderer.send('viewer:setFullScreen', !!v),
+  isFullScreen: () => ipcRenderer.invoke('viewer:isFullScreen'),
+  onWindowFocus: (cb) => subscribe('viewer:focus', cb),
+  rememberDevice: (dev) => {
+    if (!dev || typeof dev !== 'object') return;
+    ipcRenderer.send('viewer:remember', { id: dev.id, name: dev.name, platform: dev.platform });
+  },
+  getPathForFile: (file) => {
+    try {
+      return webUtils.getPathForFile(file) || '';
+    } catch (_) {
+      return '';
+    }
+  },
+});

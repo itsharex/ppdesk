@@ -1,0 +1,612 @@
+/*
+ * 易连远程 EasyDesk — 被控端会话（隐藏窗口）
+ * 职责：抓屏 → RTCPeerConnection（视频轨 + ctrl/file 通道）→ 把控制端输入交给主进程注入，
+ * 处理画质、显示器切换、剪贴板双向同步、文件接收、心跳。
+ */
+(function () {
+  'use strict';
+
+  var ED = window.easydesk;
+  var R = window.EDRtc;
+
+  var INPUT_TYPES = { mm: 1, md: 1, mu: 1, wh: 1, kd: 1, ku: 1, combo: 1, 'release-all': 1 };
+  var CONNECT_TIMEOUT = 45000;      // 迟迟连不上（ICE 失败）时放弃
+  var DISCONNECT_GRACE = 10000;     // disconnected 状态持续多久算断开
+  var PING_INTERVAL = 2000;
+  var CLIP_POLL = 1000;
+
+  var state = {
+    session: null,
+    displays: [],
+    current: null,          // 当前显示器（含 sourceId）
+    quality: 'balanced',
+    stream: null,
+    track: null,
+    sender: null,
+    pc: null,
+    iceQueue: null,
+    ctrl: null,
+    file: null,
+    ready: false,
+    closing: false,
+    connected: false,
+    lastClip: null,
+    clipBusy: false,
+    fake: null,              // 假屏幕动画句柄
+    timers: { connect: null, disconnect: null, ping: null, clip: null },
+    switching: Promise.resolve(),
+    hostPlatform: R.detectPlatform()
+  };
+
+  var logEl = document.getElementById('log');
+  function log() {
+    var parts = Array.prototype.map.call(arguments, function (a) {
+      if (a instanceof Error) return a.message;
+      if (typeof a === 'object') { try { return JSON.stringify(a); } catch (e) { return String(a); } }
+      return String(a);
+    });
+    var line = new Date().toLocaleTimeString() + '  ' + parts.join(' ');
+    console.log('[host]', line);
+    if (logEl) {
+      logEl.textContent += line + '\n';
+      if (logEl.textContent.length > 20000) logEl.textContent = logEl.textContent.slice(-15000);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+  }
+
+  // ---------------------------------------------------------------- 抓屏
+
+  /** EASYDESK_FAKE_SCREEN：用 canvas 画动画（时间戳 + 移动方块），captureStream(30) */
+  function createFakeStream(display) {
+    var canvas = document.getElementById('fake-canvas') || document.createElement('canvas');
+    var w = (display && display.width) || 1280;
+    var h = (display && display.height) || 720;
+    canvas.width = w;
+    canvas.height = h;
+    var ctx = canvas.getContext('2d');
+    var start = performance.now();
+    var name = (display && display.name) || 'Fake Display';
+    function draw() {
+      var t = (performance.now() - start) / 1000;
+      var g = ctx.createLinearGradient(0, 0, w, h);
+      g.addColorStop(0, '#16233f');
+      g.addColorStop(1, '#2a4d8f');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, h);
+      // 网格，方便检查坐标换算
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      ctx.lineWidth = 1;
+      for (var x = 0; x <= w; x += 80) { ctx.beginPath(); ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, h); ctx.stroke(); }
+      for (var y = 0; y <= h; y += 80) { ctx.beginPath(); ctx.moveTo(0, y + 0.5); ctx.lineTo(w, y + 0.5); ctx.stroke(); }
+      // 移动方块
+      var size = Math.round(Math.min(w, h) / 8);
+      var bx = (Math.sin(t * 0.9) * 0.5 + 0.5) * (w - size);
+      var by = (Math.cos(t * 1.3) * 0.5 + 0.5) * (h - size);
+      ctx.fillStyle = '#1f6fff';
+      ctx.fillRect(bx, by, size, size);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(bx + size * 0.35, by + size * 0.35, size * 0.3, size * 0.3);
+      // 文本
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold ' + Math.round(h / 12) + 'px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textBaseline = 'top';
+      ctx.fillText(new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '.' + String(Date.now() % 1000).padStart(3, '0'), 40, 40);
+      ctx.font = Math.round(h / 28) + 'px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.fillStyle = 'rgba(255,255,255,0.75)';
+      ctx.fillText('易连远程 · 测试画面 · ' + name + ' · ' + w + '×' + h, 40, 40 + h / 10);
+      // 四角标记
+      ctx.fillStyle = '#ffcc00';
+      var m = 12;
+      ctx.fillRect(0, 0, m, m); ctx.fillRect(w - m, 0, m, m); ctx.fillRect(0, h - m, m, m); ctx.fillRect(w - m, h - m, m, m);
+    }
+    draw();
+    // 隐藏窗口里 rAF 会被暂停，用定时器驱动
+    var timer = setInterval(draw, 1000 / 30);
+    var stream = canvas.captureStream(30);
+    return {
+      stream: stream,
+      stop: function () { clearInterval(timer); }
+    };
+  }
+
+  async function captureDisplay(display) {
+    if (ED.isFakeScreen || display.sourceId === 'fake') {
+      if (state.fake) { state.fake.stop(); state.fake = null; }
+      var fake = createFakeStream(display);
+      state.fake = fake;
+      return fake.stream;
+    }
+    var scale = display.scaleFactor || 1;
+    var maxWidth = Math.min(7680, Math.max(640, Math.round((display.width || 1920) * scale)));
+    var maxHeight = Math.min(4320, Math.max(480, Math.round((display.height || 1080) * scale)));
+    var stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        mandatory: {
+          chromeMediaSource: 'desktop',
+          chromeMediaSourceId: display.sourceId,
+          maxWidth: maxWidth,
+          maxHeight: maxHeight,
+          maxFrameRate: 30
+        }
+      }
+    });
+    if (state.fake) { state.fake.stop(); state.fake = null; }
+    return stream;
+  }
+
+  function trackWidth(track, display) {
+    var s = track && track.getSettings ? track.getSettings() : {};
+    return s.width || (display && display.width) || 1920;
+  }
+
+  // ---------------------------------------------------------------- 画质
+
+  async function applyQuality(level) {
+    if (!R.isQuality(level)) return;
+    state.quality = level;
+    var q = R.QUALITY[level];
+    var track = state.track;
+    if (track) {
+      try { track.contentHint = level === 'smooth' ? 'motion' : 'detail'; } catch (e) { /* ignore */ }
+      if (!ED.isFakeScreen && track.applyConstraints) {
+        track.applyConstraints({ frameRate: { max: q.maxFramerate } }).catch(function () { /* 部分采集源不支持 */ });
+      }
+    }
+    var sender = state.sender;
+    if (!sender) return;
+    var params = sender.getParameters();
+    if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+    var w = trackWidth(track, state.current);
+    var enc = params.encodings[0];
+    enc.maxBitrate = q.maxBitrate;
+    enc.maxFramerate = q.maxFramerate;
+    enc.scaleResolutionDownBy = q.maxWidth && w > q.maxWidth ? w / q.maxWidth : 1;
+    params.degradationPreference = level === 'smooth' ? 'maintain-framerate' : 'balanced';
+    try {
+      await sender.setParameters(params);
+    } catch (e) {
+      // 某些版本不允许改 degradationPreference，去掉重试
+      try {
+        var p2 = sender.getParameters();
+        if (!p2.encodings || !p2.encodings.length) p2.encodings = [{}];
+        p2.encodings[0].maxBitrate = enc.maxBitrate;
+        p2.encodings[0].maxFramerate = enc.maxFramerate;
+        p2.encodings[0].scaleResolutionDownBy = enc.scaleResolutionDownBy;
+        await sender.setParameters(p2);
+      } catch (e2) {
+        log('设置画质失败', e2);
+        return;
+      }
+    }
+    log('画质', level, 'bitrate', q.maxBitrate, 'fps', q.maxFramerate, 'scale', enc.scaleResolutionDownBy.toFixed(2));
+  }
+
+  // ---------------------------------------------------------------- 显示器
+
+  function publicDisplays() {
+    return state.displays.map(function (d) {
+      return { id: d.id, name: d.name, width: d.width, height: d.height, primary: !!d.primary };
+    });
+  }
+
+  function sendDisplays() {
+    R.sendJson(state.ctrl, { t: 'displays', list: publicDisplays(), current: state.current ? state.current.id : null });
+  }
+
+  function setPreview(stream) {
+    var v = document.getElementById('preview');
+    if (v) { v.srcObject = stream; v.play().catch(function () {}); }
+  }
+
+  function switchDisplay(id) {
+    state.switching = state.switching.then(function () { return doSwitchDisplay(id); }).catch(function (e) {
+      log('切换显示器失败', e);
+      toast('切换显示器失败：' + (e && e.message ? e.message : e));
+      sendDisplays();
+    });
+    return state.switching;
+  }
+
+  async function doSwitchDisplay(id) {
+    try {
+      var fresh = await ED.getDisplays();
+      if (Array.isArray(fresh) && fresh.length) state.displays = fresh;
+    } catch (e) { /* 用旧列表 */ }
+    var target = state.displays.find(function (d) { return String(d.id) === String(id); });
+    if (!target) { toast('找不到该显示器'); sendDisplays(); return; }
+    if (state.current && String(state.current.id) === String(target.id) && state.track && state.track.readyState === 'live') {
+      sendDisplays();
+      return;
+    }
+    // 切屏前释放按下的键，避免在新屏幕上“粘键”
+    if (state.current) ED.input({ t: 'release-all', displayId: state.current.id });
+    var stream = await captureDisplay(target);
+    var track = stream.getVideoTracks()[0];
+    if (!track) throw new Error('没有视频轨');
+    var oldStream = state.stream;
+    if (state.sender) await state.sender.replaceTrack(track);
+    state.stream = stream;
+    state.track = track;
+    state.current = target;
+    watchTrack(track);
+    setPreview(stream);
+    if (oldStream && oldStream !== stream) oldStream.getTracks().forEach(function (t) { t.stop(); });
+    await applyQuality(state.quality);
+    sendDisplays();
+    log('已切换到显示器', target.id, target.name);
+  }
+
+  function watchTrack(track) {
+    track.onended = function () {
+      if (state.closing || track !== state.track) return;
+      log('采集轨道结束');
+      toast('被控端屏幕采集已停止');
+      close('capture-ended');
+    };
+  }
+
+  // ---------------------------------------------------------------- 通道
+
+  function toast(msg) {
+    R.sendJson(state.ctrl, { t: 'toast', msg: String(msg) });
+  }
+
+  function isCtrlAltDel(keys) {
+    if (!Array.isArray(keys)) return false;
+    var hasCtrl = false, hasAlt = false, hasDel = false;
+    keys.forEach(function (k) {
+      if (k === 'ControlLeft' || k === 'ControlRight') hasCtrl = true;
+      else if (k === 'AltLeft' || k === 'AltRight') hasAlt = true;
+      else if (k === 'Delete' || k === 'NumpadDecimal') hasDel = true;
+    });
+    return hasCtrl && hasAlt && hasDel;
+  }
+
+  function handleInput(msg) {
+    if (!state.current) return;
+    var evt = { t: msg.t, displayId: state.current.id };
+    switch (msg.t) {
+      case 'mm':
+        if (!isFinite(msg.x) || !isFinite(msg.y)) return;
+        evt.x = Math.min(1, Math.max(0, Number(msg.x)));
+        evt.y = Math.min(1, Math.max(0, Number(msg.y)));
+        break;
+      case 'md':
+      case 'mu':
+        if (msg.b !== 0 && msg.b !== 1 && msg.b !== 2) return;
+        evt.b = msg.b;
+        break;
+      case 'wh':
+        evt.dx = isFinite(msg.dx) ? Number(msg.dx) : 0;
+        evt.dy = isFinite(msg.dy) ? Number(msg.dy) : 0;
+        if (!evt.dx && !evt.dy) return;
+        break;
+      case 'kd':
+      case 'ku':
+        if (typeof msg.code !== 'string' || !msg.code) return;
+        evt.code = msg.code;
+        evt.key = typeof msg.key === 'string' ? msg.key : '';
+        break;
+      case 'combo':
+        if (!Array.isArray(msg.keys) || !msg.keys.length) return;
+        evt.keys = msg.keys.filter(function (k) { return typeof k === 'string'; }).slice(0, 8);
+        if (state.hostPlatform === 'win' && isCtrlAltDel(evt.keys)) {
+          toast('Windows 系统限制，无法远程发送 Ctrl+Alt+Del');
+          return;
+        }
+        break;
+      case 'release-all':
+        break;
+      default:
+        return;
+    }
+    if (typeof msg.fromPlatform === 'string') evt.fromPlatform = msg.fromPlatform;
+    try {
+      ED.input(evt);
+    } catch (e) {
+      log('input 调用失败', e);
+    }
+  }
+
+  function writeClip(text) {
+    if (typeof text !== 'string') return;
+    if (R.byteLength(text) > R.CLIP_MAX) return;
+    state.lastClip = text;
+    ED.writeClipboard(text).catch(function (e) { log('写剪贴板失败', e); });
+  }
+
+  function onCtrlMessage(ev) {
+    var msg = R.parseJson(ev.data);
+    if (!msg || typeof msg.t !== 'string') return;
+    if (INPUT_TYPES[msg.t]) { handleInput(msg); return; }
+    switch (msg.t) {
+      case 'ping':
+        R.sendJson(state.ctrl, { t: 'pong', ts: msg.ts });
+        break;
+      case 'pong':
+        break;
+      case 'clip':
+        writeClip(msg.text);
+        break;
+      case 'switch-display':
+        switchDisplay(msg.id);
+        break;
+      case 'quality':
+        if (R.isQuality(msg.level)) applyQuality(msg.level);
+        break;
+      default:
+        break;
+    }
+  }
+
+  function onCtrlOpen() {
+    log('ctrl 通道已打开');
+    sendDisplays();
+    if (!state.ready) {
+      state.ready = true;
+      try { ED.sessionReady(); } catch (e) { log('sessionReady 失败', e); }
+    }
+    state.timers.ping = setInterval(function () {
+      R.sendJson(state.ctrl, { t: 'ping', ts: Date.now() });
+    }, PING_INTERVAL);
+    startClipboardPoll();
+  }
+
+  function startClipboardPoll() {
+    ED.readClipboard().then(function (t) {
+      if (state.lastClip === null) state.lastClip = typeof t === 'string' ? t : '';
+    }).catch(function () { state.lastClip = ''; });
+    state.timers.clip = setInterval(function () {
+      if (state.clipBusy || !state.ctrl || state.ctrl.readyState !== 'open') return;
+      state.clipBusy = true;
+      ED.readClipboard().then(function (text) {
+        state.clipBusy = false;
+        if (typeof text !== 'string' || state.lastClip === null) return;
+        if (text === state.lastClip) return;
+        state.lastClip = text;
+        if (!text || R.byteLength(text) > R.CLIP_MAX) return;
+        R.sendJson(state.ctrl, { t: 'clip', text: text });
+      }).catch(function () { state.clipBusy = false; });
+    }, CLIP_POLL);
+  }
+
+  // ---------------------------------------------------------------- 文件接收
+
+  var fileRx = { cur: null, chain: Promise.resolve() };
+
+  function onFileMessage(ev) {
+    var data = ev.data;
+    if (typeof data === 'string') {
+      var msg = R.parseJson(data);
+      if (!msg) return;
+      if (msg.t === 'file-start') startFile(msg);
+      else if (msg.t === 'file-end') endFile(msg);
+      return;
+    }
+    var f = fileRx.cur;
+    if (!f) return;
+    if (data instanceof Blob) {
+      fileRx.chain = fileRx.chain.then(function () { return data.arrayBuffer(); }).then(function (buf) { return writeChunk(f, buf); });
+    } else if (data instanceof ArrayBuffer) {
+      fileRx.chain = fileRx.chain.then(function () { return writeChunk(f, data); });
+    }
+  }
+
+  function writeChunk(f, buf) {
+    if (!f.ok || f.failed) return null;
+    f.received += buf.byteLength;
+    if (f.received > f.size) { f.failed = '数据长度超出声明大小'; return null; }
+    return ED.saveFileChunk(f.id, buf).catch(function (e) {
+      f.failed = (e && e.message) || '写入失败';
+    });
+  }
+
+  function startFile(msg) {
+    if (typeof msg.id !== 'string' || typeof msg.name !== 'string' || !(msg.size >= 0)) return;
+    if (fileRx.cur) abortCurrentFile();
+    var f = { id: msg.id, name: msg.name, size: Number(msg.size), received: 0, ok: false, failed: null };
+    fileRx.cur = f;
+    log('开始接收文件', f.name, R.formatBytes(f.size));
+    fileRx.chain = fileRx.chain.then(function () {
+      return ED.saveFileStart(f.id, f.name, f.size);
+    }).then(function (r) {
+      f.ok = !!(r && r.ok);
+      if (!f.ok) f.failed = (r && r.error) || '被控端无法创建文件';
+    }).catch(function (e) {
+      f.failed = (e && e.message) || '被控端无法创建文件';
+    });
+  }
+
+  function endFile(msg) {
+    var f = fileRx.cur;
+    if (!f || f.id !== msg.id) return;
+    fileRx.cur = null;
+    fileRx.chain = fileRx.chain.then(function () {
+      if (f.ok && !f.failed && f.received !== f.size) f.failed = '文件不完整';
+      if (!f.ok || f.failed) {
+        if (f.ok) ED.saveFileAbort(f.id);
+        R.sendJson(state.file, { t: 'file-done', id: f.id, path: '', error: f.failed || '接收失败' });
+        log('文件接收失败', f.name, f.failed);
+        return;
+      }
+      return ED.saveFileEnd(f.id).then(function (r) {
+        var p = (r && r.path) || '';
+        R.sendJson(state.file, { t: 'file-done', id: f.id, path: p });
+        log('文件已保存', p);
+      });
+    }).catch(function (e) {
+      R.sendJson(state.file, { t: 'file-done', id: f.id, path: '', error: (e && e.message) || '保存失败' });
+    });
+  }
+
+  function abortCurrentFile() {
+    var f = fileRx.cur;
+    if (!f) return;
+    fileRx.cur = null;
+    f.failed = '传输中断';
+    fileRx.chain = fileRx.chain.then(function () {
+      if (f.ok) ED.saveFileAbort(f.id);
+    });
+  }
+
+  // ---------------------------------------------------------------- 连接
+
+  function setupChannels(pc) {
+    var ctrl = pc.createDataChannel('ctrl', { ordered: true });
+    var file = pc.createDataChannel('file', { ordered: true });
+    file.binaryType = 'arraybuffer';
+    ctrl.binaryType = 'arraybuffer';
+    ctrl.onopen = onCtrlOpen;
+    ctrl.onmessage = onCtrlMessage;
+    ctrl.onclose = function () {
+      log('ctrl 通道关闭');
+      if (state.current) ED.input({ t: 'release-all', displayId: state.current.id });
+      if (state.ready) close('peer-closed');
+    };
+    file.onopen = function () { log('file 通道已打开'); };
+    file.onmessage = onFileMessage;
+    file.onclose = function () { abortCurrentFile(); };
+    state.ctrl = ctrl;
+    state.file = file;
+  }
+
+  function onConnectionState() {
+    var pc = state.pc;
+    if (!pc) return;
+    var s = pc.connectionState;
+    log('connectionState', s);
+    if (s === 'connected') {
+      state.connected = true;
+      clearTimeout(state.timers.connect);
+      clearTimeout(state.timers.disconnect);
+      state.timers.disconnect = null;
+    } else if (s === 'disconnected') {
+      clearTimeout(state.timers.disconnect);
+      state.timers.disconnect = setTimeout(function () {
+        if (state.pc && state.pc.connectionState !== 'connected') close('network-lost');
+      }, DISCONNECT_GRACE);
+    } else if (s === 'failed') {
+      close(state.connected ? 'network-lost' : 'ice-failed');
+    } else if (s === 'closed') {
+      close('peer-closed');
+    }
+  }
+
+  async function onSignal(data) {
+    if (!data || typeof data !== 'object') return;
+    try {
+      switch (data.kind) {
+        case 'answer':
+          if (!state.pc || state.pc.signalingState !== 'have-local-offer') return;
+          await state.pc.setRemoteDescription(R.toDescription('answer', data.sdp));
+          await state.iceQueue.flush();
+          log('已设置 answer');
+          break;
+        case 'ice':
+          if (state.iceQueue && data.candidate) await state.iceQueue.add(data.candidate);
+          break;
+        case 'toast':
+          if (data.msg) toast(data.msg);
+          break;
+        case 'hangup':
+          close(data.reason || 'peer-closed');
+          break;
+        case 'bye':
+          cleanup();
+          break;
+        default:
+          break;
+      }
+    } catch (e) {
+      log('处理信令失败', data.kind, e);
+    }
+  }
+
+  async function start() {
+    if (!ED) { log('缺少 window.easydesk'); return; }
+    ED.onSignal(onSignal);
+
+    var session = await ED.getSession();
+    state.session = session || {};
+    if (R.isQuality(state.session.quality)) state.quality = state.session.quality;
+    log('会话', state.session.connId, '控制端', state.session.peerId, state.session.peerName || '');
+
+    var displays = await ED.getDisplays();
+    if (!Array.isArray(displays) || !displays.length) throw new Error('没有可用的显示器');
+    state.displays = displays;
+    state.current = displays.find(function (d) { return d.primary; }) || displays[0];
+
+    var stream;
+    try {
+      stream = await captureDisplay(state.current);
+    } catch (e) {
+      log('抓屏失败', e);
+      close('capture-failed');
+      return;
+    }
+    state.stream = stream;
+    state.track = stream.getVideoTracks()[0];
+    watchTrack(state.track);
+    setPreview(stream);
+
+    var pc = new RTCPeerConnection({ iceServers: Array.isArray(state.session.iceServers) ? state.session.iceServers : [] });
+    state.pc = pc;
+    state.iceQueue = R.createIceQueue(pc);
+    pc.onicecandidate = function (e) {
+      if (e.candidate) ED.sendSignal({ kind: 'ice', candidate: e.candidate.toJSON() });
+    };
+    pc.onconnectionstatechange = onConnectionState;
+    pc.oniceconnectionstatechange = function () { log('iceConnectionState', pc.iceConnectionState); };
+
+    state.sender = pc.addTrack(state.track, stream);
+    setupChannels(pc);
+
+    var offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    ED.sendSignal({ kind: 'offer', sdp: pc.localDescription.sdp });
+    log('已发送 offer');
+    // 编码器参数需要在 setLocalDescription 之后设置
+    applyQuality(state.quality);
+
+    state.timers.connect = setTimeout(function () {
+      if (!state.connected) close('ice-timeout');
+    }, CONNECT_TIMEOUT);
+  }
+
+  function cleanup() {
+    Object.keys(state.timers).forEach(function (k) {
+      clearTimeout(state.timers[k]);
+      clearInterval(state.timers[k]);
+      state.timers[k] = null;
+    });
+    abortCurrentFile();
+    if (state.current) {
+      try { ED.input({ t: 'release-all', displayId: state.current.id }); } catch (e) { /* ignore */ }
+    }
+    if (state.fake) { state.fake.stop(); state.fake = null; }
+    if (state.stream) state.stream.getTracks().forEach(function (t) { t.stop(); });
+    if (state.track) state.track.stop();
+    var pc = state.pc;
+    state.pc = null;
+    if (pc) {
+      pc.onconnectionstatechange = null;
+      try { pc.close(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function close(reason) {
+    if (state.closing) return;
+    state.closing = true;
+    log('结束会话', reason || '');
+    cleanup();
+    try { ED.close(reason || 'host-closed'); } catch (e) { /* ignore */ }
+  }
+
+  window.addEventListener('beforeunload', cleanup);
+
+  start().catch(function (e) {
+    log('启动失败', e);
+    close('host-error');
+  });
+})();

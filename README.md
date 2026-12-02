@@ -1,0 +1,185 @@
+# 易连远程 EasyDesk
+
+跨平台（macOS / Windows）远程桌面协助工具，使用方式和常见的「设备 ID + 验证码」类远程软件一样：把本机 ID 和验证码告诉伙伴，伙伴输入后就能看到并操作你的电脑。名称、界面和图标都是原创的。
+
+- 画面和输入走 **WebRTC 点对点** 直连，服务器只转发信令，不经手画面数据
+- **服务器不知道验证码**：验证在被控端用挑战-应答完成
+- 纯 JavaScript：Electron 45 + `@nut-tree-fork/nut-js`（注入键鼠），信令服务器用 Node + `ws`
+
+## 功能
+
+| 模块 | 说明 |
+|---|---|
+| 设备 ID | 9 位数字，首次连上服务器时分配，设备密钥保存在本机，之后 ID 不变 |
+| 验证方式 | 仅临时验证码 / 仅固定密码 / 两者都可；临时验证码 8 位，可设为每次远控结束后自动刷新 |
+| 安全 | 同一次连接最多试 5 次；同一设备 10 分钟内错 10 次锁 10 分钟；可开启「需要本机确认」（30 秒不处理自动拒绝） |
+| 远程控制 | 鼠标（移动/按键/滚轮）、键盘（含 ⌘/Ctrl 跨平台互换）、Ctrl+Alt+Del、Win/Cmd 等快捷键菜单 |
+| 画面 | 多显示器切换、流畅/均衡/高清三档画质、适应窗口/原始大小、全屏，实时显示延迟、码率、分辨率、帧率、P2P/中继 |
+| 剪贴板 | 双向文本同步（可关闭） |
+| 文件 | 拖进窗口或点「发送文件」，发到对方的「下载」目录，重名时自动加 (1) |
+| 被控端提示 | 屏幕顶部悬浮条显示谁在控制、时长，可随时断开 |
+| 设备管理 | 最近连接、全部设备、收藏、备注、在线状态 |
+| 托盘 | 关闭主窗口时隐藏到托盘或菜单栏，可在菜单里复制 ID、开关远程协助 |
+
+## 架构
+
+```
+ 控制端（B）                     信令服务器 server/                    被控端（A）
+┌─────────────────┐  WebSocket   ┌──────────────────┐  WebSocket   ┌──────────────────┐
+│ 主进程           │◀───JSON────▶│ 注册 / 分配 ID    │◀───JSON────▶│ 主进程            │
+│  signaling.js   │              │ connect/signal 转发│              │  session-manager │
+│  session-manager│              │ presence / 限流   │              │  input.js(nut-js)│
+│      ▲ IPC      │              └──────────────────┘              │      ▲ IPC       │
+│ viewer 窗口      │                                                 │ host 隐藏窗口     │
+│ RTCPeerConnection│◀═════ WebRTC：视频轨 + DataChannel(ctrl / file) ═════▶│ RTCPeerConnection │
+└─────────────────┘                                                 │ overlay 悬浮条    │
+                                                                    └──────────────────┘
+```
+
+- 信令连接在**主进程**，主进程是消息路由中心；WebRTC 只在渲染进程里跑
+- 渲染进程都开了 `contextIsolation`、`sandbox`、CSP，只能通过 preload 暴露的 `window.easydesk` 访问能力
+- 协议细节见 [SPEC.md](SPEC.md)
+
+```
+src/main/       主进程：main.js signaling.js store.js session-manager.js input.js keymap.js displays.js tray.js auth.js filename.js
+src/preload/    4 个 preload
+src/renderer/   app（主界面） viewer（控制端窗口） host（被控端隐藏窗口） overlay（悬浮条） common/rtc-common.js
+server/         信令服务器（独立 package）
+test/unit/      纯 Node 单元测试      test/e2e/  Playwright + Electron 端到端测试
+```
+
+## 本地运行
+
+需要 Node 22 及以上。
+
+```bash
+npm install                       # 国内网络慢可加 ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
+npm install --prefix server
+
+npm run server                    # 终端 1：信令服务器，默认 ws://0.0.0.0:7788
+npm start                         # 终端 2：客户端，默认连 ws://127.0.0.1:7788
+```
+
+同一台电脑上跑两个客户端互相测试：
+
+```bash
+EASYDESK_USER_DATA=/tmp/ed-a EASYDESK_FAKE_SCREEN=1 EASYDESK_FAKE_INPUT=1 npx electron .
+EASYDESK_USER_DATA=/tmp/ed-b npx electron .
+```
+
+客户端环境变量：
+
+| 变量 | 作用 |
+|---|---|
+| `EASYDESK_SERVER` | 信令地址（优先于设置里的地址） |
+| `EASYDESK_USER_DATA` | 指定数据目录，设置后不做单实例限制 |
+| `EASYDESK_FAKE_SCREEN=1` | 不抓屏，改发 1280x720 的测试动画 |
+| `EASYDESK_FAKE_INPUT=1` | 不注入键鼠，改写到 `<数据目录>/input-log.jsonl` |
+| `EASYDESK_AUTO_ACCEPT=1` | 开启「需要本机确认」时自动同意（测试用） |
+| `EASYDESK_SHOW_HOST=1` | 显示被控端的 host 窗口（调试） |
+| `EASYDESK_DOWNLOAD_DIR` | 接收文件的保存目录（默认系统「下载」目录） |
+
+## 部署信令服务器
+
+服务器只转发很小的 JSON 消息，1 核 512MB 的云服务器就够用。
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `PORT` | `7788` | 监听端口 |
+| `HOST` | `0.0.0.0` | 监听地址 |
+| `DATA_FILE` | `./data/devices.json` | 设备存档（只存设备密钥的 sha256） |
+| `ICE_SERVERS` | Google、腾讯的公共 STUN | JSON 数组，原样下发给客户端 |
+| `TURN_URL` / `TURN_USER` / `TURN_PASS` | 空 | 配了就追加一个 TURN 服务器 |
+| `TRUST_PROXY=1` | 关 | 在反向代理后面时按 `X-Forwarded-For` 取真实 IP 限流 |
+
+健康检查：`GET /health`。
+
+### Docker
+
+```bash
+cd server
+docker build -t easydesk-server .
+docker run -d --name easydesk-server --restart=always \
+  -p 7788:7788 -v easydesk-data:/data \
+  -e TURN_URL=turn:your.domain:3478 -e TURN_USER=easydesk -e TURN_PASS=强密码 \
+  easydesk-server
+```
+
+### 云服务器直接跑
+
+```bash
+cd server && npm ci --omit=dev
+PORT=7788 DATA_FILE=/var/lib/easydesk/devices.json node index.js
+# 建议用 systemd 或 pm2 守护；需要 wss 时用 Nginx/Caddy 反代（记得开 TRUST_PROXY=1）
+```
+
+Nginx 反代 wss 的关键配置：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:7788;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_read_timeout 120s;
+}
+```
+
+客户端在「菜单 → 设置 → 信令服务器地址」里填 `wss://你的域名`。
+
+### 配置 TURN（跨运营商、公司网络必备）
+
+两端都在对称 NAT 后面时，P2P 打洞会失败，控制端会提示「无法建立点对点连接，可能需要配置 TURN 服务器」。这时需要一台有公网 IP 的 TURN 中继：
+
+```bash
+apt install coturn
+# /etc/turnserver.conf
+listening-port=3478
+fingerprint
+lt-cred-mech
+user=easydesk:强密码
+realm=your.domain
+external-ip=<公网IP>
+min-port=49152
+max-port=65535
+```
+
+安全组放行 3478（TCP/UDP）和 49152-65535/UDP，然后给信令服务器设置 `TURN_URL=turn:your.domain:3478`、`TURN_USER`、`TURN_PASS`。走中继时工具栏会显示「中继」。
+
+## macOS 权限
+
+被控端（开启「允许他人远程协助」的那台 Mac）需要两项权限，主界面会出现提示条，点按钮直接打开对应的系统设置：
+
+1. **屏幕录制**（系统设置 → 隐私与安全性 → 屏幕录制）：没有它伙伴只能看到桌面背景或黑屏。授权后通常需要重启应用。
+2. **辅助功能**（系统设置 → 隐私与安全性 → 辅助功能）：没有它无法注入鼠标键盘，控制端会收到提示。
+
+只作为控制端使用时不需要任何权限。Windows 不需要额外授权，但系统限制程序模拟 Ctrl+Alt+Del，这个组合键会被忽略并提示。
+
+## 测试
+
+```bash
+npm test        # 单元测试（keymap、proof 计算、临时码字符集、配置原子写、坐标换算、文件名清理）+ 服务端 33 条用例
+npm run e2e     # 端到端：信令服务器(8877) + 两个 Electron 实例完整走一遍
+```
+
+e2e 的流程：A 打开允许远程协助 → B 输入 A 的 ID 连接 → 先输错验证码看到「还可以尝试 4 次」→ 输对码 → 等 `video.videoWidth > 0` → 在画面上移动、点击、滚轮、按键，检查 A 的 `input-log.jsonl` 里坐标在 0..1 → 快捷键菜单发组合键 → 剪贴板双向同步 → 发文件到 A 的下载目录（含重名）→ 断开后 A 的临时码已刷新、B 的历史设备里有 A → A 关闭允许后再连显示「对方未开启远程协助」→ 重新允许后点「重新连接」→ A 在悬浮条上断开 → 不能连接本机。全程收集所有窗口的 console error 和主进程 stderr，有报错就算失败。关键步骤截图保存在 `test/screenshots/e2e-*.png`。
+
+e2e 会短暂弹出 Electron 窗口，被控端用 FAKE 模式，不需要真实权限，也不会改动系统剪贴板（测试里对剪贴板打了桩）。
+
+## 打包
+
+```bash
+npm run dist:mac      # dist/EasyDesk-<版本>-mac-arm64.dmg 和 -mac-x64.dmg（未签名）
+npm run dist:win      # dist/EasyDesk-<版本>-win-x64.exe（NSIS 安装包）
+npm run dist:win:zip  # dist/EasyDesk-<版本>-win-x64.zip（免安装版，在 Mac 上也能打）
+```
+
+- 配置在 `package.json` 的 `build` 字段：appId `dev.prompt2app.easydesk`，mac 开了 hardenedRuntime，entitlements 在 `build/entitlements.mac.plist`，Info.plist 写了屏幕录制、辅助功能的用途说明；nut-js 的原生库通过 `asarUnpack` 放在 asar 外
+- 未签名的 dmg 第一次打开时要在 Finder 里右键 →「打开」；正式发布需要配置 Apple Developer ID 签名和公证（设置 `CSC_LINK`、`CSC_KEY_PASSWORD`，并去掉 `mac.identity: null`）
+- 在 Apple Silicon 的 Mac 上打 NSIS 安装包需要 Rosetta 2（electron-builder 自带的 makensis 是 x86_64 程序）；没装 Rosetta 时可以用 `dist:win:zip` 或 GitHub Actions
+- `.github/workflows/release.yml`：推 `v*` 标签或手动触发后，先跑测试，再在 `macos-latest` / `windows-latest` 上分别打包，产物上传到 Release
+
+## 许可
+
+MIT

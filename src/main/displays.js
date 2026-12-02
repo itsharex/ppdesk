@@ -1,0 +1,86 @@
+'use strict';
+// 显示器枚举：desktopCapturer 源与 screen.getAllDisplays() 按 display_id 对应。
+const { desktopCapturer, screen } = require('electron');
+
+const FAKE = process.env.EASYDESK_FAKE_SCREEN === '1';
+const FAKE_DISPLAY = Object.freeze({
+  id: 'fake-1',
+  name: 'Fake Display',
+  width: 1280,
+  height: 720,
+  primary: true,
+  sourceId: 'fake',
+});
+
+function isFakeScreen() {
+  return FAKE;
+}
+
+function physicalSize(d) {
+  const sf = d.scaleFactor || 1;
+  return {
+    width: Math.round(d.size.width * sf),
+    height: Math.round(d.size.height * sf),
+  };
+}
+
+/**
+ * @returns {Promise<Array<{id,name,width,height,primary,sourceId,scaleFactor,bounds}>>}
+ */
+async function getDisplays() {
+  if (FAKE) return [Object.assign({}, FAKE_DISPLAY, { scaleFactor: 1, bounds: { x: 0, y: 0, width: 1280, height: 720 } })];
+
+  const all = screen.getAllDisplays();
+  const primaryId = screen.getPrimaryDisplay().id;
+  let sources = [];
+  try {
+    sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+  } catch (e) {
+    console.warn('[displays] desktopCapturer.getSources 失败：', e.message);
+  }
+
+  const used = new Set();
+  const result = [];
+  all.forEach((d, idx) => {
+    let src = sources.find((s) => s.display_id && String(s.display_id) === String(d.id));
+    if (!src) {
+      // 部分平台 display_id 为空：按顺序兜底
+      if (sources[idx] && !sources[idx].display_id && !used.has(sources[idx].id)) src = sources[idx];
+      else src = sources.find((s) => !s.display_id && !used.has(s.id)) || null;
+    }
+    if (src) used.add(src.id);
+    const size = physicalSize(d);
+    const primary = d.id === primaryId;
+    result.push({
+      id: String(d.id),
+      name: (d.label && d.label.trim()) || (src && src.name) || `显示器 ${idx + 1}`,
+      width: size.width,
+      height: size.height,
+      primary,
+      sourceId: src ? src.id : null,
+      scaleFactor: d.scaleFactor || 1,
+      bounds: Object.assign({}, d.bounds),
+    });
+  });
+  // 主显示器排在最前
+  result.sort((a, b) => (b.primary ? 1 : 0) - (a.primary ? 1 : 0));
+  return result.filter((r) => r.sourceId);
+}
+
+/**
+ * 按 id 找 Electron Display（输入注入用）。找不到返回主显示器。
+ * FAKE 模式下返回 1280x720 的虚拟显示器。
+ */
+function findDisplay(displayId) {
+  if (FAKE) {
+    return { id: 'fake-1', bounds: { x: 0, y: 0, width: 1280, height: 720 }, scaleFactor: 1, fake: true };
+  }
+  const all = screen.getAllDisplays();
+  if (displayId !== undefined && displayId !== null) {
+    const d = all.find((x) => String(x.id) === String(displayId));
+    if (d) return d;
+  }
+  return screen.getPrimaryDisplay();
+}
+
+module.exports = { getDisplays, findDisplay, isFakeScreen, FAKE_DISPLAY };

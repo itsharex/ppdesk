@@ -1,0 +1,109 @@
+{
+  "name": "easydesk",
+  "productName": "易连远程",
+  "version": "0.1.0",
+  "description": "EasyDesk 易连远程：跨平台（macOS / Windows）远程桌面协助工具",
+  "main": "src/main/main.js",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "server": "node server/index.js",
+    "test": "node --test \"test/unit/*.test.js\" && npm --prefix server test",
+    "e2e": "node test/e2e/run.mjs",
+    "dist:mac": "electron-builder --mac",
+    "dist:win": "electron-builder --win --x64",
+    "dist": "electron-builder --mac --win",
+    "dist:win:zip": "electron-builder --win zip --x64"
+  },
+  "dependencies": {
+    "@nut-tree-fork/nut-js": "^4.2.6"
+  },
+  "devDependencies": {
+    "electron": "^45.6.0",
+    "electron-builder": "^26.18.0",
+    "playwright": "^1.65.2"
+  },
+  "build": {
+    "appId": "dev.prompt2app.easydesk",
+    "productName": "易连远程",
+    "copyright": "Copyright © 2026 EasyDesk",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "package.json",
+      "!**/*.map",
+      "!**/test/**",
+      "!**/*.md"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/@nut-tree-fork/libnut*/**",
+      "node_modules/@nut-tree-fork/node-mac-permissions/**",
+      "**/*.node"
+    ],
+    "artifactName": "EasyDesk-${version}-${os}-${arch}.${ext}",
+    "mac": {
+      "category": "public.app-category.utilities",
+      "icon": "build/icon.png",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "identity": null,
+      "extendInfo": {
+        "NSScreenCaptureUsageDescription": "易连远程需要录制屏幕，才能把本机画面发送给正在协助你的伙伴。",
+        "NSAppleEventsUsageDescription": "易连远程需要控制键盘和鼠标，伙伴才能远程操作本机。",
+        "NSAccessibilityUsageDescription": "易连远程需要辅助功能权限，伙伴才能远程操作本机的键盘和鼠标。",
+        "LSUIElement": false
+      }
+    },
+    "dmg": {
+      "title": "易连远程 ${version}",
+      "contents": [
+        {
+          "x": 140,
+          "y": 200
+        },
+        {
+          "x": 400,
+          "y": 200,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    },
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "易连远程"
+    }
+  },
+  "author": "EasyDesk"
+}

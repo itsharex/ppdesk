@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3d86ff"/>
+      <stop offset="1" stop-color="#1f5fe0"/>
+    </linearGradient>
+  </defs>
+  <rect x="80" y="80" width="864" height="864" rx="196" fill="url(#bg)"/>
+  <!-- 后面的屏幕 -->
+  <rect x="236" y="250" width="420" height="290" rx="36" fill="none" stroke="#ffffff" stroke-opacity="0.75" stroke-width="40"/>
+  <!-- 前面的屏幕 -->
+  <rect x="390" y="420" width="420" height="290" rx="36" fill="#1f5fe0" stroke="#ffffff" stroke-width="40"/>
+  <rect x="560" y="710" width="80" height="62" fill="#ffffff"/>
+  <rect x="500" y="766" width="200" height="40" rx="20" fill="#ffffff"/>
+  <!-- 连接箭头 -->
+  <path d="M520 565 h120 m-45 -45 l45 45 l-45 45" fill="none" stroke="#ffffff" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

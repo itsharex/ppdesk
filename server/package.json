@@ -1,0 +1,18 @@
+{
+  "name": "easydesk-server",
+  "version": "0.1.0",
+  "description": "易连远程 EasyDesk 信令服务器（Node 22 + ws）",
+  "main": "index.js",
+  "license": "MIT",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test --test-concurrency=1 \"test/*.test.js\""
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

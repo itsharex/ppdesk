@@ -1,0 +1,229 @@
+# 易连远程 EasyDesk — 设计规格（所有实现必须遵守本文件）
+
+类似「UU远程」的跨平台远程桌面工具，支持 macOS 与 Windows。原创名称与界面，不使用网易/UU 的名字、Logo、素材。
+
+## 1. 总体架构
+
+```
+控制端 Electron ──┐                         ┌── 被控端 Electron
+  viewer 窗口      │  WebSocket(JSON) 信令    │   host 隐藏窗口
+  (RTCPeerConnection)──── server/ (Node+ws) ───(RTCPeerConnection)
+        ◀═══════════ WebRTC 点对点：视频轨 + DataChannel(输入/控制/文件) ═══════════▶
+```
+
+- 技术栈：Electron 45（纯 JS，CommonJS，无打包器、无 TypeScript、无前端框架），`@nut-tree-fork/nut-js` 注入鼠标键盘，`ws` 作信令服务器。
+- 信令连接放在**主进程**（Node 22 自带全局 `WebSocket`，直接用它，不用 ws 包），主进程是消息路由中心；WebRTC 只在渲染进程（viewer 窗口 / host 窗口）里跑。
+- 服务器**不知道验证码**：验证在被控端用挑战-应答完成。
+
+## 2. 目录结构（谁负责哪些文件）
+
+```
+easydesk/
+  package.json              # Electron 应用（已建好，别删依赖）
+  SPEC.md
+  README.md                 # 集成阶段写
+  server/                   # 【服务端 agent】
+    package.json  index.js  lib/*.js  test/*.test.js  Dockerfile
+  (渲染进程不能 require，两端共享的常量直接写在各自文件里)
+  src/main/                 # 【主进程 agent】
+    main.js  signaling.js  store.js  session-manager.js  input.js  keymap.js  displays.js  tray.js
+  src/preload/              # 【主进程 agent】
+    app-preload.js  viewer-preload.js  host-preload.js  overlay-preload.js
+  src/renderer/app/         # 【主界面 agent】主窗口：index.html app.css app.js
+  src/renderer/viewer/      # 【远控会话 agent】控制端窗口：viewer.html viewer.css viewer.js
+  src/renderer/host/        # 【远控会话 agent】被控端隐藏窗口：host.html host.js
+  src/renderer/overlay/     # 【远控会话 agent】被控端悬浮条：overlay.html overlay.css overlay.js
+  src/renderer/common/      # 【远控会话 agent】rtc-common.js（两端共享的 DataChannel 消息编解码、ICE 处理、文件分片），以 <script> 引入，挂到 window.EDRtc
+  src/renderer/assets/      # 【主界面 agent】图标 SVG
+  build/                    # 【集成 agent】icon、entitlements.mac.plist
+  test/                     # 【集成 agent】e2e
+```
+
+渲染进程全部 `contextIsolation: true, nodeIntegration: false, sandbox: true`，只能通过 preload 暴露的 `window.easydesk` 访问能力。CSP：`default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; style-src 'self' 'unsafe-inline'`.
+
+## 3. 环境变量（测试与部署用）
+
+| 变量 | 作用 |
+|---|---|
+| `EASYDESK_SERVER` | 信令地址，默认 `ws://127.0.0.1:7788`（设置里也能改，环境变量优先） |
+| `EASYDESK_USER_DATA` | 覆盖 userData 目录；设置后**不加单实例锁**，用于同机跑两个实例 |
+| `EASYDESK_FAKE_SCREEN=1` | host 不抓真实屏幕，改用 1280x720 canvas 动画流（显示时间戳和移动方块），displays 返回一个假显示器 `{id:'fake-1',name:'Fake Display',width:1280,height:720,primary:true}` |
+| `EASYDESK_FAKE_INPUT=1` | 输入不调用 nut-js，改为逐行追加 JSON 到 `<userData>/input-log.jsonl` |
+| `EASYDESK_AUTO_ACCEPT=1` | 测试用：requireConfirm 时自动同意 |
+| `EASYDESK_SHOW_HOST=1` | host 窗口可见（调试） |
+| `EASYDESK_DOWNLOAD_DIR` | 覆盖接收文件的保存目录（默认系统「下载」目录），e2e 测试用 |
+
+服务端：`PORT`（默认 7788）、`HOST`（默认 0.0.0.0）、`DATA_FILE`（默认 `./data/devices.json`）、`ICE_SERVERS`（JSON 数组，默认 `[{"urls":"stun:stun.l.google.com:19302"},{"urls":"stun:stun.qq.com:3478"}]`）、`TURN_URL`/`TURN_USER`/`TURN_PASS`（可选，追加到 iceServers）。
+
+## 4. 信令协议（WebSocket，JSON 文本帧，单条 ≤ 64KB）
+
+### 客户端 → 服务器
+| type | 字段 | 说明 |
+|---|---|---|
+| `register` | `deviceId?`, `deviceKey?`, `name`, `platform`('mac'\|'win'\|'linux'), `version` | 首次不带 id/key；服务器分配 9 位数字 ID（首位非 0，不重复）和 32 字节随机 deviceKey(hex)。之后带上，服务器校验 sha256(key) 与存档一致才认这个 ID；不一致或不存在 → 分配新 ID。同一 ID 新连接上线时踢掉旧连接（给旧连接发 `kicked` 后关闭）。 |
+| `connect` | `targetId`, `connId` | 控制端请求。connId 由控制端生成（uuid）。服务器检查目标在线；建立会话记录 `{connId, a: 控制端id, b: 被控端id}`，转发 `incoming` 给被控端。每个控制端同时最多 5 个未完成会话；每 IP 每分钟最多 30 次 connect。 |
+| `signal` | `connId`, `data` | 只有该 connId 的两端可以互发，服务器原样转发给另一端（`{type:'signal', connId, from, data}`）。 |
+| `bye` | `connId`, `reason?` | 结束会话，转发 `{type:'bye', connId, from, reason}` 给另一端并删除会话。 |
+| `presence` | `ids: string[]`(≤200) | 查询在线状态 |
+| `rename` | `name` | 修改设备名 |
+| `ping` | — | 应用层心跳，回 `pong` |
+
+### 服务器 → 客户端
+| type | 字段 |
+|---|---|
+| `registered` | `deviceId`, `deviceKey`, `iceServers` |
+| `incoming` | `connId`, `from`(控制端 ID), `fromName`, `fromPlatform` |
+| `connect-error` | `connId`, `reason`: `'offline'\|'self'\|'rate-limited'\|'invalid'` |
+| `signal` / `bye` | 如上 |
+| `presence` | `online: {[id]: boolean}` |
+| `kicked` | — |
+| `pong` | — |
+| `error` | `message` |
+
+任一端 WebSocket 断开 → 服务器对其所有会话给另一端发 `bye`（reason `'peer-offline'`）。服务器 30s 一次 ws ping，60s 无响应断开。
+
+### 端到端 signal.data（经服务器转发，服务器不解析）
+被控端收到 `incoming` 后：
+1. 若「允许他人远程协助」关闭 → 发 `{kind:'auth-result', ok:false, reason:'disabled'}` 并 bye。
+2. 否则发 `{kind:'challenge', nonce: 16字节hex, hostName, hostPlatform}`。
+3. 控制端用户输入验证码后发 `{kind:'auth', proof: sha256hex(nonce + ':' + code.toUpperCase())}`。
+4. 被控端按验证方式依次比对临时码 / 固定密码（`timingSafeEqual`）。失败 → `{kind:'auth-result', ok:false, reason:'bad-code', remaining}`，同一 connId 最多试 5 次，同一控制端 ID 10 分钟内失败 10 次则拒绝该 ID 10 分钟（reason `'locked'`）。失败时**生成新 nonce** 重发 challenge。
+5. 若开启 requireConfirm → 被控端弹系统对话框「设备 XXX 请求远程控制本机，是否允许？」（30 秒超时拒绝，reason `'rejected'`）。
+6. 成功 → `{kind:'auth-result', ok:true}`，被控端主进程创建 host 窗口，host 窗口创建 RTCPeerConnection、加视频轨、建 DataChannel，发 `{kind:'offer', sdp}`；控制端回 `{kind:'answer', sdp}`；双方 `{kind:'ice', candidate}`（candidate 为 `RTCIceCandidate.toJSON()`）。
+7. 任一方结束发服务器 `bye`。会话结束后若 `refreshAfterSession` 则被控端刷新临时码。
+
+## 5. DataChannel
+
+host 创建两个通道：
+- `ctrl`（ordered, reliable）：JSON 文本消息
+- `file`（ordered, reliable）：文件传输，JSON 头 + ArrayBuffer 分片（16KB），`bufferedAmount` 超过 1MB 时等待 `bufferedamountlow`
+
+`ctrl` 消息（字段名都短）：
+| 方向 | 消息 |
+|---|---|
+| C→H | `{t:'mm', x, y}` 鼠标移动，x/y 为相对当前显示器的 0..1 浮点 |
+| C→H | `{t:'md', b}` / `{t:'mu', b}` 按下/抬起，b: 0 左 1 中 2 右 |
+| C→H | `{t:'wh', dx, dy}` 滚轮（像素，原始 deltaY 方向） |
+| C→H | `{t:'kd', code, key}` / `{t:'ku', code, key}` 用 `KeyboardEvent.code` |
+| C→H | `{t:'combo', keys:['ControlLeft','AltLeft','Delete']}` 组合键（Windows 下 Ctrl+Alt+Del 无法注入，忽略并回 `{t:'toast', msg}`） |
+| C→H | `{t:'clip', text}` 推送剪贴板文本到被控端 |
+| C→H | `{t:'switch-display', id}` |
+| C→H | `{t:'quality', level:'smooth'\|'balanced'\|'hd'}` → host 调整 maxBitrate/maxFramerate/scaleResolutionDownBy |
+| C→H | `{t:'release-all'}` 失焦时释放所有按下的键和鼠标键 |
+| H→C | `{t:'displays', list:[{id,name,width,height,primary}], current}` 连接建立后和切换后发送 |
+| H→C | `{t:'clip', text}` 被控端剪贴板变化（host 每 1s 轮询主进程，变化才发，单条 ≤ 1MB） |
+| H→C | `{t:'toast', msg}` |
+| 双向 | `{t:'ping', ts}` / `{t:'pong', ts}` 测延迟，2s 一次 |
+
+`file` 通道：`{t:'file-start', id, name, size}` → 若干 ArrayBuffer → `{t:'file-end', id}`；接收方存到「下载」目录（重名自动加 (1)），完成后回 `{t:'file-done', id, path}`（在 ctrl 通道回也可以，统一走 file 通道的 JSON 文本消息）。控制端可把文件拖进 viewer 窗口或点工具栏「发送文件」发给被控端。本期只做 控制端 → 被控端。
+
+## 6. 主进程 ⇄ 渲染进程 API（preload 暴露 `window.easydesk`，严格按此实现与调用）
+
+### app-preload.js（主窗口）
+```js
+window.easydesk = {
+  platform,                                   // 'mac' | 'win' | 'linux'
+  getState(): Promise<AppState>,
+  onState(cb: (AppState) => void): () => void, // 返回取消订阅函数；任何状态变化都推送完整 AppState
+  setAllowRemote(bool): Promise<void>,
+  setVerifyMode('temp'|'fixed'|'both'): Promise<void>,
+  refreshTempCode(): Promise<void>,
+  setFixedPassword(pw: string): Promise<{ok, error?}>, // 6-32 位；空字符串 = 清除
+  setSettings(partial: {deviceName?, refreshAfterSession?, requireConfirm?, serverUrl?, launchAtLogin?, defaultQuality?}): Promise<void>,
+  connect(targetId: string): Promise<{ok, error?}>,  // 打开 viewer 窗口；ID 去掉空格后需 9 位数字
+  getDevices(): Promise<Device[]>,
+  setDeviceFavorite(id, bool): Promise<void>,
+  setDeviceRemark(id, remark): Promise<void>,
+  removeDevice(id): Promise<void>,
+  copyText(text): Promise<void>,
+  openExternal(url): Promise<void>,            // 仅允许 https://
+  checkPermissions(): Promise<{screen:'granted'|'denied'|'not-determined'|'restricted'|'unknown', accessibility: boolean}>, // mac 有意义，win 返回 granted/true
+  openPermissionSettings(kind: 'screen'|'accessibility'): Promise<void>,
+  quit(): Promise<void>,                       // 集成阶段补充：菜单「退出」真正退出应用（关闭窗口只隐藏到托盘）
+}
+AppState = {
+  deviceId: string|null, deviceName, platform, online: boolean, serverUrl,
+  allowRemote: boolean, verifyMode, tempCode: string, hasFixedPassword: boolean,
+  refreshAfterSession: boolean, requireConfirm: boolean, launchAtLogin: boolean, defaultQuality,
+  activeSessions: [{connId, role:'host'|'controller', peerId, peerName, startedAt}],
+  version: string,
+}
+Device = { id, name, platform, remark, favorite: boolean, lastConnectedAt: number, online: boolean|null }
+```
+主进程每 30s（以及 getDevices 时）对历史设备发 presence 更新 online。
+
+### viewer-preload.js（控制端会话窗口，每个会话一个窗口，URL 带 `?connId=..&peerId=..`）
+```js
+window.easydesk = {
+  platform,
+  getSession(): Promise<{connId, peerId, peerName, iceServers, defaultQuality}>,
+  submitCode(code): void,                      // 由主进程计算 proof 并发 auth（主进程保存最近 challenge 的 nonce）
+  sendSignal(data): void,                      // 发 answer / ice 等
+  onSignal(cb: (data) => void): () => void,    // 收到 challenge/auth-result/offer/ice 等 data；另有本地事件 {kind:'connect-error', reason} 与 {kind:'bye', reason}
+  close(reason?): void,                        // 发 bye 并关闭窗口
+  setTitle(title): void,
+  readClipboard(): Promise<string>, writeClipboard(text): Promise<void>,
+  setFullScreen(bool): void, isFullScreen(): Promise<boolean>,
+  onWindowFocus(cb: (focused: boolean) => void): () => void,
+  rememberDevice({id, name, platform}): void,  // 认证成功后加入历史
+  getPathForFile(file: File): string,          // webUtils.getPathForFile（仅为显示名，可选）
+}
+```
+viewer 打开后先显示「正在连接 123 456 789…」，主进程发 `connect`；收到 challenge → 显示验证码输入框（8 位大写、可粘贴），收到 `auth-result ok:false` 显示原因并允许重试；ok 后等 offer。
+
+### host-preload.js（被控端隐藏窗口，每个会话一个，URL 带 `?connId=..`）
+```js
+window.easydesk = {
+  getSession(): Promise<{connId, peerId, peerName, iceServers, quality}>,
+  getDisplays(): Promise<[{id, name, width, height, primary, sourceId}]>, // sourceId 给 getUserMedia chromeMediaSourceId 用；FAKE_SCREEN 时 sourceId:'fake'
+  sendSignal(data): void, onSignal(cb): () => void,
+  input(evt): void,                            // 把 ctrl 通道的输入消息（mm/md/mu/wh/kd/ku/combo/release-all，附 displayId）交给主进程注入
+  readClipboard(): Promise<string>, writeClipboard(text): Promise<void>,
+  saveFileStart(id, name, size): Promise<{ok}>, saveFileChunk(id, ArrayBuffer): Promise<void>, saveFileEnd(id): Promise<{path}>, saveFileAbort(id): void,
+  sessionReady(): void,                        // DataChannel 打开后调用 → 主进程显示 overlay 悬浮条
+  close(reason?): void,
+  isFakeScreen: boolean,
+}
+```
+视频获取：`navigator.mediaDevices.getUserMedia({audio:false, video:{mandatory:{chromeMediaSource:'desktop', chromeMediaSourceId: sourceId, maxWidth, maxHeight, maxFrameRate:30}}})`。
+
+### overlay-preload.js（被控端悬浮条，屏幕顶部居中、置顶、可拖动，显示「设备 123 456 789（名字）正在远程控制本机 · 00:12:34  [断开]」，多个会话时显示数量）
+```js
+window.easydesk = { onSessions(cb), getSessions(): Promise<[...]>, disconnect(connId|'all'): void }
+```
+
+## 7. 主进程职责
+- `store.js`：JSON 文件存 `<userData>/config.json`（原子写：写 tmp 再 rename）。字段：deviceId, deviceKey, deviceName(默认 os.hostname()), allowRemote(默认 false，和截图一致), verifyMode('temp'), tempCode, fixedPassword（用 `safeStorage` 加密后 base64；不可用时明文并记日志）, refreshAfterSession(true), requireConfirm(false), serverUrl, launchAtLogin(false), defaultQuality('balanced'), devices[]。
+- 临时码：8 位，字符集 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`，`crypto.randomInt`。
+- `signaling.js`：自动重连（指数退避 1s→30s），25s 发一次 ping，状态变化推送 AppState。
+- `session-manager.js`：会话表、挑战 nonce、失败计数与锁定、requireConfirm 对话框、创建/销毁 viewer/host/overlay 窗口、把 signal 路由到正确窗口、会话结束刷新临时码。被控端最多同时 3 个会话。
+- `input.js`：nut-js 注入。`mouse.config.autoDelayMs = 0`、`keyboard.config.autoDelayMs = 0`。坐标：把 0..1 映射到所选显示器 `bounds`（Electron DIP），**Windows 上用 `screen.dipToScreenPoint` 转物理像素**，mac 用逻辑点。按下的键记录在集合里，release-all / 会话结束时全部抬起。nut-js 加载失败（缺权限/缺依赖）时不崩溃，记录错误并通过 toast 告诉控制端。
+- `keymap.js`：`KeyboardEvent.code` → nut-js `Key` 枚举的完整映射（字母、数字、F1-F12、方向、修饰键左右、Enter/Tab/Space/Backspace/Delete/Escape/Home/End/PageUp/PageDown/Insert、标点、小键盘、CapsLock）。跨平台修饰键：控制端 mac → 被控端 win 时把 Meta 映射成 Control；控制端 win → 被控端 mac 时把 Control 映射成 Meta（viewer 在消息里带 `fromPlatform`，host 主进程决定）。
+- `displays.js`：`desktopCapturer.getSources({types:['screen']})` 与 `screen.getAllDisplays()` 按 `display_id` 对应。
+- `tray.js`：托盘/菜单栏图标，菜单：显示主窗口、本机 ID（点击复制）、允许远程协助（勾选）、退出。关闭主窗口时隐藏到托盘而不是退出（mac 下 Dock 点击恢复）。
+- 权限（mac）：`systemPreferences.getMediaAccessStatus('screen')`、`systemPreferences.isTrustedAccessibilityClient(false)`；打开设置用 `x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture` / `?Privacy_Accessibility`。开启「允许他人远程协助」时若 mac 权限未授予，主界面要提示并给按钮。
+- 安全：所有窗口 `setWindowOpenHandler` 拒绝、`will-navigate` 阻止；IPC 只接受来自本应用 file:// 页面的 sender；校验所有 IPC 参数类型。
+- 被控端媒体权限：`session.setPermissionRequestHandler` 只允许本应用页面的 media；或用 `setDisplayMediaRequestHandler`。选 getUserMedia + chromeMediaSourceId 方案。
+
+## 8. 主界面视觉（参照用户截图，原创实现）
+- 窗口 1000x720，最小 860x600；mac 用 `titleBarStyle:'hiddenInset'`（红绿灯在左上），win 用默认框架或 `titleBarOverlay`。
+- 左侧栏 260px 浅灰 `#f5f5f7`：分组「我的设备」（展开箭头）→ 本机（显示本机名，Windows/mac 图标）、全部设备；分组「远程协助」→ 开始协助（默认选中，高亮圆角灰底）、收藏设备。
+- 右侧顶部标题栏：当前页标题（如「远程协助」），右上角胶囊形按钮组：会话（有活动会话时角标）、通知（占位，显示最近连接记录）、账号（点开显示“本机设备信息 / 无需登录”）、菜单（设置、关于、检查权限、退出）。
+- 「开始协助」页：
+  - 卡片「本设备」+ 右侧「允许他人远程协助」开关。关闭时卡片内容变灰（opacity .5）但仍可见。
+  - 「本设备 ID」大号数字 `835 948 575`（3-3-3 分组）；「验证方式：仅使用临时验证码 ⌃⌄」下拉（仅临时验证码 / 仅固定密码 / 临时验证码和固定密码）；验证码大号显示，眼睛按钮切换显示/隐藏（隐藏时 `••••••••`），齿轮按钮打开设置（刷新验证码、设置固定密码、每次远控结束刷新开关、需要本机确认开关），「复制并分享」按钮复制文本「我的易连远程设备 ID：835 948 575，验证码：LR7BWUPQ」并提示“已复制”；下方小字「每次远控结束刷新」。离线时 ID 显示「连接服务器中…」。
+  - 卡片「远控伙伴设备」：说明文字；「伙伴的设备 ID」输入框（自动 3-3-3 格式化，回车连接），「连接」按钮（ID 不足 9 位时禁用变灰）。下方「最近连接」横向卡片列表（最多 6 个，点击填入并连接）。
+- 「全部设备」页：历史设备卡片网格（平台图标、备注/名称、ID、在线圆点、上次连接时间、收藏星标、更多菜单：改备注/删除）、搜索框。
+- 「收藏设备」页：同上只显示收藏。
+- 「本机」页：本机信息（名称可编辑、ID、系统、版本、服务器状态、权限状态 + 去授权按钮）。
+- 设置弹窗：设备名、信令服务器地址、默认画质、开机启动、关于。
+- 配色：主色蓝 `#1f6fff`，正文 `#1d1d1f`，次要 `#86868b`，卡片 `#fafafa` + 1px `#e5e5ea` 边框 + 12px 圆角；字体 `-apple-system, "PingFang SC", "Microsoft YaHei", sans-serif`。所有图标为内联 SVG。
+
+## 9. viewer 窗口
+- 默认 1280x800，黑底，视频 `object-fit: contain` 居中；坐标换算要考虑 letterbox 黑边（只在视频画面区域内的事件才发送）。
+- 顶部居中可收起的悬浮工具栏：显示器切换、画质（流畅/均衡/高清）、适应窗口/原始大小、全屏、发送 Ctrl+Alt+Del / Win/Cmd 键 等快捷键菜单、剪贴板同步开关（默认开）、发送文件、延迟/码率/分辨率/帧率统计（getStats 每秒）、断开。
+- 键盘：viewer 获得焦点时捕获所有 keydown/keyup 并 preventDefault（Cmd+Q/Cmd+W 等本地快捷键在 viewer 里也转发；断开只能点按钮）。失焦发 `release-all`。
+- 鼠标移动节流到每帧一次（requestAnimationFrame）；右键阻止上下文菜单；滚轮转发。
+- 剪贴板：viewer 获得焦点时读本地剪贴板，与上次不同则发 `clip`；收到 host 的 clip 写入本地剪贴板。
+- 连接失败（ICE failed 15s）给出提示「无法建立点对点连接，可能需要配置 TURN 服务器」。
+- 断开后显示原因与「重新连接」按钮。
