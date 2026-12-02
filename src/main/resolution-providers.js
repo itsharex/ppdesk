@@ -120,11 +120,19 @@ try {
     'ERR|unknown action'
   }
 } catch {
-  'ERR|' + ($_.Exception.Message -replace '[\\r\\n|]', ' ')
+  # Non-ASCII (localized .NET / compiler messages) and backslash are escaped as \\uXXXX: redirected stdout uses the
+  # OEM code page (GBK on Chinese Windows), which Node would read as garbled UTF-8. Node turns them back (unescapePs).
+  $msg = $_.Exception.Message -replace '[\\r\\n|]', ' '
+  'ERR|' + [regex]::Replace($msg, '[^\\x20-\\x5B\\x5D-\\x7E]', { param($c) '\\u{0:x4}' -f [int][char]$c.Value })
 }
 `;
 
 const WIN_DEVICE_RE = /^\\\\\.\\DISPLAY\d{1,3}$/i;
+
+/** 还原 WIN_SCRIPT 报错里转义成 \\uXXXX 的非 ASCII 字符（中文）和反斜杠 */
+function unescapePs(text) {
+  return String(text || '').replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+}
 
 function execText(file, args, timeout) {
   return new Promise((resolve, reject) => {
@@ -156,7 +164,7 @@ function winProvider(opts) {
     const exe = fs.existsSync(ps1) ? ps1 : 'powershell.exe';
     const out = await execText(exe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath].concat(args));
     const parsed = R.parseWinOutput(out);
-    if (parsed.error) throw new Error(parsed.error);
+    if (parsed.error) throw new Error(unescapePs(parsed.error));
     return parsed;
   }
 
@@ -362,4 +370,4 @@ function createProvider({ dir, fakeResolution, fakeScreen }) {
   return unsupportedProvider('unsupported');
 }
 
-module.exports = { createProvider, winProvider, macProvider, mockProvider, WIN_SCRIPT, MAC_SCRIPT, osa };
+module.exports = { createProvider, winProvider, macProvider, mockProvider, WIN_SCRIPT, MAC_SCRIPT, osa, unescapePs };

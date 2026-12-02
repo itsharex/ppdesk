@@ -30,6 +30,23 @@ test('被控端统计：采集帧率、编码帧率、码率、受限原因与�
   assert.match(line, /光标 25\.0次\/s/);
 });
 
+test('被控端统计：重新抓屏（replaceTrack 换了 media-source，帧数从 0 算起）时不误报「采集 0fps」', () => {
+  const mk = (ts, srcId, cap, sources) => report([
+    { type: 'outbound-rtp', kind: 'video', timestamp: ts, mediaSourceId: srcId, framesEncoded: ts / 100, bytesSent: ts * 100, frameWidth: 1600, frameHeight: 900 },
+  ].concat(sources.map((id) => ({ type: 'media-source', kind: 'video', id, frames: id === srcId ? cap : 99999, width: 1600, height: 900 }))));
+  const a = R.pickVideoStats(mk(1000, 'SV1', 900, ['SV1']), 'outbound');
+  // 新源排在旧源前面也要按 mediaSourceId 取当前在用的那个
+  const b = R.pickVideoStats(mk(11000, 'SV2', 60, ['SV2', 'SV1']), 'outbound');
+  assert.equal(b.capId, 'SV2');
+  assert.equal(b.capFrames, 60);
+  const line = R.formatVideoLog(a, b, 'outbound');
+  assert.match(line, /采集 --fps\(1600×900\)（期间重新抓屏）/);
+  assert.doesNotMatch(line, /采集 0\.0fps/);
+  // 下一段同一个源照常算
+  const c = R.pickVideoStats(mk(21000, 'SV2', 360, ['SV2']), 'outbound');
+  assert.match(R.formatVideoLog(b, c, 'outbound'), /采集 30\.0fps/);
+});
+
 test('控制端统计：接收/解码帧率、丢帧、卡顿、丢包', () => {
   const mk = (ts, f, bytes, freezes, lost) => report([
     { type: 'inbound-rtp', kind: 'video', timestamp: ts, framesReceived: f, framesDecoded: f - 1, framesDropped: 0, bytesReceived: bytes,

@@ -629,9 +629,12 @@
     var o = { ts: 0, has: false };
     var transport = null;
     var pairs = {};
+    var sources = {};
+    var srcId = null;
     report.forEach(function (s) {
       var video = s.kind === 'video' || s.mediaType === 'video';
       if (direction === 'outbound' && s.type === 'outbound-rtp' && video) {
+        srcId = s.mediaSourceId || null;
         o.has = true;
         o.ts = s.timestamp;
         o.frames = s.framesEncoded || 0;
@@ -645,9 +648,7 @@
         o.keyFrames = s.keyFramesEncoded || 0;
         o.pli = s.pliCount || 0;
       } else if (direction === 'outbound' && s.type === 'media-source' && video) {
-        o.capFrames = s.frames || 0;
-        o.capWidth = s.width || 0;
-        o.capHeight = s.height || 0;
+        sources[s.id] = s;
       } else if (direction === 'inbound' && s.type === 'inbound-rtp' && video) {
         o.has = true;
         o.ts = s.timestamp;
@@ -668,6 +669,16 @@
         pairs[s.id] = s;
       }
     });
+    // 采集源：取发送端当前在用的那个（mediaSourceId）；replaceTrack（切换显示器 / 改分辨率后重新抓屏）后
+    // 会换成新的 media-source，帧数从 0 重新累计，formatVideoLog 据 capId 判断换没换源
+    var src = (srcId && sources[srcId]) || null;
+    if (!src) Object.keys(sources).forEach(function (k) { src = sources[k]; });
+    if (src) {
+      o.capId = src.id || '';
+      o.capFrames = src.frames || 0;
+      o.capWidth = src.width || 0;
+      o.capHeight = src.height || 0;
+    }
     var pair = transport && transport.selectedCandidatePairId ? pairs[transport.selectedCandidatePairId] : null;
     if (pair && typeof pair.availableOutgoingBitrate === 'number') o.avail = pair.availableOutgoingBitrate;
     return o;
@@ -690,7 +701,13 @@
     var size = cur.width && cur.height ? cur.width + '×' + cur.height : '--';
     if (direction === 'outbound') {
       if (cur.capFrames != null) {
-        parts.push('采集 ' + perSec(cur, p, 'capFrames', dt).toFixed(1) + 'fps' + (cur.capWidth ? '(' + cur.capWidth + '×' + cur.capHeight + ')' : ''));
+        var capSize = cur.capWidth ? '(' + cur.capWidth + '×' + cur.capHeight + ')' : '';
+        if (p !== cur && p.capId !== cur.capId) {
+          // 这段时间里重新抓过屏：新采集源的帧数从 0 算起，没法和上次相减，别记成「采集 0fps」误导排查
+          parts.push('采集 --fps' + capSize + '（期间重新抓屏）');
+        } else {
+          parts.push('采集 ' + perSec(cur, p, 'capFrames', dt).toFixed(1) + 'fps' + capSize);
+        }
       }
       parts.push('编码 ' + perSec(cur, p, 'frames', dt).toFixed(1) + 'fps');
       parts.push('发送 ' + formatBitrate(perSec(cur, p, 'bytes', dt) * 8));
