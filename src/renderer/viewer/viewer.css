@@ -119,7 +119,7 @@ body.state-ended #card-ended { display: block; }
   font: 600 22px/48px "SF Mono", Menlo, Consolas, monospace;
   letter-spacing: 6px;
   text-align: center;
-  text-transform: uppercase;
+  text-transform: none;
   outline: none;
   -webkit-user-select: text;
   user-select: text;

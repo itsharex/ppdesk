@@ -813,6 +813,10 @@
         pendingVerifyMode = null;
         if (await safe(api.setVerifyMode(m)) === FAIL) return;
         toast('固定密码已设置，验证方式已切换为「' + VERIFY_LABEL[m] + '」');
+      } else if (state.verifyMode === 'temp') {
+        // 只设了密码、验证方式还是「仅临时验证码」时固定密码不会生效，自动改为两者都可用
+        if (await safe(api.setVerifyMode('both')) === FAIL) return;
+        toast('固定密码已设置，验证方式已改为「' + VERIFY_LABEL.both + '」');
       } else toast(has ? '固定密码已修改' : '固定密码已设置');
       return true;
     };

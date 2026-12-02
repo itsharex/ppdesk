@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PORT = Number(process.env.E2E_PORT || 8877);
-const SERVER_URL = `ws://127.0.0.1:${PORT}`;
+const SERVER_URL = process.env.E2E_SERVER_URL || `ws://127.0.0.1:${PORT}`;
 const SHOTS = path.join(ROOT, 'test', 'screenshots');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ppdesk-e2e-'));
 const DIR_A = path.join(TMP, 'userA');
@@ -172,7 +172,7 @@ async function shot(page, name) {
 
 // ---------------------------------------------------------------- 主流程
 async function main() {
-  await startServer();
+  if (!process.env.E2E_SERVER_URL) await startServer();
 
   stepLog('启动 A（被控端，假屏幕 + 假输入）和 B（控制端）');
   const A = await launch('A', DIR_A, {
