@@ -572,6 +572,136 @@
     return { state: next, changed: false, action: 'hold' };
   }
 
+  // ---------------------------------------------------------------- 视频统计日志（每 10 秒一行，排查「卡」用）
+
+  var VIDEO_LOG_INTERVAL = 10000;
+
+  /**
+   * 从 getStats 报告里取视频收发的累计计数。direction: 'outbound'（被控端）/ 'inbound'（控制端）。
+   * 被控端额外取 media-source（采集源实际出了多少帧）——区分「抓屏不出帧」和「编码/网络跟不上」。
+   */
+  function pickVideoStats(report, direction) {
+    var o = { ts: 0, has: false };
+    var transport = null;
+    var pairs = {};
+    report.forEach(function (s) {
+      var video = s.kind === 'video' || s.mediaType === 'video';
+      if (direction === 'outbound' && s.type === 'outbound-rtp' && video) {
+        o.has = true;
+        o.ts = s.timestamp;
+        o.frames = s.framesEncoded || 0;
+        o.bytes = s.bytesSent || 0;
+        o.width = s.frameWidth || 0;
+        o.height = s.frameHeight || 0;
+        o.limit = s.qualityLimitationReason || '';
+        o.limitDur = s.qualityLimitationDurations || null;
+        o.target = s.targetBitrate || 0;
+        o.impl = s.encoderImplementation || '';
+        o.keyFrames = s.keyFramesEncoded || 0;
+        o.pli = s.pliCount || 0;
+      } else if (direction === 'outbound' && s.type === 'media-source' && video) {
+        o.capFrames = s.frames || 0;
+        o.capWidth = s.width || 0;
+        o.capHeight = s.height || 0;
+      } else if (direction === 'inbound' && s.type === 'inbound-rtp' && video) {
+        o.has = true;
+        o.ts = s.timestamp;
+        o.frames = s.framesDecoded || 0;
+        o.recvFrames = s.framesReceived || 0;
+        o.dropped = s.framesDropped || 0;
+        o.bytes = s.bytesReceived || 0;
+        o.width = s.frameWidth || 0;
+        o.height = s.frameHeight || 0;
+        o.freezes = s.freezeCount || 0;
+        o.freezeDur = s.totalFreezesDuration || 0;
+        o.lost = s.packetsLost || 0;
+        o.jitter = typeof s.jitter === 'number' ? Math.round(s.jitter * 1000) : null;
+        o.impl = s.decoderImplementation || '';
+      } else if (s.type === 'transport') {
+        transport = transport || s;
+      } else if (s.type === 'candidate-pair') {
+        pairs[s.id] = s;
+      }
+    });
+    var pair = transport && transport.selectedCandidatePairId ? pairs[transport.selectedCandidatePairId] : null;
+    if (pair && typeof pair.availableOutgoingBitrate === 'number') o.avail = pair.availableOutgoingBitrate;
+    return o;
+  }
+
+  function perSec(cur, prev, key, dt) {
+    var d = (Number(cur[key]) || 0) - (Number(prev[key]) || 0);
+    return dt > 0 && d > 0 ? d / dt : 0;
+  }
+
+  /**
+   * 两次 pickVideoStats 之间的一行日志。extra: {cursor: 次数}（这段时间收发的远端光标位置更新数）。
+   * 例（被控端）：采集 30fps 编码 30fps 发送 1.2 Mbps 目标 4.8 Mbps 可用 5.6 Mbps 1920×1080 受限 none
+   */
+  function formatVideoLog(prev, cur, direction, extra) {
+    if (!cur || !cur.has) return '无视频统计';
+    var dt = prev && prev.has && cur.ts > prev.ts ? (cur.ts - prev.ts) / 1000 : 0;
+    var p = prev && prev.has ? prev : cur;
+    var parts = [];
+    var size = cur.width && cur.height ? cur.width + '×' + cur.height : '--';
+    if (direction === 'outbound') {
+      if (cur.capFrames != null) {
+        parts.push('采集 ' + perSec(cur, p, 'capFrames', dt).toFixed(1) + 'fps' + (cur.capWidth ? '(' + cur.capWidth + '×' + cur.capHeight + ')' : ''));
+      }
+      parts.push('编码 ' + perSec(cur, p, 'frames', dt).toFixed(1) + 'fps');
+      parts.push('发送 ' + formatBitrate(perSec(cur, p, 'bytes', dt) * 8));
+      if (cur.target) parts.push('目标 ' + formatBitrate(cur.target));
+      if (cur.avail) parts.push('可用带宽 ' + formatBitrate(cur.avail));
+      parts.push(size);
+      var lim = '受限 ' + (cur.limit || '?');
+      if (cur.limitDur && p.limitDur && dt) {
+        var busy = ['cpu', 'bandwidth', 'other'].map(function (k) {
+          var d = (cur.limitDur[k] || 0) - (p.limitDur[k] || 0);
+          return d > 0.05 ? k + ' ' + d.toFixed(1) + 's' : '';
+        }).filter(Boolean);
+        if (busy.length) lim += '（' + busy.join(' ') + '）';
+      }
+      parts.push(lim);
+      var kf = (cur.keyFrames || 0) - (p.keyFrames || 0);
+      var pli = (cur.pli || 0) - (p.pli || 0);
+      if (kf > 0 || pli > 0) parts.push('关键帧 +' + kf + ' PLI +' + pli);
+    } else {
+      parts.push('接收 ' + perSec(cur, p, 'recvFrames', dt).toFixed(1) + 'fps');
+      parts.push('解码 ' + perSec(cur, p, 'frames', dt).toFixed(1) + 'fps');
+      parts.push('码率 ' + formatBitrate(perSec(cur, p, 'bytes', dt) * 8));
+      parts.push(size);
+      var dropped = (cur.dropped || 0) - (p.dropped || 0);
+      if (dropped > 0) parts.push('丢弃 ' + dropped + ' 帧');
+      var fz = (cur.freezes || 0) - (p.freezes || 0);
+      if (fz > 0) parts.push('卡顿 ' + fz + ' 次 ' + Math.max(0, (cur.freezeDur || 0) - (p.freezeDur || 0)).toFixed(1) + 's');
+      var lost = (cur.lost || 0) - (p.lost || 0);
+      if (lost > 0) parts.push('丢包 ' + lost);
+      if (cur.jitter != null) parts.push('抖动 ' + cur.jitter + 'ms');
+    }
+    if (extra && typeof extra.cursor === 'number' && dt) parts.push('光标 ' + (extra.cursor / dt).toFixed(1) + '次/s');
+    if (cur.impl) parts.push(cur.impl);
+    return parts.join(' ');
+  }
+
+  // ---------------------------------------------------------------- 远端光标
+
+  /**
+   * mapToVideo 的反向：远端显示器 0..1 坐标 → 相对 video 元素左上角的像素位置（object-fit: contain）。
+   * rect 只用 width/height。无法换算时返回 null。
+   */
+  function videoToElement(x, y, rect, vw, vh) {
+    if (!vw || !vh || !rect || !rect.width || !rect.height || !isFinite(x) || !isFinite(y)) return null;
+    var scale = Math.min(rect.width / vw, rect.height / vh);
+    var cw = vw * scale;
+    var ch = vh * scale;
+    return { left: (rect.width - cw) / 2 + x * cw, top: (rect.height - ch) / 2 + y * ch };
+  }
+
+  /** 光标位置是否明显变化（0..1 坐标，阈值约万分之五，2560 宽时约 1 像素） */
+  function cursorMoved(a, b) {
+    if (!a || !b) return a !== b;
+    return Math.abs(a.x - b.x) > 0.0005 || Math.abs(a.y - b.y) > 0.0005;
+  }
+
   function formatBitrate(bps) {
     if (!bps || bps < 0) return '0 Kbps';
     if (bps >= 1000000) return (bps / 1000000).toFixed(bps >= 10000000 ? 0 : 1) + ' Mbps';
@@ -657,6 +787,11 @@
 
   var api = Object.freeze({
     mapToVideo: mapToVideo,
+    videoToElement: videoToElement,
+    cursorMoved: cursorMoved,
+    VIDEO_LOG_INTERVAL: VIDEO_LOG_INTERVAL,
+    pickVideoStats: pickVideoStats,
+    formatVideoLog: formatVideoLog,
     CHUNK_SIZE: CHUNK_SIZE,
     HIGH_WATER: HIGH_WATER,
     LOW_WATER: LOW_WATER,

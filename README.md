@@ -77,6 +77,7 @@ PPDESK_USER_DATA=/tmp/ed-b npx electron .
 | `PPDESK_SERVER` | 信令地址（优先于设置里的地址） |
 | `PPDESK_USER_DATA` | 指定数据目录，设置后不做单实例限制 |
 | `PPDESK_FAKE_SCREEN=1` | 不抓屏，改发 1280x720 的测试动画 |
+| `PPDESK_FAKE_SCREEN_MODE` | 假屏幕内容：`anim`（默认动画）/ `desktop`（静止桌面，只在操作时变化，光标不进画面）/ `desktop-cursor`（光标画进画面） |
 | `PPDESK_FAKE_INPUT=1` | 不注入键鼠，改写到 `<数据目录>/input-log.jsonl` |
 | `PPDESK_AUTO_ACCEPT=1` | 开启「需要本机确认」时自动同意（测试用） |
 | `PPDESK_SHOW_HOST=1` | 显示被控端的 host 窗口（调试） |

@@ -14,6 +14,10 @@
   var DISCONNECT_GRACE = 10000;     // disconnected 状态持续多久算断开
   var PING_INTERVAL = 2000;
   var CLIP_POLL = 1000;
+  // 远端光标：轮询本机光标位置，变化时经 ctrl 通道发给控制端，由控制端自己画出来。
+  // 抓屏画面里不一定有光标（Windows 上光标可能不画进帧），只动鼠标时画面不变、编码器不出新帧，
+  // 控制端就看不到光标在动；单独发位置不依赖视频帧率，延迟只有一个 RTT。
+  var CURSOR_POLL = 33;
 
   var state = {
     session: null,
@@ -37,7 +41,11 @@
     abr: null,               // 弱网自适应码率状态 {ceiling, bitrate, goodSince}
     abrPrev: null,           // 上次采样 {packetsSent, packetsLost}
     abrBusy: false,
-    timers: { connect: null, disconnect: null, ping: null, clip: null, abr: null, iceLog: null },
+    cursorSent: undefined,   // 上次发给控制端的光标位置 {x,y}（0..1）/ null（不在当前显示器）
+    cursorBusy: false,
+    cursorCount: 0,          // 累计发出的光标更新数（视频日志里折算成每秒次数）
+    vlog: null,              // 上次视频统计采样 {stats, cursor}
+    timers: { connect: null, disconnect: null, ping: null, clip: null, abr: null, iceLog: null, cursor: null, vlog: null },
     t0: Date.now(),          // 会话开始时间（日志里的关键时间点都相对它）
     iceKey: '',              // 上次记日志的选中候选对
     firstFrameLogged: false,
@@ -119,10 +127,84 @@
     };
   }
 
+  /**
+   * PPDESK_FAKE_SCREEN_MODE=desktop / desktop-cursor：模拟真实桌面——静止背景 + 一个可拖动的窗口（标题栏可拖，
+   * 打字会出现在窗口里），只有内容变化时才重画（像真实抓屏一样，画面不变就不出新帧）。
+   * desktop-cursor 把光标画进画面；desktop 不画（模拟抓屏不含光标的情况）。
+   */
+  function createFakeDesktop(display, withCursor) {
+    var canvas = document.getElementById('fake-canvas') || document.createElement('canvas');
+    var w = (display && display.width) || 1280;
+    var h = (display && display.height) || 720;
+    canvas.width = w;
+    canvas.height = h;
+    var ctx = canvas.getContext('2d');
+    var cur = { x: w / 2, y: h / 2 };
+    var win = { x: 160, y: 120, w: 520, h: 320 };
+    var drag = null;
+    var text = '';
+    var dirty = true;
+    function draw() {
+      var g = ctx.createLinearGradient(0, 0, w, h);
+      g.addColorStop(0, '#1d3557');
+      g.addColorStop(1, '#457b9d');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      for (var i = 0; i < 6; i++) { ctx.fillRect(24, 24 + i * 90, 48, 48); }
+      ctx.fillStyle = '#f1faee';
+      ctx.fillRect(win.x, win.y, win.w, win.h);
+      ctx.fillStyle = '#e63946';
+      ctx.fillRect(win.x, win.y, win.w, 32);
+      ctx.fillStyle = '#fff';
+      ctx.font = '16px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('PP远程 · 测试窗口（拖动标题栏）', win.x + 12, win.y + 16);
+      ctx.fillStyle = '#1d3557';
+      ctx.textBaseline = 'top';
+      var lines = (text || '在这里打字…').match(/.{1,40}/g) || [''];
+      lines.slice(-12).forEach(function (l, i) { ctx.fillText(l, win.x + 12, win.y + 48 + i * 22); });
+      if (withCursor) {
+        ctx.fillStyle = '#000';
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(cur.x, cur.y); ctx.lineTo(cur.x, cur.y + 20); ctx.lineTo(cur.x + 5, cur.y + 15);
+        ctx.lineTo(cur.x + 13, cur.y + 15); ctx.closePath();
+        ctx.fill(); ctx.stroke();
+      }
+    }
+    var timer = setInterval(function () { if (dirty) { dirty = false; draw(); } }, 1000 / 60);
+    var stream = canvas.captureStream(30);
+    dirty = true; // 建流之后再画第一帧
+    return {
+      stream: stream,
+      cursor: function () { return { x: cur.x / w, y: cur.y / h }; },
+      refresh: function () { dirty = true; },
+      onInput: function (evt) {
+        if (evt.t === 'mm') {
+          var nx = evt.x * w, ny = evt.y * h;
+          if (drag) { win.x = nx - drag.dx; win.y = ny - drag.dy; dirty = true; }
+          if (withCursor && (nx !== cur.x || ny !== cur.y)) dirty = true;
+          cur.x = nx; cur.y = ny;
+        } else if (evt.t === 'md' && evt.b === 0) {
+          if (cur.x >= win.x && cur.x <= win.x + win.w && cur.y >= win.y && cur.y <= win.y + 32) drag = { dx: cur.x - win.x, dy: cur.y - win.y };
+        } else if (evt.t === 'mu') {
+          drag = null;
+        } else if (evt.t === 'kd' && evt.key && evt.key.length === 1) {
+          text += evt.key;
+          dirty = true;
+        }
+      },
+      stop: function () { clearInterval(timer); }
+    };
+  }
+
   async function captureDisplay(display) {
     if (ED.isFakeScreen || display.sourceId === 'fake') {
       if (state.fake) { state.fake.stop(); state.fake = null; }
-      var fake = createFakeStream(display);
+      var mode = ED.fakeScreenMode || 'anim';
+      var fake = mode === 'anim' ? createFakeStream(display) : createFakeDesktop(display, mode === 'desktop-cursor');
       state.fake = fake;
       return fake.stream;
     }
@@ -152,8 +234,11 @@
 
   // ---------------------------------------------------------------- 画质
 
-  /** level 为用户选的画质档位；自适应码率在档位上限以下调整（切换显示器时保留当前自适应码率） */
-  async function applyQuality(level) {
+  /**
+   * level 为画质档位；自适应码率在档位上限以下调整（切换显示器时保留当前自适应码率）。
+   * why：日志里标明是谁改的（被控端默认设置 / 控制端选择 / 切换显示器），排查「画质怎么变了」用
+   */
+  async function applyQuality(level, why) {
     if (!R.isQuality(level)) return;
     state.quality = level;
     var q = R.QUALITY[level];
@@ -195,7 +280,8 @@
         return;
       }
     }
-    log('画质', level, 'bitrate', enc.maxBitrate, 'fps', q.maxFramerate, 'scale', enc.scaleResolutionDownBy.toFixed(2));
+    log('画质', level, 'bitrate', enc.maxBitrate, 'fps', q.maxFramerate, 'scale', enc.scaleResolutionDownBy.toFixed(2),
+      '编码 ' + Math.round(w / enc.scaleResolutionDownBy) + '宽', why ? '（' + why + '）' : '');
   }
 
   // ---------------------------------------------------------------- 弱网自适应码率
@@ -309,7 +395,7 @@
     watchTrack(track);
     setPreview(stream);
     if (oldStream && oldStream !== stream) oldStream.getTracks().forEach(function (t) { t.stop(); });
-    await applyQuality(state.quality);
+    await applyQuality(state.quality, '切换显示器');
     sendDisplays();
     log('已切换到显示器', target.id, target.name);
   }
@@ -380,6 +466,7 @@
         return;
     }
     if (typeof msg.fromPlatform === 'string') evt.fromPlatform = msg.fromPlatform;
+    if (state.fake && state.fake.onInput) state.fake.onInput(evt);
     try {
       ED.input(evt);
     } catch (e) {
@@ -414,7 +501,7 @@
         if (R.isQuality(msg.level)) {
           var wasAuto = !!(state.abr && state.abr.bitrate < state.abr.ceiling);
           state.abr = null; // 用户重新选档：从新档位上限开始自适应
-          applyQuality(msg.level).then(function () { if (wasAuto) sendAbr(null); });
+          applyQuality(msg.level, '控制端选择').then(function () { if (wasAuto) sendAbr(null); });
         }
         break;
       default:
@@ -424,6 +511,7 @@
 
   function onCtrlOpen() {
     log('ctrl 通道已打开');
+    if (state.fake && state.fake.refresh) state.fake.refresh();
     sendDisplays();
     if (!state.ready) {
       state.ready = true;
@@ -434,6 +522,48 @@
     }, PING_INTERVAL);
     startClipboardPoll();
     state.timers.abr = setInterval(abrTick, R.ABR.INTERVAL);
+    state.timers.cursor = setInterval(pollCursor, CURSOR_POLL);
+    videoLogTick(true);
+    state.timers.vlog = setInterval(videoLogTick, R.VIDEO_LOG_INTERVAL);
+  }
+
+  // ---------------------------------------------------------------- 远端光标 / 视频统计日志
+
+  function sendCursor(p) {
+    var prev = state.cursorSent;
+    if (p) {
+      if (prev && !R.cursorMoved(p, prev)) return;
+      p = { x: Math.round(p.x * 10000) / 10000, y: Math.round(p.y * 10000) / 10000 };
+    } else if (prev === null) {
+      return;
+    }
+    if (R.sendJson(state.ctrl, p ? { t: 'cur', x: p.x, y: p.y } : { t: 'cur', hide: true })) {
+      state.cursorSent = p || null;
+      state.cursorCount++;
+    }
+  }
+
+  function pollCursor() {
+    if (state.cursorBusy || !state.current || !state.ctrl || state.ctrl.readyState !== 'open') return;
+    if (state.fake && state.fake.cursor) { sendCursor(state.fake.cursor()); return; }
+    if (!ED.getCursor) return;
+    state.cursorBusy = true;
+    ED.getCursor(state.current.id).then(function (p) {
+      state.cursorBusy = false;
+      sendCursor(p && isFinite(p.x) && isFinite(p.y) ? p : null);
+    }, function () { state.cursorBusy = false; });
+  }
+
+  /** 每 10 秒记一行：采集/编码帧率、发送码率、目标码率、受限原因（cpu/bandwidth）、光标更新频率 */
+  async function videoLogTick(baseline) {
+    var pc = state.pc;
+    if (!pc) return;
+    var cur;
+    try { cur = R.pickVideoStats(await pc.getStats(), 'outbound'); } catch (e) { return; }
+    var prev = state.vlog;
+    state.vlog = { stats: cur, cursor: state.cursorCount };
+    if (baseline === true || !prev || !prev.stats.has) return;
+    log('[视频]', R.formatVideoLog(prev.stats, cur, 'outbound', { cursor: state.cursorCount - prev.cursor }), '画质', state.quality);
   }
 
   function startClipboardPoll() {
@@ -734,7 +864,9 @@
     state.track = stream.getVideoTracks()[0];
     watchTrack(state.track);
     setPreview(stream);
-    log('抓屏已开始', since(), state.current.width + '×' + state.current.height);
+    var ts = state.track && state.track.getSettings ? state.track.getSettings() : {};
+    log('抓屏已开始', since(), state.current.width + '×' + state.current.height, '缩放', state.current.scaleFactor || 1,
+      '采集轨道', (ts.width || '?') + '×' + (ts.height || '?') + '@' + (ts.frameRate || '?') + 'fps');
 
     var pc = new RTCPeerConnection({ iceServers: Array.isArray(state.session.iceServers) ? state.session.iceServers : [] });
     state.pc = pc;
@@ -766,8 +898,8 @@
     await pc.setLocalDescription(offer);
     ED.sendSignal({ kind: 'offer', sdp: pc.localDescription.sdp });
     log('已发送 offer', since());
-    // 编码器参数需要在 setLocalDescription 之后设置
-    applyQuality(state.quality);
+    // 编码器参数需要在 setLocalDescription 之后设置；控制端连上后会再发它选的画质
+    applyQuality(state.quality, '被控端默认设置');
 
     state.timers.connect = setTimeout(function () {
       if (state.connected) return;

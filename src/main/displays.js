@@ -85,6 +85,21 @@ function findDisplay(displayId) {
 }
 
 /**
+ * 本机光标在某个显示器上的位置（0..1，相对显示器左上角），不在该显示器上时返回 null。
+ * getCursorScreenPoint 与 display.bounds 都是 DIP 坐标（Windows 缩放 150% 时也一致）。
+ */
+function cursorOnDisplay(displayId) {
+  const d = findDisplay(displayId);
+  const p = screen.getCursorScreenPoint();
+  const b = d.bounds;
+  if (!p || !b || !b.width || !b.height) return null;
+  const x = (p.x - b.x) / b.width;
+  const y = (p.y - b.y) / b.height;
+  if (!(x >= 0 && x < 1 && y >= 0 && y < 1)) return null;
+  return { x, y };
+}
+
+/**
  * Windows 上抓不到屏幕时，多半是远程桌面断开了（Windows 不再渲染这个会话）：
  * 自动把会话切回本机显示器，再试一次。
  */
@@ -103,4 +118,4 @@ async function getDisplays() {
   return [];
 }
 
-module.exports = { getDisplays, findDisplay, isFakeScreen, FAKE_DISPLAY };
+module.exports = { getDisplays, findDisplay, cursorOnDisplay, isFakeScreen, FAKE_DISPLAY };

@@ -37,7 +37,7 @@ if (!USER_DATA_OVERRIDE && !app.requestSingleInstanceLock()) {
 const { Store, QUALITIES, VERIFY_MODES } = require('./store');
 const { Signaling } = require('./signaling');
 const { SessionManager, RENDERER_DIR, PRELOAD_DIR } = require('./session-manager');
-const { getDisplays, isFakeScreen } = require('./displays');
+const { getDisplays, isFakeScreen, cursorOnDisplay } = require('./displays');
 const { createTray } = require('./tray');
 const devflags = require('./devflags');
 
@@ -708,6 +708,11 @@ function registerIpc() {
       sourceId: d.sourceId,
       scaleFactor: d.scaleFactor,
     }));
+  });
+
+  handle('host:cursor', ['host'], (r, e, displayId) => {
+    if (!isStr(displayId, 64)) return null;
+    return cursorOnDisplay(displayId);
   });
 
   on('host:input', ['host'], (r, e, evt) => {

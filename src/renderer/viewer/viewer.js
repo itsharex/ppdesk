@@ -15,6 +15,10 @@
   var ICE_TIMEOUT = 15000;       // 15s 未建立点对点连接 → 提示 TURN
   var DISCONNECT_GRACE = 10000;
   var PING_INTERVAL = 2000;
+  // 远端光标：本地鼠标刚动过（这么多毫秒内）时，对方光标的移动是我们自己造成的，不另画
+  var CURSOR_OWN_MS = 500;
+  // 对方光标与本地最后发出的位置相差超过这个比例（0..1 坐标）才算对方自己动了
+  var CURSOR_TOLERANCE = 0.003;
 
   var ICONS = {
     mac: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>',
@@ -59,7 +63,12 @@
     wheelX: 0,
     wheelY: 0,
     rafId: 0,
-    pan: { vx: 0, vy: 0 }
+    pan: { vx: 0, vy: 0 },
+    remoteCur: null,         // 对方光标 {x,y}（0..1），不在当前显示器时为 null
+    lastSentMove: null,      // 本地最后发出的鼠标位置 {x,y}
+    lastMoveAt: 0,
+    curCount: 0,             // 收到的光标更新数（视频日志用）
+    vlog: null
   };
 
   // ================================================================ 工具
@@ -199,6 +208,8 @@
     if (st.sampler) { st.sampler.stop(); st.sampler = null; }
     renderPath(null);
     onAbr({ auto: false });
+    st.remoteCur = null;
+    renderRemoteCursor();
     cancelAnimationFrame(st.rafId);
     st.rafId = 0;
     failPendingTransfers('连接已断开');
@@ -492,7 +503,9 @@
   video.addEventListener('playing', onVideoReady);
   video.addEventListener('resize', function () {
     if (st.scale === 'original') applyScale();
+    renderRemoteCursor();
   });
+  $('stage').addEventListener('scroll', renderRemoteCursor, { passive: true });
 
   // ================================================================ ctrl 通道
 
@@ -504,6 +517,9 @@
       clearTimer('ping');
       st.timers.ping = setInterval(function () { sendCtrl({ t: 'ping', ts: Date.now() }); }, PING_INTERVAL);
       sendCtrl({ t: 'ping', ts: Date.now() });
+      videoLogTick(true);
+      clearTimer('vlog');
+      st.timers.vlog = setInterval(videoLogTick, R.VIDEO_LOG_INTERVAL);
     };
     ch.onmessage = function (e) {
       var msg = R.parseJson(e.data);
@@ -513,6 +529,7 @@
         case 'clip': onRemoteClip(msg.text); break;
         case 'toast': if (msg.msg) toast(String(msg.msg), 4000); break;
         case 'abr': if (typeof msg.bitrate === 'number' && typeof msg.ceiling === 'number') onAbr(msg); break;
+        case 'cur': onRemoteCursor(msg); break;
         case 'ping': sendCtrl({ t: 'pong', ts: msg.ts }); break;
         case 'pong':
           if (typeof msg.ts === 'number') { st.rttApp = Math.max(0, Date.now() - msg.ts); renderRtt(); }
@@ -527,6 +544,20 @@
         if (st.phase !== 'ended') end('peer-closed', { fromPeer: true });
       }, 1200);
     };
+  }
+
+  /** 每 10 秒记一行：接收/解码帧率、码率、分辨率、卡顿、丢包、对方光标更新频率（写进 logs/ppdesk.log） */
+  function videoLogTick(baseline) {
+    var pc = st.pc;
+    if (!pc) return;
+    pc.getStats().then(function (report) {
+      if (st.pc !== pc) return;
+      var cur = R.pickVideoStats(report, 'inbound');
+      var prev = st.vlog;
+      st.vlog = { stats: cur, cursor: st.curCount };
+      if (baseline === true || !prev || !prev.stats.has) return;
+      vlog('[视频]', R.formatVideoLog(prev.stats, cur, 'inbound', { cursor: st.curCount - prev.cursor }), '画质', st.quality);
+    }).catch(function () { /* ignore */ });
   }
 
   function onDisplays(msg) {
@@ -696,7 +727,7 @@
   function flushInput() {
     st.rafId = 0;
     if (st.pendingMove) {
-      sendInput({ t: 'mm', x: st.pendingMove.x, y: st.pendingMove.y });
+      sendMove(st.pendingMove);
       st.pendingMove = null;
     }
     if (st.wheelX || st.wheelY) {
@@ -714,9 +745,63 @@
 
   function flushMoveNow() {
     if (st.pendingMove) {
-      sendInput({ t: 'mm', x: st.pendingMove.x, y: st.pendingMove.y });
+      sendMove(st.pendingMove);
       st.pendingMove = null;
     }
+  }
+
+  function sendMove(p) {
+    sendInput({ t: 'mm', x: p.x, y: p.y });
+    st.lastSentMove = { x: p.x, y: p.y };
+    st.lastMoveAt = Date.now();
+    renderRemoteCursor();
+  }
+
+  // ================================================================ 对方光标
+
+  function onRemoteCursor(msg) {
+    st.curCount++;
+    if (msg.hide) st.remoteCur = null;
+    else if (isFinite(msg.x) && isFinite(msg.y)) st.remoteCur = { x: clamp01(Number(msg.x)), y: clamp01(Number(msg.y)) };
+    else return;
+    renderRemoteCursor();
+  }
+
+  /** 对方光标是否是对方自己（或对方的程序）移动的：离本地最后发出的位置较远，且本地鼠标最近没在动 */
+  function remoteCursorIsTheirs() {
+    var c = st.remoteCur;
+    if (!c) return false;
+    var m = st.lastSentMove;
+    if (m && Math.abs(c.x - m.x) <= CURSOR_TOLERANCE && Math.abs(c.y - m.y) <= CURSOR_TOLERANCE) return false;
+    var wait = st.lastMoveAt + CURSOR_OWN_MS - Date.now();
+    if (wait > 0) {
+      // 本地刚动过：先不画，等这段时间过去再看（期间可能没有新的光标消息）
+      setTimer('cursorRecheck', renderRemoteCursor, wait + 20);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * 画对方光标：抓屏画面不一定带光标（Windows 上常见），只动鼠标时画面也不会更新，
+   * 所以对方自己移动鼠标时由控制端按被控端发来的坐标画出来；本地在操作时本地鼠标就是对方光标，不另画。
+   */
+  function renderRemoteCursor() {
+    var el = $('remote-cursor');
+    var show = st.phase === 'streaming' && remoteCursorIsTheirs();
+    if (show) {
+      var r = video.getBoundingClientRect();
+      var p = R.videoToElement(st.remoteCur.x, st.remoteCur.y, r, video.videoWidth, video.videoHeight);
+      var sr = $('stage').getBoundingClientRect();
+      var x = p ? r.left + p.left : -1;
+      var y = p ? r.top + p.top : -1;
+      if (!p || x < sr.left || x >= sr.right || y < sr.top || y >= sr.bottom) {
+        show = false;
+      } else {
+        el.style.transform = 'translate(' + Math.round(x) + 'px,' + Math.round(y) + 'px)';
+      }
+    }
+    el.classList.toggle('show', show);
   }
 
   function updatePan(e) {
@@ -907,6 +992,7 @@
       stage.scrollLeft = 0;
       stage.scrollTop = 0;
     }
+    renderRemoteCursor();
   }
 
   function setFullScreen(on) {
@@ -925,6 +1011,7 @@
     }).catch(function () { /* ignore */ });
   }
   window.addEventListener('resize', function () {
+    renderRemoteCursor();
     clearTimer('fsSync');
     st.timers.fsSync = setTimeout(syncFullScreen, 200);
   });

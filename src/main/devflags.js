@@ -14,6 +14,9 @@ module.exports = {
   AUTO_ACCEPT: flag('PPDESK_AUTO_ACCEPT'),
   SHOW_HOST: flag('PPDESK_SHOW_HOST'),
   FAKE_SCREEN: flag('PPDESK_FAKE_SCREEN'),
+  // 假屏幕的内容：anim（默认，时间戳+移动方块）/ desktop（静止桌面+可拖动窗口，只在有输入时变化，光标不画进画面）/
+  // desktop-cursor（同上，但把光标画进画面）。用来在本机复现「只移动鼠标时画面不变」等情况
+  FAKE_SCREEN_MODE: DEV && /^(anim|desktop|desktop-cursor)$/.test(process.env.PPDESK_FAKE_SCREEN_MODE || '') ? process.env.PPDESK_FAKE_SCREEN_MODE : 'anim',
   FAKE_INPUT: flag('PPDESK_FAKE_INPUT'),
   DOWNLOAD_DIR: DEV ? process.env.PPDESK_DOWNLOAD_DIR || '' : '',
 };

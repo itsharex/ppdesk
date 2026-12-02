@@ -45,6 +45,27 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 }
 #stage.original #video { flex: none; }
 body:not(.state-streaming) #video { visibility: hidden; }
+/* 对方的光标（左上角即热点）；对方自己移动鼠标时才显示，本地鼠标在操作时隐藏 */
+#remote-cursor {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 5;
+  pointer-events: none;
+  display: none;
+  will-change: transform;
+}
+#remote-cursor.show { display: block; }
+body:not(.state-streaming) #remote-cursor { display: none; }
+#remote-cursor svg {
+  display: block;
+  width: 16px;
+  height: 22px;
+  fill: #fff;
+  stroke: #000;
+  stroke-width: 1.3;
+  filter: drop-shadow(0 0 2px rgba(31, 111, 255, .9));
+}
 #stage::-webkit-scrollbar { width: 10px; height: 10px; }
 #stage::-webkit-scrollbar-thumb { background: rgba(255,255,255,.25); border-radius: 5px; }
 #stage::-webkit-scrollbar-corner { background: #000; }

@@ -13,6 +13,8 @@
       <video id="video" autoplay playsinline muted></video>
     </div>
   </div>
+  <!-- 对方的光标：被控端单独发来的位置（不依赖视频帧），对方自己移动鼠标时显示 -->
+  <div id="remote-cursor" aria-hidden="true"><svg viewBox="0 0 16 22"><path d="M1 1v17l4.2-4.1 2.9 6.6 2.6-1.1-2.9-6.5H14z"/></svg></div>
 
   <!-- 连接流程面板 -->
   <div id="panel" class="panel-layer">

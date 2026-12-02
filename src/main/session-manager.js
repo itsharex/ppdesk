@@ -5,11 +5,12 @@ const { EventEmitter } = require('events');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { app, BrowserWindow, dialog, screen } = require('electron');
+const { app, BrowserWindow, dialog, screen, powerSaveBlocker } = require('electron');
 const input = require('./input');
 const auth = require('./auth');
 const devflags = require('./devflags');
 const { sanitizeFileName } = require('./filename');
+const { createPowerBlock } = require('./power-block');
 
 const RENDERER_DIR = path.join(__dirname, '..', 'renderer');
 const PRELOAD_DIR = path.join(__dirname, '..', 'preload');
@@ -124,6 +125,8 @@ class SessionManager extends EventEmitter {
     this.overlay = null;
     this._ov = null; // 悬浮条形态（展开/小标签、位置锚点、轮询定时器）
     this.presenceTimer = setInterval(() => this.pollPresence(), PRESENCE_INTERVAL_MS);
+    // 被控期间阻止系统睡眠 / 熄屏（会话状态每次变化时在 _changed 里更新）
+    this.power = createPowerBlock(powerSaveBlocker, (...a) => this.log(...a));
   }
 
   // =================== 公共：状态 ===================
@@ -145,6 +148,7 @@ class SessionManager extends EventEmitter {
   }
 
   _changed() {
+    this.power.update(this._hostCount(['active']) > 0);
     this.emit('change');
   }
 
@@ -870,7 +874,7 @@ class SessionManager extends EventEmitter {
       skipTaskbar: !SHOW_HOST,
       webPreferences: baseWebPreferences('host-preload.js', {
         backgroundThrottling: false,
-        additionalArguments: devflags.FAKE_SCREEN ? ['--ppdesk-fake-screen'] : [],
+        additionalArguments: devflags.FAKE_SCREEN ? ['--ppdesk-fake-screen', '--ppdesk-fake-screen-mode=' + devflags.FAKE_SCREEN_MODE] : [],
       }),
     });
     h.win = win;

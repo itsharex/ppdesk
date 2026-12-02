@@ -142,7 +142,34 @@ async function launch(tag, userData, extraEnv) {
     globalThis.__e2eCursor = null;
     screen.getCursorScreenPoint = () => globalThis.__e2eCursor || { x: -99999, y: -99999 };
   });
+  // 记录 powerSaveBlocker 的调用（被控期间应阻止系统睡眠，结束后恢复）
+  await app.evaluate(({ powerSaveBlocker }) => {
+    globalThis.__e2ePower = [];
+    const start = powerSaveBlocker.start.bind(powerSaveBlocker);
+    const stop = powerSaveBlocker.stop.bind(powerSaveBlocker);
+    powerSaveBlocker.start = (type) => {
+      const id = start(type);
+      globalThis.__e2ePower.push({ op: 'start', type, id });
+      return id;
+    };
+    powerSaveBlocker.stop = (id) => {
+      globalThis.__e2ePower.push({ op: 'stop', id });
+      return stop(id);
+    };
+  });
   return { app, main, tag };
+}
+
+/** 正在生效的 powerSaveBlocker：[{id, type}] */
+function powerBlocks(inst) {
+  return inst.app.evaluate(({ powerSaveBlocker }) => {
+    const live = new Map();
+    for (const e of globalThis.__e2ePower) {
+      if (e.op === 'start') live.set(e.id, e.type);
+      else live.delete(e.id);
+    }
+    return Array.from(live, ([id, type]) => ({ id, type, started: powerSaveBlocker.isStarted(id) }));
+  });
 }
 
 // 被控端悬浮条窗口的位置大小
@@ -379,6 +406,11 @@ async function main() {
   await waitFor(() => A.main.locator('#badge-sessions').evaluate((e) => !e.classList.contains('hidden') && e.textContent.trim() === '1'), 'A 会话角标显示 1', 5000);
   await waitFor(() => B.main.locator('#badge-sessions').evaluate((e) => !e.classList.contains('hidden') && e.textContent.trim() === '1'), 'B 会话角标显示 1', 5000);
 
+  stepLog('被控期间 A 阻止系统睡眠，B（控制端）不阻止');
+  const pbA = await powerBlocks(A);
+  assert(pbA.length === 1 && pbA[0].type === 'prevent-display-sleep' && pbA[0].started, 'A 应有一个生效的 prevent-display-sleep：' + JSON.stringify(pbA));
+  assert((await powerBlocks(B)).length === 0, 'B 不应阻止睡眠');
+
   stepLog('在画面上移动、点击、按键，检查 A 的 input-log.jsonl');
   const box = await viewer.locator('#video').boundingBox();
   assert(box && box.width > 0, 'video 尺寸');
@@ -423,6 +455,38 @@ async function main() {
   const kdA = evts.find((e) => e.t === 'kd' && e.code === 'KeyA');
   assert(kdA.mapped === 'A', 'KeyA 应映射为 nut-js Key.A');
   log(`输入事件 ${evts.length} 条，最后一次移动 x=${lastMm.x.toFixed(3)} y=${lastMm.y.toFixed(3)} → (${lastMm.px},${lastMm.py})`);
+
+  stepLog('对方自己移动鼠标：控制端按被控端发来的坐标画出对方光标，本地一动鼠标就隐藏');
+  await setCursor(A, { x: 320, y: 540 }); // 假显示器 1280×720 上的 (0.25, 0.75)
+  const rc = await waitFor(() => viewer.evaluate(() => {
+    const el = document.getElementById('remote-cursor');
+    if (!el.classList.contains('show')) return null;
+    const r = el.getBoundingClientRect();
+    return { x: r.left, y: r.top };
+  }), '控制端显示对方光标', 5000, 50);
+  {
+    const vb = await viewer.locator('#video').boundingBox();
+    const sc = Math.min(vb.width / 1280, vb.height / 720);
+    const ex = vb.x + (vb.width - 1280 * sc) / 2 + 0.25 * 1280 * sc;
+    const ey = vb.y + (vb.height - 720 * sc) / 2 + 0.75 * 720 * sc;
+    assert(Math.abs(rc.x - ex) <= 2 && Math.abs(rc.y - ey) <= 2, `对方光标位置应约为 (${ex.toFixed(0)},${ey.toFixed(0)})，实际 (${rc.x},${rc.y})`);
+  }
+  await shot(viewer, '04c-viewer-remote-cursor');
+  // 对方继续移动：位置跟着变
+  await setCursor(A, { x: 960, y: 180 });
+  await waitFor(() => viewer.evaluate((x0) => {
+    const el = document.getElementById('remote-cursor');
+    return el.classList.contains('show') && el.getBoundingClientRect().left > x0 + 50;
+  }, rc.x), '对方光标跟着移动', 5000, 50);
+  // 本地鼠标在画面上一动，对方光标就是本地鼠标，不另画
+  await viewer.mouse.move(box.x + box.width * 0.6, box.y + box.height * 0.4);
+  await waitFor(() => viewer.evaluate(() => !document.getElementById('remote-cursor').classList.contains('show')), '本地移动鼠标后隐藏对方光标', 3000, 50);
+  // 真实系统里对方光标会被移到本地鼠标处（假输入不会动光标，这里手动对齐）
+  const mmNow = await waitFor(() => readInputLog().filter((e) => e.t === 'mm').pop(), '最后一次移动');
+  await setCursor(A, { x: mmNow.px, y: mmNow.py });
+  await sleep(900);
+  assert(!(await viewer.evaluate(() => document.getElementById('remote-cursor').classList.contains('show'))), '本地停下后（对方光标就在本地鼠标处）也不应显示');
+  await setCursor(A, null);
 
   stepLog('快捷键菜单：发送组合键（菜单打开期间工具栏不收起）');
   await showToolbar(viewer);
@@ -489,6 +553,7 @@ async function main() {
   log(`A 临时码 ${tempBefore} → ${tempAfter}`);
   const lastRelease = readInputLog().filter((e) => e.t === 'release-all').pop();
   assert(lastRelease, '会话结束应 release-all');
+  await waitFor(async () => (await powerBlocks(A)).length === 0, '会话结束后 A 恢复系统睡眠', 5000);
 
   stepLog('B 的历史设备里有 A');
   const devB = readConfig(DIR_B).devices;

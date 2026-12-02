@@ -4,6 +4,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 // 只认主进程传入的启动参数（正式安装包里主进程不会传）
 const isFakeScreen = process.argv.includes('--ppdesk-fake-screen');
+const modeArg = process.argv.find((a) => a.startsWith('--ppdesk-fake-screen-mode='));
+const fakeScreenMode = isFakeScreen && modeArg ? modeArg.slice('--ppdesk-fake-screen-mode='.length) : 'anim';
 
 contextBridge.exposeInMainWorld('ppdesk', {
   getSession: () => ipcRenderer.invoke('host:getSession'),
@@ -18,6 +20,8 @@ contextBridge.exposeInMainWorld('ppdesk', {
     return () => ipcRenderer.removeListener('session:signal', listener);
   },
   input: (evt) => ipcRenderer.send('host:input', evt),
+  // 本机光标在该显示器上的位置 {x, y}（0..1），不在该显示器上时为 null
+  getCursor: (displayId) => ipcRenderer.invoke('host:cursor', displayId),
   readClipboard: () => ipcRenderer.invoke('clip:read'),
   writeClipboard: (text) => ipcRenderer.invoke('clip:write', text),
   saveFileStart: (id, name, size) => ipcRenderer.invoke('host:fileStart', id, name, size),
@@ -27,4 +31,5 @@ contextBridge.exposeInMainWorld('ppdesk', {
   sessionReady: () => ipcRenderer.send('host:ready'),
   close: (reason) => ipcRenderer.send('host:close', typeof reason === 'string' ? reason : 'host-closed'),
   isFakeScreen,
+  fakeScreenMode,
 });

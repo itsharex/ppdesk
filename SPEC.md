@@ -49,6 +49,7 @@ ppdesk/
 | `PPDESK_SERVER` | 信令地址，默认 `wss://desk.prompt2app.dev`（官方中心服务器，香港；设置里也能改，环境变量优先） |
 | `PPDESK_USER_DATA` | 覆盖 userData 目录；设置后**不加单实例锁**，用于同机跑两个实例 |
 | `PPDESK_FAKE_SCREEN=1` | host 不抓真实屏幕，改用 1280x720 canvas 动画流（显示时间戳和移动方块），displays 返回一个假显示器 `{id:'fake-1',name:'Fake Display',width:1280,height:720,primary:true}` |
+| `PPDESK_FAKE_SCREEN_MODE` | 假屏幕内容：`anim`（默认）/ `desktop`（静止桌面 + 可拖动窗口、可打字，只在内容变化时出新帧，光标不画进画面，模拟 Windows 抓屏不带光标）/ `desktop-cursor`（同上但光标画进画面）。排查帧率问题用 |
 | `PPDESK_FAKE_INPUT=1` | 输入不调用 nut-js，改为逐行追加 JSON 到 `<userData>/input-log.jsonl` |
 | `PPDESK_AUTO_ACCEPT=1` | 测试用：requireConfirm 时自动同意 |
 | `PPDESK_SHOW_HOST=1` | host 窗口可见（调试） |
@@ -130,12 +131,18 @@ host 创建两个通道：
 | H→C | `{t:'clip', text}` 被控端剪贴板变化（host 每 1s 轮询主进程，变化才发）。DataChannel 单条消息上限是 SCTP maxMessageSize（Chromium 256KB），剪贴板按 JSON 序列化后的 UTF-8 字节限制在 200KB，超出不同步并 toast 提示；发送成功后才记为已同步 |
 | H→C | `{t:'toast', msg}` |
 | H→C | `{t:'abr', auto, bitrate, ceiling, loss, rtt}` 弱网自适应码率状态变化时发送：`auto` 为 bitrate < ceiling（档位上限），viewer 统计栏显示「自动降码率」，悬停显示丢包率/RTT |
+| H→C | `{t:'cur', x, y}` / `{t:'cur', hide:true}` 被控端本机光标在当前显示器上的位置（0..1），host 每 33ms 查一次主进程（`screen.getCursorScreenPoint`），变化才发；不在当前显示器上发 hide。抓屏画面不一定带光标（Windows 上光标可能不画进帧，只动鼠标时画面不变、编码器不出新帧），由控制端自己画（见第 9 节） |
 | 双向 | `{t:'ping', ts}` / `{t:'pong', ts}` 测延迟，2s 一次 |
 
 `file` 通道：`{t:'file-start', id, name, size}` → 若干 ArrayBuffer → `{t:'file-end', id}`；接收方把分片攒到约 1MB 再写盘，待写入超过 8MB 时回 `{t:'file-pause'}`，降到 2MB 以下回 `{t:'file-resume'}`，发送方据此暂停/继续；接收方存到「下载」目录（重名自动加 (1)），完成后回 `{t:'file-done', id, path}`（在 ctrl 通道回也可以，统一走 file 通道的 JSON 文本消息）。控制端可把文件拖进 viewer 窗口或点工具栏「发送文件」发给被控端。本期只做 控制端 → 被控端。
 
 ### 弱网自适应码率（host）
 host 每 2s 读 `getStats` 的视频 `outbound-rtp.packetsSent` 与 `remote-inbound-rtp.packetsLost / roundTripTime`，按两次采样差值算丢包率（发包 < 20 个不判断），在用户所选画质档位的 `maxBitrate` 之下调整编码器 `maxBitrate`：丢包 > 5% 立即降 30%（下限 max(300 Kbps, 档位 10%)）；丢包 < 1% 持续 10s 后每 2s 回升档位上限的 10%，直到上限；1%~5% 保持并重新计时。用户切换画质档位时从新档位上限重新开始；切换显示器保留当前自适应码率。纯逻辑在 `rtc-common.js`（`computeLossRate` / `createAbrState` / `abrStep`），有单元测试。
+
+### 视频统计日志 / 被控期间不睡眠
+- host 与 viewer 每 10s 各记一行 `[视频]` 日志（`rtc-common.js` 的 `pickVideoStats` / `formatVideoLog`）。host：采集帧率（`media-source.frames`，抓屏实际出了多少帧）、编码帧率、发送码率、目标码率、可用带宽、编码分辨率、`qualityLimitationReason` 及这段时间 cpu/bandwidth 受限秒数、关键帧/PLI、光标更新频率；viewer：接收/解码帧率、码率、分辨率、丢帧、卡顿、丢包、抖动、光标更新频率。「采集帧率低」= 抓屏不出帧（画面没变或抓屏慢），「采集高编码低」= 编码器/网络跟不上。
+- host 的「画质」日志标明来源：被控端默认设置（会话开始，控制端连上后会覆盖）/ 控制端选择 / 切换显示器。
+- 主进程有活跃的被控会话时 `powerSaveBlocker.start('prevent-display-sleep')`，全部结束时 stop（`src/main/power-block.js`，在 SessionManager `_changed` 里更新）。
 
 ## 6. 主进程 ⇄ 渲染进程 API（preload 暴露 `window.ppdesk`，严格按此实现与调用）
 
@@ -248,6 +255,7 @@ window.ppdesk = { onSessions(cb), getSessions(): Promise<[...]>, disconnect(conn
 - 默认 1280x800，黑底，视频 `object-fit: contain` 居中；坐标换算要考虑 letterbox 黑边（只在视频画面区域内的事件才发送）。
 - 顶部居中可收起的悬浮工具栏：显示器切换、画质（流畅/均衡/高清）、适应窗口/原始大小、全屏、发送 Ctrl+Alt+Del / Win/Cmd 键 等快捷键菜单、剪贴板同步开关（默认开）、发送文件、延迟/码率/分辨率/帧率/连接类型统计（getStats 每秒）、断开。
 - 键盘：viewer 获得焦点时捕获所有 keydown/keyup 并 preventDefault（Cmd+Q/Cmd+W 等本地快捷键在 viewer 里也转发）。失焦发 `release-all`。控制端是 mac 时 CapsLock 的每次事件都按「按一下」（kd+ku）发送。远控进行中关闭窗口（标题栏关闭按钮、Windows 的 Alt+F4）会先弹确认框；Win 键、Alt+Tab 会作用在本机，请用快捷键菜单发送。
+- 对方光标：收到 host 的 `cur` 后，在画面上（按 letterbox 换算位置，`EDRtc.videoToElement`）画一个带蓝色光晕的箭头，只在「对方自己移动」时显示：光标位置离本地最后发出的 `mm` 超过 0.3%，且本地鼠标 500ms 内没动；本地鼠标一动就隐藏（本地鼠标就是对方光标）。
 - 鼠标移动节流到每帧一次（requestAnimationFrame）；远程画面阶段右键阻止上下文菜单（验证码输入框可右键粘贴）；滚轮转发。
 - 剪贴板：viewer 获得焦点时读本地剪贴板，与上次不同则发 `clip`；收到 host 的 clip 写入本地剪贴板。
 - 统计栏连接类型：取 selected candidate-pair，本地候选 host/srflx/prflx 显示「直连」（绿色），本地 relay 显示「中转 UDP/TCP/TLS」（`relayProtocol`，黄色），本地非 relay 但对端 relay 显示「中转（对方）」；悬停显示双方候选类型和 RTT。host 发来 `abr` 且 auto 时显示「自动降码率」。
