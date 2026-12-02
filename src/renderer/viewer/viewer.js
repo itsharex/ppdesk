@@ -1685,6 +1685,8 @@
         if (!tf) break;
         var ch = st.file;
         if (!ch || ch.readyState !== 'open') break;
+        // DTLS 远端证书核对通过前不发文件（file 通道的 onopen 经闸门包装，核对通过后会再调一次 pumpFiles）
+        if (!st.gate || !st.gate.passed) break;
         tf.status = 'sending';
         renderTransfer(tf);
         try {
