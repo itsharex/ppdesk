@@ -19,8 +19,8 @@
     "server": "node server/index.js",
     "test": "node --test \"test/unit/*.test.js\" && npm --prefix server test",
     "e2e": "node test/e2e/run.mjs",
-    "dist:mac": "electron-builder --mac && node scripts/verify-mac-sign.js",
-    "dist:win": "electron-builder --win --x64",
+    "dist:mac": "electron-builder --mac --publish never && node scripts/verify-mac-sign.js",
+    "dist:win": "electron-builder --win --x64 --publish never",
     "dist": "electron-builder --mac --win",
     "dist:win:zip": "electron-builder --win zip --x64",
     "verify:mac-sign": "node scripts/verify-mac-sign.js"

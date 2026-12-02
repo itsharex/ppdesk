@@ -37,7 +37,7 @@ jobs:
           cache: npm
       - run: npm ci
       - name: 打包
-        run: npm run ${{ matrix.script }} -- --publish never
+        run: npm run ${{ matrix.script }}
         env:
           # 未配置签名证书时跳过签名；配置后在仓库 Secrets 里设置 CSC_LINK / CSC_KEY_PASSWORD
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
