@@ -138,7 +138,7 @@ host 创建三个通道：
 | H→C | `{t:'toast', msg}` |
 | H→C | `{t:'abr', auto, bitrate, ceiling, loss, rtt}` 弱网自适应码率状态变化时发送：`auto` 为 bitrate < ceiling（档位上限），viewer 统计栏显示「自动降码率」，悬停显示丢包率/RTT |
 | H→C | `{t:'cur', x, y, s?}` / `{t:'cur', hide:true}` 被控端本机光标在当前显示器上的位置（0..1），host 每 33ms 查一次主进程（`screen.getCursorScreenPoint`），位置或形状变化才发；不在当前显示器上发 hide。`s` 为指针形状，只在变化时带：`arrow` / `text` / `hand` / `wait` / `progress` / `crosshair` / `move` / `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` / `not-allowed` / `help` / `none`（目前只有 Windows host 能取到：常驻 PowerShell 子进程调 GetCursorInfo，见 `src/main/cursor-shape.js`）。对方自己移动鼠标时由控制端画出来（见第 9 节） |
-| H→C | `{t:'res-auto', level, w, h}` 编码跟不上时被控端临时降了编码分辨率（level 1/2，w×h 为当前编码尺寸）/ 恢复（level 0）时发送，viewer 统计栏显示「临时降清晰度」并 toast 一次；旧版控制端忽略（见下文「编码与最后才降分辨率」） |
+| H→C | `{t:'res-auto', level, w, h}` 编码跟不上时被控端临时降了编码分辨率（level 1–3，w×h 为当前编码尺寸）/ 恢复（level 0）时发送，viewer 统计栏显示「临时降清晰度」并 toast 一次；旧版控制端忽略（见下文「编码与最后才降分辨率」） |
 | H→C | `{t:'cur-caps', inFrame}` ctrl 打开时发：抓屏画面里是否带系统指针。Electron 的抓屏一定带（Chromium 把指针画进画面，关不掉），只有假屏幕 desktop 模式为 false；旧版 host 不发，控制端按 true 处理 |
 | 双向 | `{t:'ping', ts}` / `{t:'pong', ts}` 测延迟，2s 一次 |
 
@@ -148,11 +148,15 @@ host 创建三个通道：
 host 每 2s 读 `getStats` 的视频 `outbound-rtp.packetsSent` 与 `remote-inbound-rtp.packetsLost / roundTripTime`，按两次采样差值算丢包率（发包 < 20 个不判断），在用户所选画质档位的 `maxBitrate` 之下调整编码器 `maxBitrate`：丢包 > 5% 立即降 30%（下限 max(300 Kbps, 档位 10%)）；丢包 < 1% 持续 10s 后每 2s 回升档位上限的 10%，直到上限；1%~5% 保持并重新计时。用户切换画质档位时从新档位上限重新开始；切换显示器保留当前自适应码率。纯逻辑在 `rtc-common.js`（`computeLossRate` / `createAbrState` / `abrStep`），有单元测试。
 
 ### 编码与最后才降分辨率（host，0.1.9）
-- 编码器：host 在 offer 前对视频 transceiver `setCodecPreferences`，顺序 AV1 > VP8 > 其余（`rtc-common` `VIDEO_CODEC_PREFERENCE` / `orderCodecs`）。对方不支持 AV1（如 Rust 版控制端只有 H.264 / VP8）时自动协商到 VP8。gwin 实测（4 核无 GPU，1080p，均衡档 5 Mbps）：中速滚动 VP8 只有约 6fps（滚动内容预测不好，QP 到顶每帧仍 40–60KB，被码率卡住），AV1 约 34fps、码率 1.5 Mbps；但快速滚动时 AV1 每帧编码 110–140ms，CPU 不够，要退回 VP8 再降分辨率。
-- AV1 太慢退回 VP8：每秒读 `outbound-rtp`，AV1 每帧平均编码耗时 > 50ms（撑不住 20fps；一秒一帧都出不来时沿用上次的耗时）且画面在变（采集 ≥ 15fps）连续 3 秒，用 `setParameters` 把 `encodings[0].codec` 换成已协商的 VP8（不重新协商），本会话不再判断（`codecFallbackStep`）。
-- 三档都 `contentHint='detail'`（屏幕内容）、`degradationPreference='maintain-framerate-and-resolution'`（不认时退到 `maintain-resolution`）：码率不够时由编码器降画质 / 丢帧，WebRTC 不再自己降分辨率（0.1.8 流畅档 motion + maintain-framerate 会把 720p 降到 480p / 360p）。
-- 最后手段（`autoResStep`，每秒一次）：采集 ≥ 24fps、编码 < 20fps，且 QP 很高（VP8 ≥ 90、VP9 / AV1 ≥ 150、H.264 ≥ 40）或编码耗时占满七成以上，连续 2 秒 → 在画质档 / 清晰度算出的缩放上再乘 1.2（1080→900），仍不够再乘 1.5（→720），发 `res-auto` 给控制端提示（AV1 疑似太慢、正在判断要不要换 VP8 的几秒内不降，先换编码器）；降级后至少保持 15 秒，且连续 5 秒「平静」（采集 < 12fps）或「编码很宽裕」（编码跟上采集、QP 不到上面阈值的 2/3、按恢复后像素数折算每秒编码耗时 ≤ 500ms）才逐级恢复；恢复后 30 秒内又降，保持时间翻倍（最多 120 秒）。控制端换画质档或清晰度时清零。
-- 日志：host 每 10 秒的 `[视频]` 行带 QP、每帧大小、每帧编码耗时、编码器名称（`videoRates`），排查「卡」时可直接看出是码率不够（QP 到顶、每帧大）还是 CPU 不够（编码耗时大）。
+- 编码器：host 在 offer 前对视频 transceiver `setCodecPreferences`，顺序 AV1 > VP8 > 其余（`rtc-common` `VIDEO_CODEC_PREFERENCE` / `orderCodecs`）。对方不支持 AV1（如 Rust 版控制端只有 H.264 / VP8）时自动协商到 VP8。gwin 实测（4 核无 GPU，1080p，均衡档 5 Mbps）：中速滚动 VP8 只有约 6fps（滚动内容预测不好，QP 到顶每帧仍 40–60KB，被码率卡住），AV1 约 34fps、码率 1.5 Mbps；带宽正常时快速滚动 AV1 1080p 每帧 49–56ms、17–19fps（每秒编码约 950ms，CPU 满），这时退回 VP8 并降一级分辨率。
+- 每秒一次（host `perfTick`）读 `outbound-rtp` / `media-source` / 选中候选对，算采集帧率、编码帧率、平均 QP、每帧编码耗时、每帧大小（`videoRates`）和目标码率，按下面几步处理（代码里先判断第 1 步，再判断第 2 步）：
+  0. **带宽估计暴跌**（`bweDropped`：目标码率不到最近 8 秒最高值的 1/4，起滚瞬间常见 5 Mbps → 32 Kbps）：这几秒不降分辨率、不换编码器、也不升分辨率（都要出关键帧，最没带宽时连发大帧只会排队更久），日志记一次。持续的低带宽（最近 8 秒都低）不算，照常处理。
+  1. **AV1 太慢退回 VP8**（`codecFallbackStep`）：AV1 每帧编码 > 50ms、**且每秒编码耗时（每帧耗时 × 编码帧率）≥ 700ms**（CPU 真的满了；带宽崩时 libaom 每帧 86–142ms 但一秒 1 帧，CPU 很闲，不算），画面在变（采集 ≥ 15fps），连续 3 秒 → `setParameters` 把 `encodings[0].codec` 换成已协商的 VP8（不重新协商），**同时降一级分辨率**（`autoResFallbackLevel` / `autoResAt`，已降过则保持；编码器和画质参数一次 setParameters 设下去，只出一个关键帧）。一秒没出帧时计数不变；计数期间不单独降分辨率。gwin 实测：AV1 1080p 快速滚动每帧 54ms、18fps；AV1 降到 900p 每帧仍 50–55ms（省不了 CPU）；VP8 1080p 被码率卡在 6–8fps，VP8 900p 16–30fps。**退回不是永久的**（`codecRetryStep`）：60 秒后画面平静 5 秒时再换回 AV1，又退回时间隔翻倍（最多 10 分钟；AV1 撑过 10 分钟再退回则从 60 秒重新算）。
+     各档优先的编码器（`tierCodec`）：流畅档 VP8（2 Mbps 下 AV1 成串丢帧、卡顿多），均衡 / 高清 AV1；offer 前按当前档排序（`codecOrderFor`），两个都协商上，换档时用同样的 `setParameters` 切换。
+  2. **最后手段降分辨率**（`autoResStep`）：「跟不上」= 采集 ≥ 15fps、编码 < 20fps，且编码耗时占满（每秒 ≥ 700ms）或 QP 很高（VP8 ≥ 90、VP9 / AV1 ≥ 150、H.264 ≥ 40）并且编码帧率 ≤ 采集 × 0.85（编码器在丢帧），连续 2 秒 → 在画质档 / 清晰度算出的缩放上再乘 1.2 / 1.5 / 2（1080 → 900 → 720 → 540，流畅档 720 → 600 → 480 → 360），两次改分辨率至少隔 4 秒；降到最后一级仍连续 3 秒跟不上，`degradationPreference` 改 `maintain-framerate` 交还 WebRTC（由它再降），恢复时改回。每次变化发 `res-auto` 给控制端提示。
+  - 恢复：**画面平静**（采集 < 12fps；或编码跟得上、QP 不到上述阈值一半、每像素每帧 ≤ 0.02 比特——只有光标 / 光标闪烁这类小变化。gwin 静止时也一直采集 30fps+，所以不能只看采集帧率）连续 4 秒、且距上次改分辨率 ≥ 6 秒 → 直接回到原分辨率；**在动但编码很宽裕**（跟得上、QP 不到阈值 2/3、按升一级后的像素数折算每秒编码耗时 ≤ 800ms）连续 5 秒、且距上次改分辨率 ≥ hold（默认 15 秒）→ 试探升一级；试探升级后 20 秒内又降（试探失败），hold 翻倍（每次试探只翻一次，最多 120 秒；平静恢复后又开始滚动而降不算），最近 120 秒没升过级则回到 15 秒。控制端换画质档或清晰度时清零。
+- 三档都 `contentHint='detail'`（屏幕内容）、`degradationPreference='maintain-framerate-and-resolution'`（不认时退到 `maintain-resolution`）：码率不够时由编码器降画质 / 丢帧，WebRTC 不再自己降分辨率（0.1.8 流畅档 motion + maintain-framerate 会把 720p 降到 480p / 360p），分辨率由上面的第 2 步最后才降。
+- 日志：host 每 10 秒的 `[视频]` 行带 QP、每帧大小、每帧编码耗时、发送排队（`totalPacketSendDelay` / `packetsSent`，pacer 里每个包等了多久）、RTT、编码器名称（`videoRates`），排查「卡」时可直接看出是码率不够（QP 到顶、每帧大）、CPU 不够（每帧耗时 × 帧率接近 1000ms）还是带宽估计崩（目标码率几十 Kbps、排队变长）。
 - 两端 `RTCPeerConnection` 都用 `bundlePolicy:'max-bundle'`：只收集一套候选，TURN 中转分配每端每会话 3 个（udp/tcp/tls），0.1.8 的 balanced 是 6 个。
 
 ### 分辨率（控制端工具栏「分辨率」菜单）

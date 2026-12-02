@@ -56,6 +56,22 @@
    */
   var CONTENT_HINT = 'detail';
   var DEGRADATION_PREFERENCES = ['maintain-framerate-and-resolution', 'maintain-resolution'];
+  /** 我们降到最后一级仍跟不上时交还 WebRTC：保帧率、由它再降分辨率（autoResStep 'handoff'） */
+  var HANDOFF_PREFERENCES = ['maintain-framerate', 'balanced'];
+
+  /**
+   * 各画质档优先用的编码器。流畅档（2 Mbps）用 VP8：gwin 实测 AV1 在码率吃紧时（QP 130–180）编码器会成串丢帧，
+   * 慢 / 中速滚动每 25 秒卡顿 7–18 次（每次约 0.2 秒），VP8 同场景 0–1 次；均衡 / 高清码率宽裕，AV1 没有这个问题。
+   */
+  function tierCodec(level) {
+    return level === 'smooth' ? VIDEO_CODEC_FALLBACK : VIDEO_CODEC_PREFERENCE[0];
+  }
+
+  /** setCodecPreferences 用的顺序：该档优先的编码器在前（另一个也协商上，会话中换档时不用重新协商就能切换） */
+  function codecOrderFor(level) {
+    var first = tierCodec(level);
+    return [first].concat(VIDEO_CODEC_PREFERENCE.filter(function (m) { return m !== first; }));
+  }
 
   function mimeOf(c) { return String((c && c.mimeType) || '').toLowerCase(); }
 
@@ -97,23 +113,40 @@
     return hi != null && qp >= hi;
   }
 
-  // 最后手段：编码帧率持续掉到 20 以下（码率 / CPU 已跟不上，编码器在丢帧）时，我们自己逐级降编码分辨率
-  // （在画质档 / 清晰度算出的尺寸上再缩：1080 → 900 → 720），并在控制端提示；画面平静一段时间后逐级恢复。
+  // ---------------------------------------------------------------- 最后才降分辨率 / AV1 太慢退回 VP8
+  //
+  // 被控端每秒采样一次（host perfTick → videoRates）。判断时要分清三种「卡」（docs/field-notes.md）：
+  //   码率不够：QP 到顶、每帧很大，编码器丢帧；CPU 不够：每秒编码耗时（每帧耗时 × 编码帧率）接近 1000ms；
+  //   带宽估计刚崩（起滚瞬间目标码率几秒内掉到几十 Kbps）：编码器每帧也很慢、帧率 1fps，但 CPU 其实很闲，
+  //   这时降分辨率 / 换编码器只会在最没带宽的时候连发关键帧，什么都不做、等估计回升反而最好。
+
+  // 最后手段：编码帧率持续掉到 20 以下（码率 / CPU 跟不上、编码器在丢帧）时，我们自己逐级降编码分辨率
+  // （在画质档 / 清晰度算出的尺寸上再缩：1080 → 900 → 720 → 540，流畅档 720 → 600 → 480 → 360），并在控制端提示；
+  // 降到最后一级仍跟不上，交还 WebRTC（degradationPreference 改 maintain-framerate，由它再降）。
+  // 画面平静（只有光标之类的小变化）几秒后直接恢复原分辨率；一直在动但编码很宽裕时按 hold 试探着升一级，
+  // 升了很快又跟不上就退回、下次试探的间隔翻倍。
   var AUTO_RES = {
-    FACTORS: [1, 1.2, 1.5],  // 额外的 scaleResolutionDownBy 倍数（1080p 源：1080 → 900 → 720）
+    FACTORS: [1, 1.2, 1.5, 2], // 额外的 scaleResolutionDownBy 倍数
     LOW_FPS: 20,             // 编码帧率低于它算「掉帧」
-    BUSY_CAP: 24,            // 同时采集帧率不低于它（画面确实在快速变化，不是静止）
-    DOWN_AFTER: 2,           // 连续几次（每秒一次）掉帧才降一级
-    CALM_CAP: 12,            // 采集帧率低于它算「画面平静」（滚动 / 拖动停了）
-    UP_AFTER: 5,             // 连续平静（或编码很宽裕）几秒恢复一级
-    ROOM_BUDGET: 500,        // 「编码很宽裕」：按恢复后像素数折算，每秒编码耗时仍不超过这么多毫秒
-    HOLD: 15000,             // 降级后至少保持多久才恢复（毫秒）
-    HOLD_MAX: 120000,        // 恢复后很快又降：保持时间翻倍，最多到这里
-    REBOUND: 30000           // 恢复后多久之内再降算「很快又降」
+    MIN_CAP: 15,             // 采集帧率不低于它才判断（画面确实在变；不用固定的 24：流畅档 30fps 上限、弱机器采集本身就低）
+    DROP_RATIO: 0.85,        // 编码帧率 ≤ 采集 × 它：编码器在丢帧
+    DOWN_AFTER: 2,           // 连续几秒掉帧才降一级
+    DOWN_GAP: 4000,          // 两次改分辨率至少隔多久（每次改都出一个关键帧，别连着降两级）
+    HANDOFF_AFTER: 3,        // 降到最后一级后仍连续几秒掉帧：交还 WebRTC 自己降
+    CALM_CAP: 12,            // 采集帧率低于它算「平静」
+    QUIET_BPP: 0.02,         // 或者编码跟得上、QP 低且每像素每帧不到这么多比特（只有光标 / 光标闪烁这类小变化；
+                             // gwin 实测静止 0.003–0.011，拖窗口 / 滚动 0.027 以上。gwin 静止时也一直采集 30fps+，只看采集帧率永远不平静）
+    QUIET_AFTER: 4,          // 连续平静几秒直接恢复原分辨率
+    QUIET_HOLD: 6000,        // 平静恢复：距上次改分辨率至少多久
+    UP_AFTER: 5,             // 画面在动但编码很宽裕：连续几秒试探升一级
+    ROOM_BUDGET: 800,        // 「很宽裕」：按升一级后的像素数折算，每秒编码耗时不超过这么多毫秒
+    HOLD: 15000,             // 降级后至少多久才试探升级（平静恢复不受它限制）
+    HOLD_MAX: 120000,        // 试探升级后很快又降：hold 翻倍，最多到这里
+    REBOUND: 20000           // 升级后多久之内又降算「试探失败」
   };
 
   function createAutoResState() {
-    return { level: 0, low: 0, calm: 0, changedAt: 0, restoredAt: 0, hold: AUTO_RES.HOLD };
+    return { level: 0, low: 0, quiet: 0, room: 0, changedAt: 0, upAt: 0, probeAt: 0, hold: AUTO_RES.HOLD, handoff: false };
   }
 
   function autoResFactor(state) {
@@ -121,17 +154,41 @@
     return AUTO_RES.FACTORS[lv];
   }
 
+  /** 编码跟得上采集（maxFps 为档位帧率上限，采集超过它的部分不算） */
+  function keepsUp(sample) {
+    var cap = sample.maxFps > 0 ? Math.min(sample.cap, sample.maxFps) : sample.cap;
+    return sample.enc >= cap * 0.9;
+  }
+
+  /** 每像素每帧编码比特数（sample.kbPerFrame、sample.pixels 为当前编码尺寸的像素数） */
+  function bitsPerPixel(sample) {
+    if (!sample || !(sample.kbPerFrame > 0) || !(sample.pixels > 0)) return null;
+    return sample.kbPerFrame * 8000 / sample.pixels;
+  }
+
   /**
-   * 纯函数：每秒一次采样，决定要不要降 / 恢复编码分辨率。
-   * sample: {cap: 采集 fps, enc: 编码 fps, qp: 平均 QP, codec: 'video/AV1', busy: 编码器忙（编码耗时占满）}
-   * 降级条件：采集 ≥ BUSY_CAP、编码 < LOW_FPS，且 QP 很高或编码器忙（确实是码率 / CPU 跟不上），连续 DOWN_AFTER 次。
-   * 恢复条件：降级后至少 hold 毫秒，且连续 UP_AFTER 次「平静」（采集 < CALM_CAP，滚动 / 拖动停了）
-   * 或「编码很宽裕」（编码跟上采集、QP 低，且按恢复后的像素数折算编码耗时仍够用；需要 sample.encMs）。
-   * 返回 {state, changed, action: 'down'|'up'|'hold'}
+   * 画面平静：采集帧率低，或者编码跟得上、QP 不到上限一半、每像素每帧比特数很小（只有光标之类的小变化）。
+   * 平静时升分辨率几乎不花码率和 CPU。
    */
+  function isQuiet(sample) {
+    if (!sample || !isFinite(sample.cap)) return false;
+    if (sample.cap < AUTO_RES.CALM_CAP) return true;
+    var hi = qpHighThreshold(sample.codec);
+    var bpp = bitsPerPixel(sample);
+    return keepsUp(sample) && hi != null && sample.qp != null && sample.qp <= hi / 2 && bpp != null && bpp <= AUTO_RES.QUIET_BPP;
+  }
+
+  /** 编码跟不上：画面在变、编码帧率低于 20 且明显低于采集，并且 QP 到顶（码率不够）或编码耗时占满（CPU 不够） */
+  function isStarving(sample) {
+    if (!(sample.cap >= AUTO_RES.MIN_CAP) || !(sample.enc < AUTO_RES.LOW_FPS)) return false;
+    if (sample.busy) return true;
+    return qpHigh(sample.codec, sample.qp) && sample.enc <= sample.cap * AUTO_RES.DROP_RATIO;
+  }
+
+  /** 画面在动、但编码很宽裕：跟得上、QP 不到上限的 2/3，且按升一级后的像素数折算每秒编码耗时仍够用 */
   function roomy(level, sample) {
     if (!(level > 0) || sample.encMs == null || !isFinite(sample.encMs) || sample.qp == null) return false;
-    if (!(sample.enc >= sample.cap * 0.9)) return false;
+    if (!keepsUp(sample)) return false;
     var hi = qpHighThreshold(sample.codec);
     if (hi == null || sample.qp > hi * 2 / 3) return false;
     var F = AUTO_RES.FACTORS;
@@ -140,55 +197,138 @@
     return sample.encMs * sample.enc * ratio <= AUTO_RES.ROOM_BUDGET;
   }
 
+  /**
+   * 纯函数：每秒一次采样，决定要不要降 / 恢复编码分辨率。
+   * sample: {cap: 采集 fps, enc: 编码 fps, qp: 平均 QP, codec: 'video/AV1', busy: 每秒编码耗时 ≥ 700ms,
+   *          encMs: 每帧编码耗时, kbPerFrame: 每帧 KB, pixels: 当前编码像素数, maxFps: 档位帧率上限,
+   *          bweDrop: 带宽估计几秒内暴跌（bweDropped）}
+   * 返回 {state, changed, action: 'down'|'up'|'handoff'|'hold'}；'up' 时 state.level 可能直接回到 0（平静恢复）。
+   */
   function autoResStep(state, sample, now) {
     var s = state || createAutoResState();
-    var next = { level: s.level, low: s.low, calm: s.calm, changedAt: s.changedAt, restoredAt: s.restoredAt, hold: s.hold };
+    var next = {
+      level: s.level || 0, low: s.low || 0, quiet: s.quiet || 0, room: s.room || 0,
+      changedAt: s.changedAt || 0, upAt: s.upAt || 0, probeAt: s.probeAt || 0, hold: s.hold || AUTO_RES.HOLD, handoff: !!s.handoff
+    };
     if (!sample || !isFinite(sample.cap) || !isFinite(sample.enc)) return { state: next, changed: false, action: 'hold' };
-    var starving = sample.cap >= AUTO_RES.BUSY_CAP && sample.enc < AUTO_RES.LOW_FPS &&
-      (qpHigh(sample.codec, sample.qp) || !!sample.busy);
+    if (sample.bweDrop) {
+      // 带宽估计刚崩：不降也不升（都要出关键帧），等估计回升
+      next.low = 0; next.quiet = 0; next.room = 0;
+      return { state: next, changed: false, action: 'hold' };
+    }
+    var starving = isStarving(sample);
     next.low = starving ? next.low + 1 : 0;
-    next.calm = sample.cap < AUTO_RES.CALM_CAP || roomy(s.level, sample) ? next.calm + 1 : 0;
+    next.quiet = !starving && isQuiet(sample) ? next.quiet + 1 : 0;
+    next.room = !starving && roomy(next.level, sample) ? next.room + 1 : 0;
     var maxLevel = AUTO_RES.FACTORS.length - 1;
-    if (next.low >= AUTO_RES.DOWN_AFTER && next.level < maxLevel) {
-      if (next.level === 0 && next.restoredAt && now - next.restoredAt < AUTO_RES.REBOUND) {
-        next.hold = Math.min(AUTO_RES.HOLD_MAX, next.hold * 2);
+    var sinceChange = now - next.changedAt;
+    if (next.low >= AUTO_RES.DOWN_AFTER && sinceChange >= AUTO_RES.DOWN_GAP) {
+      if (next.level < maxLevel) {
+        // 试探升级（编码很宽裕时升的那一级）后很快又降：试探失败，hold 翻倍（每次试探只翻一次）；
+        // 平静恢复后又开始滚动而降，不算试探失败。很久没升过级则 hold 回到默认
+        if (next.probeAt && now - next.probeAt < AUTO_RES.REBOUND) next.hold = Math.min(AUTO_RES.HOLD_MAX, next.hold * 2);
+        else if (next.upAt && now - next.upAt > AUTO_RES.HOLD_MAX) next.hold = AUTO_RES.HOLD;
+        next.probeAt = 0;
+        next.level++;
+        next.low = 0; next.quiet = 0; next.room = 0;
+        next.changedAt = now;
+        return { state: next, changed: true, action: 'down' };
       }
-      next.level++;
-      next.low = 0;
-      next.calm = 0;
-      next.changedAt = now;
-      return { state: next, changed: true, action: 'down' };
+      if (!next.handoff && next.low >= AUTO_RES.HANDOFF_AFTER) {
+        next.handoff = true;
+        next.low = 0; next.quiet = 0; next.room = 0;
+        next.changedAt = now;
+        return { state: next, changed: true, action: 'handoff' };
+      }
     }
-    if (next.level > 0 && next.calm >= AUTO_RES.UP_AFTER && now - next.changedAt >= next.hold) {
-      next.level--;
-      next.calm = 0;
-      next.changedAt = now;
-      if (next.level === 0) next.restoredAt = now;
-      return { state: next, changed: true, action: 'up' };
+    if (next.level > 0 || next.handoff) {
+      if (next.quiet >= AUTO_RES.QUIET_AFTER && sinceChange >= AUTO_RES.QUIET_HOLD) {
+        next.level = 0;
+        next.handoff = false;
+        next.low = 0; next.quiet = 0; next.room = 0;
+        next.changedAt = now;
+        next.upAt = now;
+        next.probeAt = 0;
+        return { state: next, changed: true, action: 'up' };
+      }
+      if (next.room >= AUTO_RES.UP_AFTER && sinceChange >= next.hold) {
+        if (next.handoff) next.handoff = false;
+        else next.level--;
+        next.low = 0; next.quiet = 0; next.room = 0;
+        next.changedAt = now;
+        next.upAt = now;
+        next.probeAt = now;
+        return { state: next, changed: true, action: 'up' };
+      }
     }
-    // 长时间没再降级：保持时间慢慢回到默认
-    if (next.level === 0 && next.restoredAt && now - next.restoredAt > AUTO_RES.HOLD_MAX) next.hold = AUTO_RES.HOLD;
     return { state: next, changed: false, action: 'hold' };
   }
 
-  // AV1 编码太慢时退回 VP8：每帧平均编码耗时超过 SLOW_MS（撑不住 20fps）且画面在变化，连续 AFTER 秒。
-  // 先换编码器、再降分辨率（host 在 AV1 疑似太慢期间不降分辨率）：gwin 实测 1080p 快速滚动 AV1 每帧 110–140ms，
-  // VP8 15–55ms，换 VP8 往往不用降分辨率。
-  var CODEC_FALLBACK = { SLOW_MS: 50, MIN_CAP: 15, AFTER: 3 };
+  // 带宽估计暴跌：目标码率不到最近几秒最高值的 1/4（起滚瞬间 5 Mbps → 32 Kbps 这类）。
+  // 持续低的弱网不算（几秒后最近最高值也低了），那种情况照常降分辨率。
+  var BWE_DROP = { WINDOW: 8, RATIO: 0.25 };
+
+  /** hist：最近 WINDOW 秒的目标码率（不含本次）；target：本次目标码率 */
+  function bweDropped(hist, target) {
+    if (!(target > 0) || !Array.isArray(hist) || !hist.length) return false;
+    var peak = 0;
+    for (var i = Math.max(0, hist.length - BWE_DROP.WINDOW); i < hist.length; i++) if (hist[i] > peak) peak = hist[i];
+    return target < peak * BWE_DROP.RATIO;
+  }
+
+  // AV1 编码太慢（CPU 不够）时退回 VP8：每帧编码超过 SLOW_MS（撑不住 20fps）、每秒编码耗时 ≥ BUSY_MS（CPU 真的满了）
+  // 且画面在变，连续 AFTER 秒；退回时同时降一级分辨率（autoResFallbackLevel，只出一个关键帧）。gwin 实测：
+  // AV1 降到 900p 每帧仍 50–55ms（省不了 CPU），VP8 1080p 快速滚动被码率卡在 6–8fps，VP8 900p 16–30fps。
+  // host 在 AV1 疑似太慢、正在计数的几秒内不单独降分辨率。
+  // 只看每帧耗时会误判：带宽估计崩时 libaom 每帧 86–142ms，但一秒只出 1 帧，每秒编码耗时才 100 多 ms，CPU 很闲。
+  // gwin（4 核无 GPU）带宽正常时 1080p 快速滚动 AV1 每帧 49–56ms、17–19fps，每秒约 950ms，是真的 CPU 不够。
+  // 退回后不是永久的：RETRY 之后画面平静时再试 AV1（codecRetryStep），又退回就把间隔翻倍。
+  var CODEC_FALLBACK = { SLOW_MS: 50, BUSY_MS: 700, MIN_CAP: 15, AFTER: 3, RETRY: 60000, RETRY_MAX: 600000, RETRY_QUIET: 5 };
 
   /**
-   * 纯函数：sample {codec, encMs, cap, enc}；返回 {state: {slow, lastMs}, fallback: 是否该退回}
-   * 编码器慢到一秒一帧都出不来时这一秒没有 encMs：沿用上一次的每帧耗时（不清零），否则永远凑不够连续秒数。
+   * 纯函数：sample {codec, encMs, enc, cap, bweDrop}；返回 {state: {slow}, fallback: 是否该退回}。
+   * 一秒一帧都没出（enc 0）时没有信息：计数不变。带宽估计暴跌期间清零（慢是码率导致的）。
    */
   function codecFallbackStep(state, sample) {
     var slow = state && state.slow ? state.slow : 0;
-    var lastMs = state && state.lastMs != null ? state.lastMs : null;
     var av1 = String(sample && sample.codec || '').toLowerCase() === 'video/av1';
-    var ms = sample && sample.enc > 0 && sample.encMs != null && isFinite(sample.encMs) ? sample.encMs : lastMs;
-    if (sample && sample.enc > 0 && ms === sample.encMs) lastMs = ms;
-    if (av1 && ms != null && ms > CODEC_FALLBACK.SLOW_MS && sample.cap >= CODEC_FALLBACK.MIN_CAP) slow++;
+    if (!av1 || !sample || sample.bweDrop) return { state: { slow: 0 }, fallback: false };
+    if (!(sample.enc > 0) || sample.encMs == null || !isFinite(sample.encMs)) return { state: { slow: slow }, fallback: false };
+    var cpuFull = sample.encMs * sample.enc >= CODEC_FALLBACK.BUSY_MS;
+    if (cpuFull && sample.encMs > CODEC_FALLBACK.SLOW_MS && sample.cap >= CODEC_FALLBACK.MIN_CAP) slow++;
     else slow = 0;
-    return { state: { slow: slow, lastMs: lastMs }, fallback: slow >= CODEC_FALLBACK.AFTER };
+    return { state: { slow: slow }, fallback: slow >= CODEC_FALLBACK.AFTER };
+  }
+
+  /** AV1 太慢退回 VP8 时的自动降分辨率级别：至少降一级（已经降过就保持） */
+  function autoResFallbackLevel(state) {
+    var lv = state && state.level > 0 ? state.level : 0;
+    return Math.min(AUTO_RES.FACTORS.length - 1, Math.max(1, lv));
+  }
+
+  /** 把自动降分辨率直接设到 level（算一次「降」：计数清零、记变化时间，DOWN_GAP / hold 照常） */
+  function autoResAt(state, level, now) {
+    var s = state || createAutoResState();
+    var next = { level: s.level || 0, low: 0, quiet: 0, room: 0, changedAt: s.changedAt || 0, upAt: s.upAt || 0, probeAt: 0, hold: s.hold || AUTO_RES.HOLD, handoff: !!s.handoff };
+    if (level !== next.level) { next.level = level; next.changedAt = now; }
+    return next;
+  }
+
+  /** 退回 VP8 后多久再试 AV1：第一次 RETRY，之后每退回一次翻倍（AV1 撑过 RETRY_MAX 没再退回就从头算） */
+  function codecRetryWait(prevWait, av1Lasted) {
+    if (!(prevWait > 0) || av1Lasted > CODEC_FALLBACK.RETRY_MAX) return CODEC_FALLBACK.RETRY;
+    return Math.min(CODEC_FALLBACK.RETRY_MAX, prevWait * 2);
+  }
+
+  /**
+   * 纯函数：已退回 VP8 时每秒一次，决定要不要再试 AV1。state {since: 退回时间, wait: 至少等多久, quiet: 连续平静秒数}。
+   * 平静时切换（切换要出关键帧；平静时关键帧小，而且接着滚动时 AV1 的优势最大）。返回 {state, retry}
+   */
+  function codecRetryStep(state, sample, now) {
+    var s = state || { since: now, wait: CODEC_FALLBACK.RETRY, quiet: 0 };
+    var quiet = !!sample && !sample.bweDrop && isQuiet(sample) ? (s.quiet || 0) + 1 : 0;
+    var next = { since: s.since, wait: s.wait, quiet: quiet };
+    return { state: next, retry: now - s.since >= s.wait && quiet >= CODEC_FALLBACK.RETRY_QUIET };
   }
 
   /** 源尺寸 w×h 在画质档 level、清晰度 clarity 下的 scaleResolutionDownBy（≥1） */
@@ -914,6 +1054,8 @@
         o.pli = s.pliCount || 0;
         o.qpSum = s.qpSum || 0;
         o.encTime = s.totalEncodeTime || 0;
+        o.pkts = s.packetsSent || 0;
+        o.sendDelay = s.totalPacketSendDelay || 0;
         codecId = s.codecId || null;
       } else if (direction === 'outbound' && s.type === 'media-source' && video) {
         sources[s.id] = s;
@@ -954,6 +1096,7 @@
     }
     var pair = transport && transport.selectedCandidatePairId ? pairs[transport.selectedCandidatePairId] : null;
     if (pair && typeof pair.availableOutgoingBitrate === 'number') o.avail = pair.availableOutgoingBitrate;
+    if (pair && typeof pair.currentRoundTripTime === 'number') o.rtt = Math.round(pair.currentRoundTripTime * 1000);
     o.codec = codecId && codecs[codecId] && codecs[codecId].mimeType ? String(codecs[codecId].mimeType) : '';
     return o;
   }
@@ -1031,6 +1174,11 @@
       if (r.qp != null) parts.push('QP ' + Math.round(r.qp));
       if (r.kbPerFrame != null) parts.push('每帧 ' + r.kbPerFrame.toFixed(1) + 'KB');
       if (r.encMs != null) parts.push('编码耗时 ' + r.encMs.toFixed(1) + 'ms');
+      // 发送排队（pacer）：每个包在本机等了多久才发出去；大帧 / 关键帧超过可用带宽时会涨，是「延迟变大」的来源之一
+      var dp = (cur.pkts || 0) - (p.pkts || 0);
+      var dd = (cur.sendDelay || 0) - (p.sendDelay || 0);
+      if (dp > 0 && dd >= 0) parts.push('排队 ' + Math.round(dd / dp * 1000) + 'ms');
+      if (cur.rtt != null) parts.push('RTT ' + cur.rtt + 'ms');
     } else {
       parts.push('接收 ' + perSec(cur, p, 'recvFrames', dt).toFixed(1) + 'fps');
       parts.push('解码 ' + perSec(cur, p, 'frames', dt).toFixed(1) + 'fps');
@@ -1196,7 +1344,10 @@
     VIDEO_CODEC_FALLBACK: VIDEO_CODEC_FALLBACK,
     CONTENT_HINT: CONTENT_HINT,
     DEGRADATION_PREFERENCES: DEGRADATION_PREFERENCES,
+    HANDOFF_PREFERENCES: HANDOFF_PREFERENCES,
     orderCodecs: orderCodecs,
+    tierCodec: tierCodec,
+    codecOrderFor: codecOrderFor,
     codecName: codecName,
     qpHigh: qpHigh,
     AUTO_RES: AUTO_RES,
@@ -1205,6 +1356,13 @@
     autoResStep: autoResStep,
     CODEC_FALLBACK: CODEC_FALLBACK,
     codecFallbackStep: codecFallbackStep,
+    codecRetryStep: codecRetryStep,
+    autoResFallbackLevel: autoResFallbackLevel,
+    autoResAt: autoResAt,
+    codecRetryWait: codecRetryWait,
+    isQuiet: isQuiet,
+    BWE_DROP: BWE_DROP,
+    bweDropped: bweDropped,
     formatVideoLog: formatVideoLog,
     CHUNK_SIZE: CHUNK_SIZE,
     HIGH_WATER: HIGH_WATER,

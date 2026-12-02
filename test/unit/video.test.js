@@ -97,9 +97,20 @@ test('编码器优先顺序：AV1 > VP8 在前，其余（含 rtx 等辅助项�
   assert.equal(R.codecName('video/AV1'), 'AV1');
 });
 
+test('各档优先编码器：流畅档 VP8（2 Mbps 下 AV1 成串丢帧、卡顿多），均衡 / 高清 AV1；两个都协商上以便会话中切换', () => {
+  assert.equal(R.tierCodec('smooth'), 'video/vp8');
+  assert.equal(R.tierCodec('balanced'), 'video/av1');
+  assert.equal(R.tierCodec('hd'), 'video/av1');
+  assert.deepEqual(R.codecOrderFor('smooth'), ['video/vp8', 'video/av1']);
+  assert.deepEqual(R.codecOrderFor('hd'), ['video/av1', 'video/vp8']);
+  const caps = [{ mimeType: 'video/VP8' }, { mimeType: 'video/H264' }, { mimeType: 'video/AV1' }];
+  assert.deepEqual(R.orderCodecs(caps, R.codecOrderFor('smooth')).map((c) => c.mimeType), ['video/VP8', 'video/AV1', 'video/H264']);
+});
+
 test('三档都按屏幕内容编码，帧率和分辨率都不让 WebRTC 自己降', () => {
   assert.equal(R.CONTENT_HINT, 'detail');
   assert.equal(R.DEGRADATION_PREFERENCES[0], 'maintain-framerate-and-resolution');
+  assert.equal(R.HANDOFF_PREFERENCES[0], 'maintain-framerate');
 });
 
 test('QP 是否到顶：按编码器的范围判断', () => {
@@ -111,11 +122,11 @@ test('QP 是否到顶：按编码器的范围判断', () => {
   assert.equal(R.qpHigh('video/VP8', null), false);
 });
 
-test('最后手段降分辨率：编码持续掉到 20fps 以下且 QP 到顶才降，一次一级，最多两级；平静后逐级恢复', () => {
+test('最后手段降分辨率：编码持续掉到 20fps 以下且 QP 到顶 / CPU 满才降，一次一级、两次至少隔 DOWN_GAP；最后一级仍不够交还 WebRTC', () => {
   const A = R.AUTO_RES;
   let s = R.createAutoResState();
   assert.equal(R.autoResFactor(s), 1);
-  const fast = { cap: 36, enc: 8, qp: 106, codec: 'video/VP8' };
+  const fast = { cap: 36, enc: 8, qp: 106, codec: 'video/VP8', maxFps: 60 };
   let now = 100000;
   // 第一次掉帧不降
   let r = R.autoResStep(s, fast, now); s = r.state;
@@ -132,49 +143,119 @@ test('最后手段降分辨率：编码持续掉到 20fps 以下且 QP 到顶才
   t = R.createAutoResState();
   for (let i = 0; i < 2; i++) t = R.autoResStep(t, { cap: 36, enc: 12, qp: 40, codec: 'video/AV1', busy: true }, now + i * 1000).state;
   assert.equal(t.level, 1);
+  // 流畅档 / 弱机器：采集只有 18–22fps（不到旧阈值 24）但编码只出 12fps、QP 到顶：照样降
+  t = R.createAutoResState();
+  for (let i = 0; i < 2; i++) t = R.autoResStep(t, { cap: 19, enc: 12, qp: 200, codec: 'video/AV1', maxFps: 30 }, now + i * 1000).state;
+  assert.equal(t.level, 1);
+  // 编码帧率和采集差不多（采集本身就低，编码器没在丢帧）：不降
+  t = R.createAutoResState();
+  for (let i = 0; i < 5; i++) t = R.autoResStep(t, { cap: 17, enc: 16.5, qp: 110, codec: 'video/VP8' }, now + i * 1000).state;
+  assert.equal(t.level, 0);
   // 画面静止（采集帧率低）时编码帧率低是正常的：不降
   t = R.createAutoResState();
   for (let i = 0; i < 5; i++) t = R.autoResStep(t, { cap: 3, enc: 3, qp: 110, codec: 'video/VP8' }, now + i * 1000).state;
   assert.equal(t.level, 0);
-  // 继续掉帧 → 第二级，之后不再降
+  // 刚降过：DOWN_GAP 之内不再降（每次改分辨率都出关键帧，别连降两级）
+  const downAt = now;
+  r = R.autoResStep(s, fast, (now += 1000)); s = r.state;
+  r = R.autoResStep(s, fast, (now += 1000)); s = r.state;
+  assert.equal(s.level, 1, '2 秒后仍在 DOWN_GAP 内');
+  while (now - downAt < A.DOWN_GAP) s = R.autoResStep(s, fast, (now += 1000)).state;
+  assert.equal(s.level, 2);
+  // 继续掉帧 → 第三级（最后一级），再不够就交还 WebRTC
   for (let i = 0; i < 6; i++) s = R.autoResStep(s, fast, (now += 1000)).state;
-  assert.equal(s.level, 2);
-  assert.equal(R.autoResFactor(s), A.FACTORS[2]);
-  // 还在滚动（采集帧率高）但编码跟上了：不恢复
-  for (let i = 0; i < 30; i++) s = R.autoResStep(s, { cap: 36, enc: 34, qp: 50, codec: 'video/VP8' }, (now += 1000)).state;
-  assert.equal(s.level, 2);
-  // 还在滚动、编码跟上了但按恢复后的像素数折算就不够用了（每帧 15ms × 34fps × 1.56）：不恢复
-  for (let i = 0; i < 30; i++) s = R.autoResStep(s, { cap: 36, enc: 34, qp: 50, encMs: 15, codec: 'video/VP8' }, (now += 1000)).state;
-  assert.equal(s.level, 2);
-  // 编码很宽裕（QP 低、每帧 5ms，恢复后也够用）：不用等画面停，过了 HOLD 就恢复一级
-  let u = s;
-  for (let i = 0; i < A.UP_AFTER; i++) u = R.autoResStep(u, { cap: 36, enc: 35, qp: 30, encMs: 5, codec: 'video/VP8' }, now + (i + 1) * 1000).state;
-  assert.equal(u.level, 1);
-  // QP 偏高（码率紧）就不算宽裕
-  u = s;
-  for (let i = 0; i < A.UP_AFTER; i++) u = R.autoResStep(u, { cap: 36, enc: 35, qp: 70, encMs: 5, codec: 'video/VP8' }, now + (i + 1) * 1000).state;
-  assert.equal(u.level, 2);
-  // 停下来平静 UP_AFTER 秒、且距上次变化超过 HOLD：恢复一级
-  for (let i = 0; i < A.UP_AFTER - 1; i++) s = R.autoResStep(s, { cap: 0, enc: 0 }, (now += 1000)).state;
-  assert.equal(s.level, 2);
-  r = R.autoResStep(s, { cap: 0, enc: 0 }, (now += 1000)); s = r.state;
-  assert.equal(r.action, 'up');
-  assert.equal(s.level, 1);
-  // 刚恢复一级：要再等 HOLD 才恢复下一级
-  for (let i = 0; i < A.UP_AFTER + 2; i++) s = R.autoResStep(s, { cap: 0, enc: 0 }, (now += 1000)).state;
-  assert.equal(s.level, 1);
-  now += A.HOLD;
-  for (let i = 0; i < A.UP_AFTER; i++) s = R.autoResStep(s, { cap: 0, enc: 0 }, (now += 1000)).state;
-  assert.equal(s.level, 0);
-  // 恢复后很快又掉帧：再降时保持时间翻倍，避免来回切
-  for (let i = 0; i < 2; i++) s = R.autoResStep(s, fast, (now += 1000)).state;
-  assert.equal(s.level, 1);
-  assert.equal(s.hold, A.HOLD * 2);
+  assert.equal(s.level, A.FACTORS.length - 1);
+  assert.equal(R.autoResFactor(s), A.FACTORS[A.FACTORS.length - 1]);
+  let handed = false;
+  for (let i = 0; i < 10 && !handed; i++) { r = R.autoResStep(s, fast, (now += 1000)); s = r.state; handed = r.action === 'handoff'; }
+  assert.equal(handed, true);
+  assert.equal(s.handoff, true);
+  // 还在滚动（采集帧率高）、编码跟上了但 QP 偏高：不升
+  for (let i = 0; i < 30; i++) s = R.autoResStep(s, { cap: 36, enc: 34, qp: 70, encMs: 5, kbPerFrame: 15, pixels: 960 * 540, codec: 'video/VP8' }, (now += 1000)).state;
+  assert.equal(s.level, 3);
+  assert.equal(s.handoff, true);
 });
 
-test('AV1 编码太慢（每帧超过 50ms、画面在变）连续 3 秒才退回 VP8；出不来帧的秒沿用上次耗时', () => {
+test('恢复分辨率：画面平静（含只有光标在动、gwin 静止也一直采集 30fps）几秒直接回原分辨率；在动但很宽裕时过了 hold 试探升一级，升了又掉就翻倍 hold', () => {
+  const A = R.AUTO_RES;
+  const fast = { cap: 36, enc: 8, qp: 106, codec: 'video/VP8', maxFps: 60 };
+  let now = 100000;
+  const down = (st, n = 1) => { for (let k = 0; k < n; k++) { const at = now; while (true) { const r = R.autoResStep(st, fast, (now += 1000)); st = r.state; if (r.action === 'down' || now - at > 20000) break; } } return st; };
+  let s = down(R.createAutoResState(), 2);
+  assert.equal(s.level, 2);
+  // gwin 静止：采集 33fps、编码跟上、QP 低、每帧 2.3KB @1280×720（0.02 bpp 以下）→ 平静
+  const idle = { cap: 33, enc: 33, qp: 20, encMs: 8, kbPerFrame: 1.5, pixels: 1280 * 720, codec: 'video/VP8', maxFps: 60 };
+  assert.equal(R.isQuiet(idle), true);
+  // 拖窗口：每帧 6.5KB @1600×900（0.036 bpp）→ 不算平静
+  assert.equal(R.isQuiet({ cap: 36, enc: 36, qp: 15, encMs: 11.5, kbPerFrame: 6.5, pixels: 1600 * 900, codec: 'video/VP8' }), false);
+  let r;
+  let n = 0;
+  do { r = R.autoResStep(s, idle, (now += 1000)); s = r.state; n++; } while (r.action !== 'up' && n < 30);
+  assert.equal(r.action, 'up');
+  assert.equal(s.level, 0, '平静直接回到原分辨率');
+  assert.ok(n <= Math.max(A.QUIET_AFTER, A.QUIET_HOLD / 1000) + 1, '平静恢复不用等 hold：' + n + ' 秒');
+  // 平静恢复后马上又开始滚动而降：不算试探失败，hold 不翻倍
+  assert.equal(down(s, 1).hold, A.HOLD);
+  // 拖窗口（VP8 900p、36fps、QP 15、每帧 11.5ms：升到 1080p 折算 596ms/s）：编码很宽裕，过了 HOLD 试探升一级
+  s = down(R.createAutoResState(), 1);
+  const drag = { cap: 36, enc: 36, qp: 15, encMs: 11.5, kbPerFrame: 6.5, pixels: 1600 * 900, codec: 'video/VP8', maxFps: 60 };
+  const downAt = now;
+  n = 0;
+  do { r = R.autoResStep(s, drag, (now += 1000)); s = r.state; n++; } while (r.action !== 'up' && n < 60);
+  assert.equal(r.action, 'up');
+  assert.equal(s.level, 0);
+  assert.ok(now - downAt >= A.HOLD && now - downAt <= A.HOLD + 2000);
+  // 试探升级后很快又掉帧：再降，下次试探的 hold 翻倍；接着再降一级不再翻倍（每次试探只翻一次）
+  s = down(s, 1);
+  assert.equal(s.level, 1);
+  assert.equal(s.hold, A.HOLD * 2);
+  let s2 = down(s, 1);
+  assert.equal(s2.level, 2);
+  assert.equal(s2.hold, A.HOLD * 2);
+  // 很宽裕也要等翻倍后的 hold；但停下来平静仍然很快恢复
+  const at2 = now;
+  for (let i = 0; i < A.HOLD / 1000 + 2; i++) s = R.autoResStep(s, drag, (now += 1000)).state;
+  assert.equal(s.level, 1);
+  for (let i = 0; i < A.QUIET_AFTER + 2 && s.level; i++) s = R.autoResStep(s, idle, (now += 1000)).state;
+  assert.equal(s.level, 0);
+  assert.ok(now - at2 < A.HOLD * 2);
+  // 很久之后再降：hold 回到默认
+  now += A.HOLD_MAX + 1000;
+  s = down(s, 1);
+  assert.equal(s.hold, A.HOLD);
+  // 在动、QP 偏高（码率紧）不算宽裕；按升级后像素数折算 CPU 不够也不算
+  let u = s;
+  now += A.HOLD;
+  for (let i = 0; i < 10; i++) u = R.autoResStep(u, { ...drag, qp: 70 }, (now += 1000)).state;
+  assert.equal(u.level, 1);
+  for (let i = 0; i < 10; i++) u = R.autoResStep(u, { ...drag, encMs: 20 }, (now += 1000)).state;
+  assert.equal(u.level, 1);
+});
+
+test('带宽估计暴跌：几秒内目标码率掉到最近最高值的 1/4 以下才算；期间不降不升', () => {
+  assert.equal(R.bweDropped([5e6, 4.9e6, 5e6], 32e3), true);
+  assert.equal(R.bweDropped([5e6, 4.9e6, 5e6], 2.8e6), false, '正常波动');
+  // 持续低（弱网）：最近几秒都低，不算暴跌，照常降分辨率
+  assert.equal(R.bweDropped([4e5, 3.5e5, 4e5, 3.8e5, 4e5, 4e5, 3.9e5, 4e5], 3.7e5), false);
+  // 只看最近 WINDOW 秒
+  const old = [5e6].concat(new Array(R.BWE_DROP.WINDOW).fill(2e5));
+  assert.equal(R.bweDropped(old, 1.5e5), false);
+  assert.equal(R.bweDropped([], 1e5), false);
+  assert.equal(R.bweDropped([5e6], 0), false);
+  // 暴跌期间：掉帧也不降、平静也不升
+  const fast = { cap: 36, enc: 1, qp: 208, codec: 'video/AV1', busy: false, encMs: 142, bweDrop: true };
+  let s = R.createAutoResState();
+  for (let i = 0; i < 10; i++) s = R.autoResStep(s, fast, 100000 + i * 1000).state;
+  assert.equal(s.level, 0);
+  s = { ...R.createAutoResState(), level: 2, changedAt: 0 };
+  for (let i = 0; i < 10; i++) s = R.autoResStep(s, { cap: 2, enc: 2, bweDrop: true }, 100000 + i * 1000).state;
+  assert.equal(s.level, 2);
+});
+
+test('AV1 退回 VP8：每帧超过 50ms 且每秒编码耗时 ≥ 700ms（CPU 真的满了）连续 3 秒；带宽崩时的 1fps × 142ms 不算', () => {
   let st = null;
-  const slow = { codec: 'video/AV1', encMs: 70, enc: 12, cap: 30 };
+  // gwin 带宽正常时 1080p 快速滚动：每帧 56ms × 17fps ≈ 950ms/s
+  const slow = { codec: 'video/AV1', encMs: 56, enc: 17, cap: 27 };
   for (let i = 0; i < R.CODEC_FALLBACK.AFTER - 1; i++) {
     const r = R.codecFallbackStep(st, slow);
     st = r.state;
@@ -184,14 +265,56 @@ test('AV1 编码太慢（每帧超过 50ms、画面在变）连续 3 秒才退�
   // 中间有一秒正常就重新计
   st = R.codecFallbackStep(st, { codec: 'video/AV1', encMs: 20, enc: 30, cap: 30 }).state;
   assert.equal(st.slow, 0);
-  // 每帧 140ms、一秒一帧都出不来（enc 0、没有 encMs）：沿用上次的 140ms 继续累计，不清零
-  st = R.codecFallbackStep(null, { codec: 'video/AV1', encMs: 140, enc: 1, cap: 33 }).state;
-  st = R.codecFallbackStep(st, { codec: 'video/AV1', encMs: null, enc: 0, cap: 35 }).state;
+  // 带宽估计崩：每帧 142ms 但一秒只出 1 帧（每秒 142ms，CPU 很闲）——不退
+  st = null;
+  for (let i = 0; i < 10; i++) st = R.codecFallbackStep(st, { codec: 'video/AV1', encMs: 142, enc: 1, cap: 34 }).state;
+  assert.equal(st.slow, 0);
+  // 一秒一帧都没出：没有信息，计数不变
+  st = R.codecFallbackStep({ slow: 2 }, { codec: 'video/AV1', encMs: null, enc: 0, cap: 35 }).state;
   assert.equal(st.slow, 2);
-  assert.equal(R.codecFallbackStep(st, { codec: 'video/AV1', encMs: null, enc: 0, cap: 34 }).fallback, true);
+  // 带宽估计暴跌期间清零
+  assert.equal(R.codecFallbackStep({ slow: 2 }, { ...slow, bweDrop: true }).state.slow, 0);
   // VP8 不退；画面静止时不算
   assert.equal(R.codecFallbackStep({ slow: 99 }, { codec: 'video/VP8', encMs: 70, enc: 12, cap: 30 }).fallback, false);
-  assert.equal(R.codecFallbackStep({ slow: 99 }, { codec: 'video/AV1', encMs: 70, enc: 2, cap: 2 }).fallback, false);
+  assert.equal(R.codecFallbackStep({ slow: 2 }, { codec: 'video/AV1', encMs: 70, enc: 14, cap: 12 }).fallback, false);
+});
+
+test('AV1 退回 VP8 时同时降一级分辨率（已降过就保持），算一次「降」', () => {
+  const s0 = R.createAutoResState();
+  assert.equal(R.autoResFallbackLevel(s0), 1);
+  assert.equal(R.autoResFallbackLevel({ ...s0, level: 2 }), 2);
+  const s1 = R.autoResAt(s0, 1, 5000);
+  assert.equal(s1.level, 1);
+  assert.equal(s1.changedAt, 5000);
+  assert.equal(R.autoResFactor(s1), R.AUTO_RES.FACTORS[1]);
+  // 刚降过：DOWN_GAP 内不会再降
+  const fast = { cap: 36, enc: 8, qp: 106, codec: 'video/VP8' };
+  let s = s1;
+  for (let t = 6000; t < 5000 + R.AUTO_RES.DOWN_GAP; t += 1000) s = R.autoResStep(s, fast, t).state;
+  assert.equal(s.level, 1);
+  // 级别没变时不改 changedAt
+  assert.equal(R.autoResAt({ ...s0, level: 2, changedAt: 100 }, 2, 9000).changedAt, 100);
+});
+
+test('退回 VP8 后再试 AV1：过了等待时间且画面平静 5 秒；再退回时等待翻倍，最多 RETRY_MAX', () => {
+  const C = R.CODEC_FALLBACK;
+  assert.equal(R.codecRetryWait(0, 0), C.RETRY);
+  assert.equal(R.codecRetryWait(C.RETRY, 30000), C.RETRY * 2);
+  assert.equal(R.codecRetryWait(C.RETRY_MAX, 30000), C.RETRY_MAX);
+  assert.equal(R.codecRetryWait(C.RETRY * 4, C.RETRY_MAX + 1), C.RETRY, 'AV1 撑了很久才退回：从头算');
+  const idle = { cap: 33, enc: 33, qp: 20, encMs: 8, kbPerFrame: 1.5, pixels: 1920 * 1080, codec: 'video/VP8', maxFps: 60 };
+  const busy = { cap: 36, enc: 30, qp: 95, encMs: 15, kbPerFrame: 17, pixels: 1920 * 1080, codec: 'video/VP8', maxFps: 60 };
+  let st = { since: 0, wait: C.RETRY, quiet: 0 };
+  let r;
+  // 等待时间内平静也不试
+  for (let t = 1000; t < C.RETRY; t += 1000) { r = R.codecRetryStep(st, idle, t); st = r.state; assert.equal(r.retry, false); }
+  // 到时间了但在滚动：不试
+  for (let t = C.RETRY; t < C.RETRY + 10000; t += 1000) { r = R.codecRetryStep(st, busy, t); st = r.state; assert.equal(r.retry, false); }
+  let t = C.RETRY + 10000;
+  for (let i = 0; i < C.RETRY_QUIET - 1; i++) { r = R.codecRetryStep(st, idle, (t += 1000)); st = r.state; assert.equal(r.retry, false); }
+  assert.equal(R.codecRetryStep(st, idle, (t += 1000)).retry, true);
+  // 带宽估计暴跌期间不试
+  assert.equal(R.codecRetryStep({ since: 0, wait: 1, quiet: 10 }, { ...idle, bweDrop: true }, C.RETRY_MAX).retry, false);
 });
 
 test('被控端统计：每帧 QP / 大小 / 编码耗时、编码器名称；videoRates 每秒采样', () => {
