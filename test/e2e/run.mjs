@@ -794,7 +794,8 @@ for (const fn of cleanups.reverse()) {
 }
 
 // 过滤非应用问题（浏览器内部的 WebRTC 统计弃用提示等不会出现在 error 级别）
-const realErrors = errors.filter((e) => !/Autofill\.|Request Autofill/.test(e));
+// 「Window move completed without beginning」是 macOS 在测试期间有人拖动/点击测试窗口时打印的系统警告，与应用无关
+const realErrors = errors.filter((e) => !/Autofill\.|Request Autofill|Window move completed without beginning/.test(e));
 if (realErrors.length) {
   console.log('\n收集到的错误：');
   for (const e of realErrors) console.log('  ' + e);
