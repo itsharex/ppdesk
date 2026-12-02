@@ -7,6 +7,7 @@ const crypto = require('crypto');
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const DEFAULT_SERVER = 'wss://desk.prompt2app.dev';
+const LEGACY_DEFAULT_SERVERS = ['ws://127.0.0.1:7788'];
 const QUALITIES = ['smooth', 'balanced', 'hd'];
 const VERIFY_MODES = ['temp', 'fixed', 'both'];
 const MAX_DEVICES = 200;
@@ -73,7 +74,8 @@ class Store {
       if (typeof raw.fixedPassword === 'string') d.fixedPassword = raw.fixedPassword;
       if (typeof raw.refreshAfterSession === 'boolean') d.refreshAfterSession = raw.refreshAfterSession;
       if (typeof raw.requireConfirm === 'boolean') d.requireConfirm = raw.requireConfirm;
-      if (typeof raw.serverUrl === 'string' && /^wss?:\/\//i.test(raw.serverUrl)) d.serverUrl = raw.serverUrl;
+      // 早期测试版把当时的默认地址 ws://127.0.0.1:7788 写进了配置，升级后要换成新的默认服务器
+      if (typeof raw.serverUrl === 'string' && /^wss?:\/\//i.test(raw.serverUrl) && !LEGACY_DEFAULT_SERVERS.includes(raw.serverUrl)) d.serverUrl = raw.serverUrl;
       if (typeof raw.launchAtLogin === 'boolean') d.launchAtLogin = raw.launchAtLogin;
       if (QUALITIES.includes(raw.defaultQuality)) d.defaultQuality = raw.defaultQuality;
       if (Array.isArray(raw.devices)) d.devices = raw.devices.map(sanitizeDevice).filter(Boolean).slice(0, MAX_DEVICES);

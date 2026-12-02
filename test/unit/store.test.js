@@ -146,3 +146,12 @@ test('历史设备最多 200 条，超出时优先删除非收藏', () => {
   assert.equal(list.length, 200);
   assert.ok(list.some((x) => x.id === '100000000'), '收藏设备被删除了');
 });
+
+test('早期版本保存的默认地址 ws://127.0.0.1:7788 会迁移到新的默认服务器', () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ serverUrl: 'ws://127.0.0.1:7788' }));
+  assert.equal(new Store(dir, quiet).get('serverUrl'), 'wss://desk.prompt2app.dev');
+  const dir2 = tmpDir();
+  fs.writeFileSync(path.join(dir2, 'config.json'), JSON.stringify({ serverUrl: 'wss://my.example.com' }));
+  assert.equal(new Store(dir2, quiet).get('serverUrl'), 'wss://my.example.com');
+});
