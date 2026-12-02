@@ -19,6 +19,10 @@
   var CURSOR_OWN_MS = 500;
   // 对方光标与本地最后发出的位置相差超过这个比例（0..1 坐标）才算对方自己动了
   var CURSOR_TOLERANCE = 0.003;
+  // ctrl 通道打开后这么久还没收到 res-list：对方是不支持分辨率功能的旧版本
+  var RES_OLD_MS = 4000;
+  var RES_BUSY_MS = 20000;       // 修改分辨率迟迟没有结果时解除「修改中」
+  var CLARITY_KEY = 'ppdesk.viewer.clarity.';  // + 对方 ID：记住每台设备选的传输清晰度
 
   var ICONS = {
     mac: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>',
@@ -68,7 +72,10 @@
     lastSentMove: null,      // 本地最后发出的鼠标位置 {x,y}
     lastMoveAt: 0,
     curCount: 0,             // 收到的光标更新数（视频日志用）
-    vlog: null
+    vlog: null,
+    // 对方屏幕分辨率：status unknown（还没收到）| loading | ok | unsupported | old（对方旧版本）
+    res: { status: 'unknown', data: null, busy: false },
+    clarity: 'auto'          // 传输清晰度（rtc-common CLARITY）
   };
 
   // ================================================================ 工具
@@ -513,6 +520,12 @@
     st.ctrl = ch;
     ch.onopen = function () {
       sendCtrl({ t: 'quality', level: st.quality });
+      if (st.clarity !== 'auto') sendCtrl({ t: 'clarity', v: st.clarity });
+      setTimer('resOld', function () {
+        if (st.res.status !== 'unknown') return;
+        st.res.status = 'old';
+        renderResMenu();
+      }, RES_OLD_MS);
       syncClipboardToPeer();
       clearTimer('ping');
       st.timers.ping = setInterval(function () { sendCtrl({ t: 'ping', ts: Date.now() }); }, PING_INTERVAL);
@@ -530,6 +543,8 @@
         case 'toast': if (msg.msg) toast(String(msg.msg), 4000); break;
         case 'abr': if (typeof msg.bitrate === 'number' && typeof msg.ceiling === 'number') onAbr(msg); break;
         case 'cur': onRemoteCursor(msg); break;
+        case 'res-list': onResList(msg); break;
+        case 'res-result': onResResult(msg); break;
         case 'ping': sendCtrl({ t: 'pong', ts: msg.ts }); break;
         case 'pong':
           if (typeof msg.ts === 'number') { st.rttApp = Math.max(0, Date.now() - msg.ts); renderRtt(); }
@@ -566,7 +581,187 @@
     st.displays = msg.list;
     st.currentDisplay = msg.current;
     renderDisplays();
+    renderResMenu();
     if (prev != null && String(prev) !== String(msg.current)) toast('已切换到 ' + displayName(msg.current));
+  }
+
+  // ================================================================ 分辨率
+
+  var RES_REASONS = {
+    rdp: '对方正在被远程桌面（RDP）登录，分辨率由远程桌面决定，无法修改',
+    unsupported: '对方系统不支持修改分辨率',
+    old: '对方版本过旧，不支持',
+    'no-device': '找不到对方的这个显示器，无法修改分辨率',
+    error: '读取对方支持的分辨率失败',
+    'bad-mode': '对方显示器不支持这个分辨率',
+    failed: '对方系统拒绝了修改',
+    busy: '对方正在修改分辨率，请稍候再试'
+  };
+
+  function resReasonText(reason, msg) {
+    var t = RES_REASONS[reason] || RES_REASONS.unsupported;
+    return msg && (reason === 'failed' || reason === 'error') ? t + '（' + msg + '）' : t;
+  }
+
+  function sizeText(o) { return o ? o.w + '×' + o.h : ''; }
+
+  function onResList(msg) {
+    clearTimer('resOld');
+    if (msg.loading) {
+      if (st.res.status === 'unknown') st.res.status = 'loading';
+    } else {
+      st.res.data = {
+        supported: !!msg.supported,
+        reason: typeof msg.reason === 'string' ? msg.reason : '',
+        msg: typeof msg.msg === 'string' ? msg.msg : '',
+        modes: Array.isArray(msg.modes) ? msg.modes.filter(function (m) { return m && m.w > 0 && m.h > 0; }) : [],
+        current: msg.current && msg.current.w > 0 ? msg.current : null,
+        original: msg.original && msg.original.w > 0 ? msg.original : null
+      };
+      st.res.status = msg.supported ? 'ok' : 'unsupported';
+    }
+    renderResMenu();
+  }
+
+  function onResResult(msg) {
+    clearTimer('resBusy');
+    st.res.busy = false;
+    if (msg.ok) {
+      toast(msg.reset ? '已恢复对方原来的分辨率' : '已把对方分辨率改为 ' + msg.w + '×' + msg.h + '，断开连接后会自动恢复', 4000);
+    } else {
+      toast((msg.reset ? '恢复对方分辨率失败：' : '修改对方分辨率失败：') + resReasonText(msg.reason, msg.msg), 5000);
+    }
+    renderResMenu();
+  }
+
+  /** 「匹配本地窗口」的目标：不超过本窗口（放不下时用本地屏幕）尺寸、宽高比最接近的一档 */
+  function resMatchTarget() {
+    var d = st.res.data;
+    if (!d || !d.modes.length) return null;
+    return R.pickMatch(d.modes, window.innerWidth, window.innerHeight) ||
+      R.pickMatch(d.modes, window.screen.width, window.screen.height) ||
+      d.modes.reduce(function (a, b) { return a.w * a.h <= b.w * b.h ? a : b; });
+  }
+
+  function menuEl(tag, cls, text) {
+    var el = document.createElement(tag);
+    el.className = cls;
+    if (text != null) el.textContent = text;
+    return el;
+  }
+
+  function menuItem(attrs, label, small, opts) {
+    opts = opts || {};
+    var b = menuEl('button', 'menu-item' + (opts.selected ? ' selected' : ''));
+    Object.keys(attrs).forEach(function (k) { b.dataset[k] = attrs[k]; });
+    b.appendChild(menuEl('span', 'check'));
+    b.appendChild(document.createTextNode(label));
+    if (small) b.appendChild(menuEl('small', opts.smallClass || '', small));
+    if (opts.disabled) b.disabled = true;
+    if (opts.title) b.title = opts.title;
+    return b;
+  }
+
+  function currentDisplayInfo() {
+    for (var i = 0; i < st.displays.length; i++) {
+      if (String(st.displays[i].id) === String(st.currentDisplay)) return st.displays[i];
+    }
+    return null;
+  }
+
+  function renderResMenu() {
+    var list = $('res-list');
+    if (!list) return;
+    list.innerHTML = '';
+    var r = st.res;
+    var d = r.data;
+    list.appendChild(menuEl('div', 'menu-title', '对方屏幕分辨率（修改对方系统设置）'));
+    if (r.status === 'unknown' || r.status === 'loading') {
+      list.appendChild(menuEl('div', 'menu-note', '正在读取对方支持的分辨率…'));
+    } else if (r.status === 'old') {
+      list.appendChild(menuEl('div', 'menu-note warn', RES_REASONS.old));
+    } else if (r.status === 'unsupported') {
+      list.appendChild(menuEl('div', 'menu-note warn', resReasonText(d && d.reason, d && d.msg)));
+    } else {
+      var match = resMatchTarget();
+      list.appendChild(menuItem({ res: 'match' }, '匹配本地窗口', match ? sizeText(match) : '无合适的档位', {
+        disabled: r.busy || !match,
+        title: '选一个不超过本窗口大小、宽高比最接近的分辨率，画面不用缩放'
+      }));
+      if (d.original) {
+        list.appendChild(menuItem({ res: 'reset' }, '恢复原分辨率', sizeText(d.original), { disabled: r.busy }));
+      }
+      list.appendChild(menuEl('div', 'menu-sep'));
+      d.modes.forEach(function (m) {
+        var tags = [];
+        if (m.cur) tags.push('当前');
+        if (m.rec) tags.push('推荐');
+        list.appendChild(menuItem({ res: m.w + 'x' + m.h }, m.w + ' × ' + m.h, tags.join(' · '), {
+          selected: !!m.cur,
+          disabled: r.busy,
+          smallClass: m.cur ? 'tag-cur' : m.rec ? 'tag-rec' : ''
+        }));
+      });
+      list.appendChild(menuEl('div', 'menu-note', r.busy ? '正在修改对方分辨率…' : '断开连接后自动恢复对方原来的分辨率'));
+    }
+
+    list.appendChild(menuEl('div', 'menu-sep'));
+    list.appendChild(menuEl('div', 'menu-title', '传输清晰度（只影响画面传输，不改对方系统）'));
+    var old = r.status === 'old';
+    if (old) list.appendChild(menuEl('div', 'menu-note warn', RES_REASONS.old));
+    var q = R.QUALITY[st.quality] || R.QUALITY.balanced;
+    var src = currentDisplayInfo();
+    var smalls = {
+      auto: '跟随画质「' + q.label + '」' + (q.maxWidth ? '，最宽 ' + q.maxWidth : '，不缩小'),
+      orig: src && src.width ? src.width + '×' + src.height : '不缩小',
+      '1080': '最高 1920×1080',
+      '720': '最高 1280×720'
+    };
+    ['auto', 'orig', '1080', '720'].forEach(function (v) {
+      list.appendChild(menuItem({ clarity: v }, R.CLARITY[v].label, smalls[v], { selected: st.clarity === v, disabled: old }));
+    });
+  }
+
+  function requestResolution(w, h) {
+    if (st.res.busy || st.res.status !== 'ok') return;
+    var cur = st.res.data && st.res.data.current;
+    if (cur && cur.w === w && cur.h === h) { toast('对方已经是 ' + w + '×' + h); return; }
+    if (!sendCtrl({ t: 'res-set', w: w, h: h })) return;
+    st.res.busy = true;
+    setTimer('resBusy', function () { st.res.busy = false; renderResMenu(); }, RES_BUSY_MS);
+    toast('正在把对方分辨率改为 ' + w + '×' + h + '…', 2500);
+    renderResMenu();
+  }
+
+  function onResMenuClick(key) {
+    if (key === 'match') {
+      var m = resMatchTarget();
+      if (m) requestResolution(m.w, m.h);
+    } else if (key === 'reset') {
+      if (st.res.busy || !sendCtrl({ t: 'res-reset' })) return;
+      st.res.busy = true;
+      setTimer('resBusy', function () { st.res.busy = false; renderResMenu(); }, RES_BUSY_MS);
+      renderResMenu();
+    } else {
+      var p = /^(\d+)x(\d+)$/.exec(key);
+      if (p) requestResolution(Number(p[1]), Number(p[2]));
+    }
+  }
+
+  function setClarity(v, send) {
+    if (!R.isClarity(v)) return;
+    st.clarity = v;
+    if (send) {
+      sendCtrl({ t: 'clarity', v: v });
+      try { localStorage.setItem(CLARITY_KEY + st.peerId, v); } catch (e) { /* ignore */ }
+    }
+    renderResMenu();
+  }
+
+  function loadClarity() {
+    var v = null;
+    try { v = localStorage.getItem(CLARITY_KEY + st.peerId); } catch (e) { /* ignore */ }
+    setClarity(R.isClarity(v) ? v : 'auto', false);
   }
 
   function displayName(id) {
@@ -974,6 +1169,7 @@
     Array.prototype.forEach.call(document.querySelectorAll('[data-quality]'), function (b) {
       b.classList.toggle('selected', b.dataset.quality === level);
     });
+    renderResMenu();
   }
 
   function applyScale() {
@@ -1178,6 +1374,21 @@
       setQuality(q.dataset.quality);
       sendCtrl({ t: 'quality', level: st.quality });
       toast('画质已切换为「' + R.QUALITY[st.quality].label + '」');
+      return;
+    }
+    var rs = e.target.closest('[data-res]');
+    if (rs) {
+      closeMenus();
+      onResMenuClick(rs.dataset.res);
+      return;
+    }
+    var cl = e.target.closest('[data-clarity]');
+    if (cl) {
+      closeMenus();
+      if (cl.dataset.clarity !== st.clarity) {
+        setClarity(cl.dataset.clarity, true);
+        toast('传输清晰度已切换为「' + R.CLARITY[st.clarity].label + '」');
+      }
       return;
     }
     var d = e.target.closest('[data-display-id]');
@@ -1477,6 +1688,7 @@
     setQuality('balanced');
     renderKeysMenu();
     renderDisplays();
+    renderResMenu();
     refreshSubmit();
 
     if (!ED) {
@@ -1494,6 +1706,7 @@
       if (s.peerId) st.peerId = String(s.peerId);
       if (s.peerName && !st.hostName) st.hostName = String(s.peerName);
       if (R.isQuality(s.defaultQuality)) setQuality(s.defaultQuality);
+      loadClarity();
       Array.prototype.forEach.call(document.querySelectorAll('.peer-id-text'), function (el) {
         el.textContent = R.formatId(st.peerId);
       });

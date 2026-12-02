@@ -12,6 +12,13 @@ const FAKE_DISPLAY = Object.freeze({
   sourceId: 'fake',
 });
 
+// 假屏幕的当前尺寸（PPDESK_FAKE_RESOLUTION 的 mock 改分辨率时会改它，用来测试抓屏自动适配）
+const fakeSize = { width: 1280, height: 720 };
+function setFakeSize(width, height) {
+  fakeSize.width = width;
+  fakeSize.height = height;
+}
+
 function isFakeScreen() {
   return FAKE;
 }
@@ -28,7 +35,9 @@ function physicalSize(d) {
  * @returns {Promise<Array<{id,name,width,height,primary,sourceId,scaleFactor,bounds}>>}
  */
 async function getDisplaysOnce() {
-  if (FAKE) return [Object.assign({}, FAKE_DISPLAY, { scaleFactor: 1, bounds: { x: 0, y: 0, width: 1280, height: 720 } })];
+  if (FAKE) {
+    return [Object.assign({}, FAKE_DISPLAY, fakeSize, { scaleFactor: 1, bounds: { x: 0, y: 0, width: fakeSize.width, height: fakeSize.height } })];
+  }
 
   const all = screen.getAllDisplays();
   const primaryId = screen.getPrimaryDisplay().id;
@@ -74,7 +83,7 @@ async function getDisplaysOnce() {
  */
 function findDisplay(displayId) {
   if (FAKE) {
-    return { id: 'fake-1', bounds: { x: 0, y: 0, width: 1280, height: 720 }, scaleFactor: 1, fake: true };
+    return { id: 'fake-1', bounds: { x: 0, y: 0, width: fakeSize.width, height: fakeSize.height }, scaleFactor: 1, fake: true };
   }
   const all = screen.getAllDisplays();
   if (displayId !== undefined && displayId !== null) {
@@ -118,4 +127,4 @@ async function getDisplays() {
   return [];
 }
 
-module.exports = { getDisplays, findDisplay, cursorOnDisplay, isFakeScreen, FAKE_DISPLAY };
+module.exports = { getDisplays, findDisplay, cursorOnDisplay, isFakeScreen, setFakeSize, FAKE_DISPLAY };

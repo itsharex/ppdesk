@@ -18,5 +18,7 @@ module.exports = {
   // desktop-cursor（同上，但把光标画进画面）。用来在本机复现「只移动鼠标时画面不变」等情况
   FAKE_SCREEN_MODE: DEV && /^(anim|desktop|desktop-cursor)$/.test(process.env.PPDESK_FAKE_SCREEN_MODE || '') ? process.env.PPDESK_FAKE_SCREEN_MODE : 'anim',
   FAKE_INPUT: flag('PPDESK_FAKE_INPUT'),
+  // 分辨率用 mock（1：假显示器有一组常见分辨率，可修改；rdp：模拟远程桌面会话；unsupported：模拟不支持）
+  FAKE_RESOLUTION: DEV && /^(1|rdp|unsupported)$/.test(process.env.PPDESK_FAKE_RESOLUTION || '') ? process.env.PPDESK_FAKE_RESOLUTION : '',
   DOWNLOAD_DIR: DEV ? process.env.PPDESK_DOWNLOAD_DIR || '' : '',
 };

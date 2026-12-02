@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PORT = Number(process.env.E2E_PORT || 8877);
@@ -19,6 +20,7 @@ const DIR_B = path.join(TMP, 'userB');
 const DL_A = path.join(TMP, 'downloadsA');
 const DL_B = path.join(TMP, 'downloadsB');
 fs.mkdirSync(SHOTS, { recursive: true });
+const Rtc = createRequire(import.meta.url)('../../src/renderer/common/rtc-common.js');
 
 const errors = [];
 const cleanups = [];
@@ -191,6 +193,15 @@ const isFull = (b) => b && b.width >= 240 && b.height >= 40;
 const toolbarCollapsed = (page) => page.evaluate(() => document.getElementById('toolbar-wrap').classList.contains('collapsed'));
 /** 像用户一样把鼠标移到窗口最顶部热区，等工具栏展开，再移到工具栏上 */
 async function showToolbar(page) {
+  // 工具栏可能正好在检查之后自动收起（上一步关菜单后排了 1.5 秒收起）：移上去后再确认一次，最多试 3 次
+  for (let i = 0; i < 3; i++) {
+    await showToolbarOnce(page);
+    await sleep(60);
+    if (!(await toolbarCollapsed(page))) return;
+  }
+  throw new Error('工具栏无法展开');
+}
+async function showToolbarOnce(page) {
   if (await toolbarCollapsed(page)) {
     const r = await page.evaluate(() => {
       const b = document.getElementById('toolbar').getBoundingClientRect();
@@ -223,6 +234,25 @@ function readInputLog() {
     .map((l) => JSON.parse(l));
 }
 
+// 被控端分辨率 mock（PPDESK_FAKE_RESOLUTION=1）的调用记录
+function readResLog() {
+  const f = path.join(DIR_A, 'resolution-log.jsonl');
+  if (!fs.existsSync(f)) return [];
+  return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+}
+const RES_RESTORE = () => path.join(DIR_A, 'resolution-restore.json');
+const videoSize = (page) => page.evaluate(() => {
+  const v = document.getElementById('video');
+  return v.videoWidth + 'x' + v.videoHeight;
+});
+async function openResMenu(page) {
+  await showToolbar(page);
+  if (!(await page.evaluate(() => document.getElementById('menu-res').classList.contains('open')))) {
+    await page.click('#menu-res [data-menu="res"]');
+  }
+  await page.waitForSelector('#res-list .menu-item', { state: 'visible', timeout: 3000 });
+}
+
 function readConfig(dir) {
   return JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
 }
@@ -238,10 +268,15 @@ async function shot(page, name) {
 async function main() {
   if (!process.env.E2E_SERVER_URL) await startServer();
 
-  stepLog('启动 A（被控端，假屏幕 + 假输入）和 B（控制端）');
+  stepLog('启动 A（被控端，假屏幕 + 假输入 + 分辨率 mock）和 B（控制端）');
+  // 模拟上次被控时改了分辨率（1280×720 → 1600×900）后程序崩溃：A 启动时应自动恢复成 1280×720
+  fs.mkdirSync(DIR_A, { recursive: true });
+  fs.writeFileSync(path.join(DIR_A, 'fake-resolution.json'), JSON.stringify({ w: 1600, h: 900 }));
+  fs.writeFileSync(RES_RESTORE(), JSON.stringify({ entries: { 'fake-1': { device: 'fake-1', displayId: 'fake-1', platform: 'mock', mode: { w: 1280, h: 720, hz: 60, bpp: 32 }, savedAt: Date.now() } } }));
   const A = await launch('A', DIR_A, {
     ...(process.env.E2E_REAL_SCREEN ? {} : { PPDESK_FAKE_SCREEN: '1' }),
     PPDESK_FAKE_INPUT: '1',
+    PPDESK_FAKE_RESOLUTION: '1',
     PPDESK_DOWNLOAD_DIR: DL_A,
   });
   const B = await launch('B', DIR_B, { PPDESK_DOWNLOAD_DIR: DL_B });
@@ -257,6 +292,10 @@ async function main() {
     return /^\d{9}$/.test(d) ? d : null;
   }, 'B 显示设备 ID', 20000);
   assert(idA !== idB, 'A、B 的 ID 应不同');
+  await waitFor(() => !fs.existsSync(RES_RESTORE()), 'A 启动时恢复上次残留的分辨率并删除恢复记录', 8000);
+  const startRestore = readResLog();
+  assert(startRestore.length === 1 && startRestore[0].op === 'restore' && startRestore[0].w === 1280 && startRestore[0].h === 720,
+    '启动时应把残留的 1600×900 恢复成 1280×720：' + JSON.stringify(startRestore));
   log(`A=${fmt(idA)}  B=${fmt(idB)}`);
 
   stepLog('A 打开「允许他人远程协助」');
@@ -503,6 +542,70 @@ async function main() {
   assert(combo.keys.join('+') === 'MetaLeft+ShiftLeft+Digit3', `combo 键：${combo.keys}`);
   assert(combo.mapped[0] === 'LeftSuper', `combo 映射：${combo.mapped}`);
 
+  stepLog('分辨率菜单：列出对方支持的分辨率，修改后画面自动适配，传输清晰度、匹配本地窗口');
+  await openResMenu(viewer);
+  await waitFor(() => viewer.locator('#res-list [data-res="1920x1080"]').count(), '菜单列出对方支持的分辨率', 8000);
+  const resMenu = await viewer.evaluate(() => Array.from(document.querySelectorAll('#res-list [data-res]')).map((b) => ({
+    k: b.dataset.res, sel: b.classList.contains('selected'), small: (b.querySelector('small') || {}).textContent || '', dis: b.disabled,
+  })));
+  const resKeys = resMenu.map((x) => x.k).filter((k) => /^\d/.test(k));
+  assert(resKeys.join(' ') === '1920x1080 1680x1050 1600x900 1280x1024 1440x900 1366x768 1280x800 1280x720 1024x768',
+    '分辨率按面积降序、去重、不含 800×600：' + resKeys.join(' '));
+  const r720 = resMenu.find((x) => x.k === '1280x720');
+  assert(r720.sel && /当前/.test(r720.small), '当前 1280×720 应打勾并标「当前」');
+  assert(/推荐/.test(resMenu.find((x) => x.k === '1920x1080').small), '1920×1080 标「推荐」');
+  assert(!resMenu.some((x) => x.k === 'reset'), '还没改过时不显示「恢复原分辨率」');
+  assert(await viewer.evaluate(() => document.querySelector('#res-list [data-clarity="auto"]').classList.contains('selected')), '清晰度默认「自动」');
+  await shot(viewer, '11-viewer-res-menu');
+  await viewer.click('#res-list [data-res="1600x900"]');
+  await waitFor(() => readResLog().some((e) => e.op === 'set' && e.w === 1600 && e.h === 900), 'A 收到修改为 1600×900', 8000);
+  await waitFor(async () => (await videoSize(viewer)) === '1600x900', '画面自动适配为 1600×900（不断开会话）', 10000);
+  await waitFor(async () => /已把对方分辨率改为 1600×900/.test((await viewer.textContent('#toasts')) || ''), '提示已修改', 5000);
+  await waitFor(async () => (await viewer.textContent('#st-res')) === '1600×900', '统计栏显示实际收到的 1600×900', 5000);
+  assert(fs.existsSync(RES_RESTORE()), '修改后应记下原分辨率');
+  {
+    const vb = await viewer.locator('#video').boundingBox();
+    const sc = Math.min(vb.width / 1600, vb.height / 900);
+    await viewer.mouse.move(vb.x + (vb.width - 1600 * sc) / 2 + 0.25 * 1600 * sc, vb.y + (vb.height - 900 * sc) / 2 + 0.5 * 900 * sc);
+    const mm = await waitFor(() => {
+      const m = readInputLog().filter((e) => e.t === 'mm').pop();
+      return m && Math.abs(m.px - 400) <= 2 ? m : null;
+    }, '改分辨率后坐标按新尺寸换算', 5000);
+    assert(Math.abs(mm.py - 450) <= 2, `y 应约为 450：${mm.py}`);
+  }
+  await openResMenu(viewer);
+  await waitFor(() => viewer.evaluate(() => {
+    const b = document.querySelector('#res-list [data-res="1600x900"]');
+    const r = document.querySelector('#res-list [data-res="reset"]');
+    return b && b.classList.contains('selected') && r && /1280×720/.test(r.textContent);
+  }), '菜单显示当前 1600×900 和「恢复原分辨率 1280×720」', 5000);
+  await shot(viewer, '11b-viewer-res-changed');
+  // 传输清晰度 720p：只缩小编码尺寸，对方系统分辨率不变
+  const setsBefore = readResLog().length;
+  await viewer.click('#res-list [data-clarity="720"]');
+  await waitFor(async () => (await viewer.textContent('#st-res')) === '1280×720', '清晰度 720p：收到的画面缩到 1280×720', 10000);
+  assert(readResLog().length === setsBefore, '改清晰度不应改对方分辨率');
+  assert(await viewer.evaluate((id) => localStorage.getItem('ppdesk.viewer.clarity.' + id) === '720', idA), '清晰度按对方 ID 记住');
+  await openResMenu(viewer);
+  await viewer.click('#res-list [data-clarity="auto"]');
+  await waitFor(async () => (await viewer.textContent('#st-res')) === '1600×900', '清晰度改回自动：恢复 1600×900', 10000);
+  // 匹配本地窗口
+  await openResMenu(viewer);
+  const win = await viewer.evaluate(() => ({ w: window.innerWidth, h: window.innerHeight }));
+  const modes = resKeys.map((k) => ({ w: Number(k.split('x')[0]), h: Number(k.split('x')[1]) }));
+  const expect = Rtc.pickMatch(modes, win.w, win.h);
+  assert(expect, '本地窗口应能放下至少一档');
+  const matchText = await viewer.textContent('#res-list [data-res="match"]');
+  assert(matchText.includes(`${expect.w}×${expect.h}`), `「匹配本地窗口」应为 ${expect.w}×${expect.h}（窗口 ${win.w}×${win.h}）：${matchText}`);
+  await viewer.click('#res-list [data-res="match"]');
+  await waitFor(() => readResLog().some((e, i) => i >= setsBefore && e.op === 'set' && e.w === expect.w && e.h === expect.h), `匹配本地窗口：改为 ${expect.w}×${expect.h}`, 8000);
+  await waitFor(async () => (await videoSize(viewer)) === `${expect.w}x${expect.h}`, '画面适配', 10000);
+  // 再改成 1600×900，留到断开时检查自动恢复
+  await openResMenu(viewer);
+  await viewer.click('#res-list [data-res="1600x900"]');
+  await waitFor(async () => (await videoSize(viewer)) === '1600x900', '再次改为 1600×900', 10000);
+  log('分辨率：' + readResLog().map((e) => `${e.op} ${e.w}x${e.h}`).join(' → '));
+
   stepLog('剪贴板同步：B → A');
   const clipB = 'e2e 控制端剪贴板 ' + crypto.randomBytes(4).toString('hex');
   await B.app.evaluate(({ BrowserWindow }, text) => {
@@ -554,6 +657,11 @@ async function main() {
   const lastRelease = readInputLog().filter((e) => e.t === 'release-all').pop();
   assert(lastRelease, '会话结束应 release-all');
   await waitFor(async () => (await powerBlocks(A)).length === 0, '会话结束后 A 恢复系统睡眠', 5000);
+  await waitFor(() => {
+    const last = readResLog().pop();
+    return last && last.op === 'restore' && last.w === 1280 && last.h === 720;
+  }, '断开后 A 自动恢复原分辨率 1280×720', 8000);
+  await waitFor(() => !fs.existsSync(RES_RESTORE()), '恢复后删除恢复记录', 3000);
 
   stepLog('B 的历史设备里有 A');
   const devB = readConfig(DIR_B).devices;

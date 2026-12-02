@@ -297,6 +297,17 @@ body.fullscreen #btn-fullscreen .ic-enter { display: none; }
 .menu-item.selected .check::before { content: "✓"; }
 .menu-item:disabled { opacity: .4; cursor: default; background: transparent; }
 .menu-title { padding: 6px 10px 4px; font-size: 11px; color: #8e8e93; }
+.menu-sep { height: 1px; margin: 5px 4px; background: rgba(255,255,255,.1); }
+/* 说明文字（不支持修改的原因等）：允许换行 */
+.menu-note { padding: 6px 10px 8px; color: #aeaeb2; font-size: 12px; line-height: 1.5; white-space: normal; max-width: 300px; }
+.menu-note.warn { color: #ffb340; }
+/* 分辨率菜单：档位多时可滚动 */
+.res-menu { min-width: 260px; max-height: calc(100vh - 64px); overflow-y: auto; overscroll-behavior: contain; }
+.res-menu::-webkit-scrollbar { width: 8px; }
+.res-menu::-webkit-scrollbar-thumb { background: rgba(255,255,255,.2); border-radius: 4px; }
+.menu-item small.tag-cur { color: #6ea2ff; }
+.menu-item small.tag-rec { color: #30d158; }
+.menu-item:hover small.tag-cur, .menu-item:hover small.tag-rec { color: #fff; }
 .menu-empty { padding: 8px 10px; color: #8e8e93; }
 
 /* ---------------------------------------------------------------- 提示条 / toast */
@@ -395,4 +406,6 @@ body.dragging #drop-hint { display: flex; }
 }
 @media (max-width: 1100px) {
   #tb-stats .path, #st-res { display: none; }
+  [data-menu="res"] > span { display: none; }
+  [data-menu="res"] { padding: 0 7px; }
 }

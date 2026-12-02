@@ -24,6 +24,8 @@
     displays: [],
     current: null,          // 当前显示器（含 sourceId）
     quality: 'balanced',
+    clarity: 'auto',         // 传输清晰度（控制端选的，见 rtc-common CLARITY）
+    resBusy: false,          // 正在修改分辨率
     stream: null,
     track: null,
     sender: null,
@@ -45,7 +47,7 @@
     cursorBusy: false,
     cursorCount: 0,          // 累计发出的光标更新数（视频日志里折算成每秒次数）
     vlog: null,              // 上次视频统计采样 {stats, cursor}
-    timers: { connect: null, disconnect: null, ping: null, clip: null, abr: null, iceLog: null, cursor: null, vlog: null },
+    timers: { connect: null, disconnect: null, ping: null, clip: null, abr: null, iceLog: null, cursor: null, vlog: null, displays: null, resList: null },
     t0: Date.now(),          // 会话开始时间（日志里的关键时间点都相对它）
     iceKey: '',              // 上次记日志的选中候选对
     firstFrameLogged: false,
@@ -227,9 +229,11 @@
     return stream;
   }
 
-  function trackWidth(track, display) {
+  /** 采集轨道的实际尺寸（取不到时用显示器尺寸） */
+  function trackSize(track, display) {
     var s = track && track.getSettings ? track.getSettings() : {};
-    return s.width || (display && display.width) || 1920;
+    if (s.width && s.height) return { w: s.width, h: s.height };
+    return { w: (display && display.width) || 1920, h: (display && display.height) || 1080 };
   }
 
   // ---------------------------------------------------------------- 画质
@@ -258,11 +262,13 @@
     if (!sender) return;
     var params = sender.getParameters();
     if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-    var w = trackWidth(track, state.current);
+    var size = trackSize(track, state.current);
+    var w = size.w;
     var enc = params.encodings[0];
     enc.maxBitrate = state.abr.bitrate;
     enc.maxFramerate = q.maxFramerate;
-    enc.scaleResolutionDownBy = q.maxWidth && w > q.maxWidth ? w / q.maxWidth : 1;
+    // 编码尺寸：清晰度「自动」跟随画质档的宽度上限，选了原画 / 1080p / 720p 就按它（rtc-common encodeScale）
+    enc.scaleResolutionDownBy = R.encodeScale(size.w, size.h, level, state.clarity);
     params.degradationPreference = level === 'smooth' ? 'maintain-framerate' : 'balanced';
     try {
       await sender.setParameters(params);
@@ -280,8 +286,8 @@
         return;
       }
     }
-    log('画质', level, 'bitrate', enc.maxBitrate, 'fps', q.maxFramerate, 'scale', enc.scaleResolutionDownBy.toFixed(2),
-      '编码 ' + Math.round(w / enc.scaleResolutionDownBy) + '宽', why ? '（' + why + '）' : '');
+    log('画质', level, '清晰度', state.clarity, 'bitrate', enc.maxBitrate, 'fps', q.maxFramerate, 'scale', enc.scaleResolutionDownBy.toFixed(2),
+      '编码 ' + Math.round(w / enc.scaleResolutionDownBy) + '×' + Math.round(size.h / enc.scaleResolutionDownBy), why ? '（' + why + '）' : '');
   }
 
   // ---------------------------------------------------------------- 弱网自适应码率
@@ -384,6 +390,14 @@
     }
     // 切屏前释放按下的键，避免在新屏幕上“粘键”
     if (state.current) ED.input({ t: 'release-all', displayId: state.current.id });
+    await recapture(target, '切换显示器');
+    sendDisplays();
+    sendResList();
+    log('已切换到显示器', target.id, target.name);
+  }
+
+  /** 重新抓取 target 显示器，replaceTrack 换到发送端（不重新协商、不断开会话） */
+  async function recapture(target, why) {
     var stream = await captureDisplay(target);
     var track = stream.getVideoTracks()[0];
     if (!track) throw new Error('没有视频轨');
@@ -395,9 +409,119 @@
     watchTrack(track);
     setPreview(stream);
     if (oldStream && oldStream !== stream) oldStream.getTracks().forEach(function (t) { t.stop(); });
-    await applyQuality(state.quality, '切换显示器');
+    await applyQuality(state.quality, why);
+    var ts = track.getSettings ? track.getSettings() : {};
+    log('采集已更新（' + why + '）', target.width + '×' + target.height, '采集轨道', (ts.width || '?') + '×' + (ts.height || '?'));
+  }
+
+  // ---------------------------------------------------------------- 显示器尺寸变化（改分辨率 / 缩放 / 插拔）
+
+  /** 主进程通知显示器变化：去抖后重新枚举，当前显示器尺寸变了才重新抓屏；当前显示器没了就切到主显示器 */
+  function onDisplaysChanged(why) {
+    clearTimeout(state.timers.displays);
+    state.timers.displays = setTimeout(function () {
+      state.timers.displays = null;
+      state.switching = state.switching.then(function () { return refreshDisplays(why); }).catch(function (e) {
+        log('显示器变化后重新抓屏失败', e);
+      });
+    }, 500);
+  }
+
+  async function refreshDisplays(why) {
+    if (state.closing || !state.current) return;
+    var fresh = await ED.getDisplays();
+    if (!Array.isArray(fresh) || !fresh.length) return;
+    state.displays = fresh;
+    var old = state.current;
+    var cur = fresh.find(function (d) { return String(d.id) === String(old.id); });
+    if (!cur) {
+      var target = fresh.find(function (d) { return d.primary; }) || fresh[0];
+      ED.input({ t: 'release-all', displayId: old.id });
+      await recapture(target, '显示器已移除，改看主显示器');
+      toast('对方的显示器已断开，已切换到主显示器');
+    } else if (cur.width !== old.width || cur.height !== old.height || (cur.scaleFactor || 1) !== (old.scaleFactor || 1) || cur.sourceId !== old.sourceId) {
+      log('显示器尺寸变化', old.width + '×' + old.height, '→', cur.width + '×' + cur.height, why || '');
+      await recapture(cur, '显示器尺寸变化');
+    } else {
+      state.current = cur;
+    }
     sendDisplays();
-    log('已切换到显示器', target.id, target.name);
+    sendResList();
+  }
+
+  // ---------------------------------------------------------------- 分辨率（改对方系统分辨率）
+
+  /** 把当前显示器支持的分辨率发给控制端：{t:'res-list', displayId, supported, reason?, modes, current, original} */
+  function sendResList() {
+    clearTimeout(state.timers.resList);
+    state.timers.resList = setTimeout(doSendResList, 100);
+  }
+
+  async function doSendResList() {
+    state.timers.resList = null;
+    if (!state.current || !state.ctrl || state.ctrl.readyState !== 'open') return;
+    var id = state.current.id;
+    var r;
+    if (typeof ED.resolutionList !== 'function') {
+      r = { supported: false, reason: 'unsupported' };
+    } else {
+      try { r = await ED.resolutionList(id); } catch (e) { r = { supported: false, reason: 'error', msg: e && e.message }; }
+    }
+    if (!state.current || String(state.current.id) !== String(id)) return; // 期间切换了显示器，会再发
+    r = r || {};
+    var modes = Array.isArray(r.modes) ? r.modes.slice(0, 80).map(function (m) {
+      return { w: m.w, h: m.h, cur: !!m.current, rec: !!m.native };
+    }) : [];
+    R.sendJson(state.ctrl, {
+      t: 'res-list',
+      displayId: id,
+      supported: !!r.supported,
+      reason: r.reason || '',
+      msg: r.msg ? String(r.msg).slice(0, 200) : '',
+      modes: modes,
+      current: r.current || null,
+      original: r.original || null,
+      busy: state.resBusy
+    });
+  }
+
+  function setResolution(msg, reset) {
+    if (state.resBusy) {
+      R.sendJson(state.ctrl, { t: 'res-result', ok: false, reason: 'busy' });
+      return;
+    }
+    var w = Math.round(Number(msg.w));
+    var h = Math.round(Number(msg.h));
+    if (!reset && !(w > 0 && h > 0)) return;
+    if (!state.current) return;
+    var id = state.current.id;
+    var call = reset ? ED.resolutionReset : ED.resolutionSet;
+    if (typeof call !== 'function') {
+      R.sendJson(state.ctrl, { t: 'res-result', ok: false, reason: 'unsupported' });
+      return;
+    }
+    state.resBusy = true;
+    log(reset ? '控制端要求恢复原分辨率' : '控制端要求修改分辨率为 ' + w + '×' + h);
+    // 与切换显示器 / 重新抓屏排队，改完后主进程发来的 displays-changed 会在它之后处理
+    state.switching = state.switching.then(function () {
+      return reset ? call(id) : call(id, w, h);
+    }).then(function (r) {
+      r = r || {};
+      log('分辨率', reset ? '恢复' : '修改', r.ok ? '成功' : '失败', r.reason || '', r.msg || '');
+      R.sendJson(state.ctrl, { t: 'res-result', ok: !!r.ok, reset: !!reset, w: r.w || w, h: r.h || h, reason: r.reason || '', msg: r.msg ? String(r.msg).slice(0, 200) : '' });
+    }, function (e) {
+      R.sendJson(state.ctrl, { t: 'res-result', ok: false, reset: !!reset, w: w, h: h, reason: 'failed', msg: (e && e.message) || '' });
+    }).then(function () {
+      state.resBusy = false;
+      sendResList();
+    });
+  }
+
+  /** 控制端选的传输清晰度：只改编码尺寸 */
+  function setClarity(v) {
+    if (!R.isClarity(v) || v === state.clarity) return;
+    state.clarity = v;
+    applyQuality(state.quality, '控制端选择清晰度');
   }
 
   function watchTrack(track) {
@@ -497,6 +621,18 @@
       case 'switch-display':
         switchDisplay(msg.id);
         break;
+      case 'res-get':
+        sendResList();
+        break;
+      case 'res-set':
+        setResolution(msg, false);
+        break;
+      case 'res-reset':
+        setResolution(msg, true);
+        break;
+      case 'clarity':
+        setClarity(msg.v);
+        break;
       case 'quality':
         if (R.isQuality(msg.level)) {
           var wasAuto = !!(state.abr && state.abr.bitrate < state.abr.ceiling);
@@ -513,6 +649,10 @@
     log('ctrl 通道已打开');
     if (state.fake && state.fake.refresh) state.fake.refresh();
     sendDisplays();
+    // 先告诉控制端「支持分辨率功能、正在读取」（旧版被控端不发 res-list，控制端据此判断版本），
+    // 再读列表（Windows 要跑 PowerShell，约 1~2 秒）
+    R.sendJson(state.ctrl, { t: 'res-list', loading: true });
+    sendResList();
     if (!state.ready) {
       state.ready = true;
       try { ED.sessionReady(); } catch (e) { log('sessionReady 失败', e); }
@@ -817,6 +957,9 @@
           break;
         case 'toast':
           if (data.msg) toast(data.msg);
+          break;
+        case 'displays-changed':
+          onDisplaysChanged(data.why);
           break;
         case 'hangup':
           close(data.reason || 'peer-closed');

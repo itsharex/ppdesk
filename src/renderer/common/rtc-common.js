@@ -25,6 +25,51 @@
     return level === 'smooth' || level === 'balanced' || level === 'hd';
   }
 
+  // 传输清晰度（只影响编码尺寸，不改对方系统分辨率）：
+  // auto = 跟随画质档（QUALITY.maxWidth，原有行为）；orig = 原画（不缩小）；1080 / 720 = 缩到 1920×1080 / 1280×720 框内。
+  // 用户明确选了清晰度时以它为准（不再受画质档宽度上限限制），码率 / 帧率仍按画质档。
+  var CLARITY = {
+    auto: { label: '自动' },
+    orig: { label: '原画' },
+    '1080': { label: '1080p', w: 1920, h: 1080 },
+    '720': { label: '720p', w: 1280, h: 720 }
+  };
+
+  function isClarity(v) {
+    return v === 'auto' || v === 'orig' || v === '1080' || v === '720';
+  }
+
+  /** 源尺寸 w×h 在画质档 level、清晰度 clarity 下的 scaleResolutionDownBy（≥1） */
+  function encodeScale(w, h, level, clarity) {
+    if (!(w > 0) || !(h > 0)) return 1;
+    if (clarity === 'orig') return 1;
+    var c = CLARITY[clarity];
+    if (c && c.w) {
+      // 按长边 / 短边放进框里（竖屏也一样）
+      return Math.max(1, Math.max(w, h) / c.w, Math.min(w, h) / c.h);
+    }
+    var q = QUALITY[level] || QUALITY.balanced;
+    return q.maxWidth && w > q.maxWidth ? w / q.maxWidth : 1;
+  }
+
+  /**
+   * 「匹配本地窗口」：从对方支持的分辨率里选不超过 maxW×maxH、宽高比最接近的一档（比例差不多时取面积大的）。
+   * 都放不下返回 null（调用方可改用本地屏幕尺寸再试）。modes: [{w, h}]
+   */
+  function pickMatch(modes, maxW, maxH) {
+    if (!Array.isArray(modes) || !(maxW > 0) || !(maxH > 0)) return null;
+    var want = maxW / maxH;
+    var best = null;
+    modes.forEach(function (m) {
+      if (!m || !(m.w > 0) || !(m.h > 0) || m.w > maxW || m.h > maxH) return;
+      var diff = Math.abs(Math.log((m.w / m.h) / want));
+      if (!best || diff < best.diff - 0.01 || (Math.abs(diff - best.diff) <= 0.01 && m.w * m.h > best.m.w * best.m.h)) {
+        best = { m: m, diff: diff };
+      }
+    });
+    return best ? best.m : null;
+  }
+
   /** '835948575' → '835 948 575' */
   function formatId(id) {
     var s = String(id == null ? '' : id).replace(/\D/g, '');
@@ -800,6 +845,10 @@
     setFilePaused: setFilePaused,
     QUALITY: QUALITY,
     isQuality: isQuality,
+    CLARITY: CLARITY,
+    isClarity: isClarity,
+    encodeScale: encodeScale,
+    pickMatch: pickMatch,
     formatId: formatId,
     getQuery: getQuery,
     uuid: uuid,

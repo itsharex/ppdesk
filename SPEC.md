@@ -50,12 +50,13 @@ ppdesk/
 | `PPDESK_USER_DATA` | 覆盖 userData 目录；设置后**不加单实例锁**，用于同机跑两个实例 |
 | `PPDESK_FAKE_SCREEN=1` | host 不抓真实屏幕，改用 1280x720 canvas 动画流（显示时间戳和移动方块），displays 返回一个假显示器 `{id:'fake-1',name:'Fake Display',width:1280,height:720,primary:true}` |
 | `PPDESK_FAKE_SCREEN_MODE` | 假屏幕内容：`anim`（默认）/ `desktop`（静止桌面 + 可拖动窗口、可打字，只在内容变化时出新帧，光标不画进画面，模拟 Windows 抓屏不带光标）/ `desktop-cursor`（同上但光标画进画面）。排查帧率问题用 |
+| `PPDESK_FAKE_RESOLUTION` | 分辨率用 mock：`1`（假显示器 fake-1 有一组常见分辨率，修改会真的改变假屏幕尺寸，用来测抓屏自动适配；「系统」当前分辨率存在 `<userData>/fake-resolution.json`，每次修改/恢复追加一行到 `<userData>/resolution-log.jsonl`）/ `rdp`（模拟远程桌面会话）/ `unsupported`。不设时假屏幕不支持修改分辨率 |
 | `PPDESK_FAKE_INPUT=1` | 输入不调用 nut-js，改为逐行追加 JSON 到 `<userData>/input-log.jsonl` |
 | `PPDESK_AUTO_ACCEPT=1` | 测试用：requireConfirm 时自动同意 |
 | `PPDESK_SHOW_HOST=1` | host 窗口可见（调试） |
 | `PPDESK_DOWNLOAD_DIR` | 覆盖接收文件的保存目录（默认系统「下载」目录），e2e 测试用 |
 
-`PPDESK_FAKE_SCREEN`、`PPDESK_FAKE_INPUT`、`PPDESK_AUTO_ACCEPT`、`PPDESK_SHOW_HOST`、`PPDESK_DOWNLOAD_DIR` 只在开发构建（`app.isPackaged === false`）生效，正式安装包里忽略。`PPDESK_SERVER` 生效时界面会标明「由环境变量锁定」。
+`PPDESK_FAKE_SCREEN`、`PPDESK_FAKE_SCREEN_MODE`、`PPDESK_FAKE_RESOLUTION`、`PPDESK_FAKE_INPUT`、`PPDESK_AUTO_ACCEPT`、`PPDESK_SHOW_HOST`、`PPDESK_DOWNLOAD_DIR` 只在开发构建（`app.isPackaged === false`）生效，正式安装包里忽略。`PPDESK_SERVER` 生效时界面会标明「由环境变量锁定」。
 
 服务端：`PORT`（默认 7788）、`HOST`（默认 0.0.0.0）、`DATA_FILE`（默认 `./data/devices.json`）、`TRUST_PROXY=1`（只在直连方是回环/私网地址时读 `X-Forwarded-For` 的**最后一个**地址）、`NEW_ID_PER_IP_PER_HOUR`（默认 20）、`MAX_CONN_PER_IP`（默认 200）、`MAX_CONNECTIONS`（默认 20000）、`DEVICE_TTL_DAYS`（默认 180，超过这么久没上线的设备记录被清理）、`ICE_SERVERS`（JSON 数组，**默认空**；不再默认 Google STUN，中国大陆不可达）。TURN：
 - 地址：`TURN_HOST=域名` 自动生成 `turn:H:3478?transport=udp`、`turn:H:3478?transport=tcp`、`turns:H:443?transport=tcp`（`TURN_PORT` 默认 3478，`TURNS_PORT` 默认 443，设 0 不生成 turns:）；或 `TURN_URL`（逗号分隔，原样使用，优先于 TURN_HOST）。配置了 TURN 时自动在 iceServers 里加同主机同端口的 `stun:` 地址（已存在则不重复）。
@@ -127,6 +128,10 @@ host 创建两个通道：
 | C→H | `{t:'switch-display', id}` |
 | C→H | `{t:'quality', level:'smooth'\|'balanced'\|'hd'}` → host 调整 maxBitrate/maxFramerate/scaleResolutionDownBy |
 | C→H | `{t:'release-all'}` 失焦时释放所有按下的键和鼠标键 |
+| C→H | `{t:'clarity', v:'auto'\|'orig'\|'1080'\|'720'}` 传输清晰度（只改编码尺寸，见下「分辨率」） |
+| C→H | `{t:'res-get'}` 重新读分辨率列表；`{t:'res-set', w, h}` 修改对方当前显示器的系统分辨率（必须是 res-list 里的档）；`{t:'res-reset'}` 立即恢复原分辨率 |
+| H→C | `{t:'res-list', loading:true}` ctrl 打开时立即发（表示支持分辨率功能、正在读取）；随后 `{t:'res-list', displayId, supported, reason, msg, modes:[{w,h,cur,rec}], current:{w,h}, original:{w,h}\|null, busy}`，切换显示器、分辨率变化后重发。reason：`rdp` / `unsupported` / `no-device` / `error`；`original` 不为空表示本机分辨率被（某个会话）改过 |
+| H→C | `{t:'res-result', ok, reset, w, h, reason, msg}` 修改 / 恢复的结果；reason：`busy` / `bad-mode` / `failed` / `rdp` / `unsupported` / `no-device` |
 | H→C | `{t:'displays', list:[{id,name,width,height,primary}], current}` 连接建立后和切换后发送 |
 | H→C | `{t:'clip', text}` 被控端剪贴板变化（host 每 1s 轮询主进程，变化才发）。DataChannel 单条消息上限是 SCTP maxMessageSize（Chromium 256KB），剪贴板按 JSON 序列化后的 UTF-8 字节限制在 200KB，超出不同步并 toast 提示；发送成功后才记为已同步 |
 | H→C | `{t:'toast', msg}` |
@@ -138,6 +143,15 @@ host 创建两个通道：
 
 ### 弱网自适应码率（host）
 host 每 2s 读 `getStats` 的视频 `outbound-rtp.packetsSent` 与 `remote-inbound-rtp.packetsLost / roundTripTime`，按两次采样差值算丢包率（发包 < 20 个不判断），在用户所选画质档位的 `maxBitrate` 之下调整编码器 `maxBitrate`：丢包 > 5% 立即降 30%（下限 max(300 Kbps, 档位 10%)）；丢包 < 1% 持续 10s 后每 2s 回升档位上限的 10%，直到上限；1%~5% 保持并重新计时。用户切换画质档位时从新档位上限重新开始；切换显示器保留当前自适应码率。纯逻辑在 `rtc-common.js`（`computeLossRate` / `createAbrState` / `abrStep`），有单元测试。
+
+### 分辨率（控制端工具栏「分辨率」菜单）
+- **A. 对方屏幕分辨率**（改被控端系统设置）：被控端列出当前显示器支持的分辨率（`src/main/resolution.js` `filterModes`：按宽×高去重、面积降序，只留与当前刷新率相差 ≤1.5Hz、色深相同、宽 ≥1024 的档，当前值总保留；标「当前」「推荐」——mac 用系统 default 标志，Windows 取面积最大的一档）。「匹配本地窗口」（`rtc-common` `pickMatch`）：不超过本地窗口 CSS 尺寸（放不下时用本地屏幕尺寸）、宽高比最接近（比例相差 1% 内取面积大的）的一档。
+  - 修改前把原分辨率写进 `<userData>/resolution-restore.json`（按设备一项），恢复成功后删除该项、无项删文件。会话结束（断开、对方关闭、网络断、host 崩溃——都走 SessionManager `_endHost`）时，该显示器已没有其它会话在用就恢复；程序退出（`before-quit`）先等恢复完（最多 12 秒）；启动时发现残留就恢复（当前已是原分辨率只删记录）。所有读写在主进程排队执行。
+  - Windows：PowerShell 5.1（`-NoProfile -NonInteractive -ExecutionPolicy Bypass -File <userData>/ppdesk-resolution.ps1`，纯 ASCII，超时 10 秒）+ `Add-Type` 调 user32 `EnumDisplayDevices` / `EnumDisplaySettingsEx` / `ChangeDisplaySettingsEx`。先 `CDS_TEST` 再以 dwflags=0 修改（不写注册表，注销/重启自动还原；不用 CDS_FULLSCREEN，它会在 PowerShell 退出时还原）；恢复时按原模式设置，失败则 `ChangeDisplaySettingsEx(dev, NULL)` 回到注册表模式。Electron 显示器 → 设备名（`\\.\DISPLAY1`）：用 `screen.dipToScreenRect` 得到物理位置，与 `dmPosition` 对应（`matchDevice`）。远程桌面（RDP）会话（`rdp.js isRdpSession`）不支持，菜单写明原因。
+  - macOS：`osascript -l JavaScript`（JXA `ObjC.bindFunction` 调 CoreGraphics；列 HiDPI 模式要带选项键 `kCGDisplayResolution`），显示逻辑分辨率；修改用 `CGBeginDisplayConfiguration` / `CGConfigureDisplayWithDisplayMode` / `CGCompleteDisplayConfiguration(kCGConfigureForSession)`（只在本次登录有效）。同宽×高的多个模式按「与当前同为 HiDPI、刷新率最接近」挑（`pickVariant`）。
+  - 抓屏自适配：主进程监听 `screen` 的 `display-metrics-changed` / `display-added` / `display-removed`（mock 修改后主动通知），给 host 发本地事件 `{kind:'displays-changed'}`；host 去抖 500ms 后重新枚举，当前显示器尺寸/缩放/采集源变了就重新 getUserMedia + `replaceTrack`（不重新协商、不断开），当前显示器没了就切到主显示器；随后重发 `displays` 和 `res-list`。控制端坐标按 0..1 发送，host 主进程每次按最新 `display.bounds` 换算，无需额外处理。
+  - 兼容：旧版被控端不发 `res-list`，控制端 ctrl 打开 4 秒内没收到就显示「对方版本过旧，不支持」（A、B 两组都不可用）；旧版控制端忽略 `res-list`。
+- **B. 传输清晰度**（只影响编码，不改对方系统）：自动（默认，沿用画质档 `QUALITY.maxWidth` 与自适应码率）/ 原画（不缩小）/ 1080p / 720p（长边、短边放进 1920×1080 / 1280×720 框）。选了原画/1080p/720p 时以它为准、不再受画质档宽度上限限制（否则「原画」与「自动」没有区别），码率、帧率仍按画质档（`rtc-common` `encodeScale`）。按对端 ID 记在 localStorage `ppdesk.viewer.clarity.<ID>`，ctrl 打开时发给被控端。统计栏分辨率显示实际收到的 `inbound-rtp.frameWidth×frameHeight`。
 
 ### 视频统计日志 / 被控期间不睡眠
 - host 与 viewer 每 10s 各记一行 `[视频]` 日志（`rtc-common.js` 的 `pickVideoStats` / `formatVideoLog`）。host：采集帧率（`media-source.frames`，抓屏实际出了多少帧）、编码帧率、发送码率、目标码率、可用带宽、编码分辨率、`qualityLimitationReason` 及这段时间 cpu/bandwidth 受限秒数、关键帧/PLI、光标更新频率；viewer：接收/解码帧率、码率、分辨率、丢帧、卡顿、丢包、抖动、光标更新频率。「采集帧率低」= 抓屏不出帧（画面没变或抓屏慢），「采集高编码低」= 编码器/网络跟不上。
@@ -210,6 +224,10 @@ window.ppdesk = {
   sendSignal(data): void, onSignal(cb): () => void,
   input(evt): void,                            // 把 ctrl 通道的输入消息（mm/md/mu/wh/kd/ku/combo/release-all，附 displayId）交给主进程注入
   readClipboard(): Promise<string>, writeClipboard(text): Promise<void>,
+  getCursor(displayId): Promise<{x, y}|null>,
+  resolutionList(displayId): Promise<{supported, reason?, msg?, modes:[{w,h,current,native}], current, original}>,
+  resolutionSet(displayId, w, h): Promise<{ok, w, h, reason?, msg?}>,  // 会话结束主进程自动恢复
+  resolutionReset(displayId): Promise<{ok, reason?}>,
   saveFileStart(id, name, size): Promise<{ok}>, saveFileChunk(id, ArrayBuffer): Promise<void>, saveFileEnd(id): Promise<{path}>, saveFileAbort(id): void,
   sessionReady(): void,                        // DataChannel 打开后调用 → 主进程显示 overlay 悬浮条
   close(reason?): void,
@@ -253,7 +271,7 @@ window.ppdesk = { onSessions(cb), getSessions(): Promise<[...]>, disconnect(conn
 
 ## 9. viewer 窗口
 - 默认 1280x800，黑底，视频 `object-fit: contain` 居中；坐标换算要考虑 letterbox 黑边（只在视频画面区域内的事件才发送）。
-- 顶部居中可收起的悬浮工具栏：显示器切换、画质（流畅/均衡/高清）、适应窗口/原始大小、全屏、发送 Ctrl+Alt+Del / Win/Cmd 键 等快捷键菜单、剪贴板同步开关（默认开）、发送文件、延迟/码率/分辨率/帧率/连接类型统计（getStats 每秒）、断开。
+- 顶部居中可收起的悬浮工具栏：显示器切换、画质（流畅/均衡/高清）、分辨率（对方屏幕分辨率 + 传输清晰度，见第 5 节「分辨率」）、适应窗口/原始大小、全屏、发送 Ctrl+Alt+Del / Win/Cmd 键 等快捷键菜单、剪贴板同步开关（默认开）、发送文件、延迟/码率/分辨率/帧率/连接类型统计（getStats 每秒）、断开。
 - 键盘：viewer 获得焦点时捕获所有 keydown/keyup 并 preventDefault（Cmd+Q/Cmd+W 等本地快捷键在 viewer 里也转发）。失焦发 `release-all`。控制端是 mac 时 CapsLock 的每次事件都按「按一下」（kd+ku）发送。远控进行中关闭窗口（标题栏关闭按钮、Windows 的 Alt+F4）会先弹确认框；Win 键、Alt+Tab 会作用在本机，请用快捷键菜单发送。
 - 对方光标：收到 host 的 `cur` 后，在画面上（按 letterbox 换算位置，`EDRtc.videoToElement`）画一个带蓝色光晕的箭头，只在「对方自己移动」时显示：光标位置离本地最后发出的 `mm` 超过 0.3%，且本地鼠标 500ms 内没动；本地鼠标一动就隐藏（本地鼠标就是对方光标）。
 - 鼠标移动节流到每帧一次（requestAnimationFrame）；远程画面阶段右键阻止上下文菜单（验证码输入框可右键粘贴）；滚轮转发。

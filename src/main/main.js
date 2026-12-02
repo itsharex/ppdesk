@@ -40,6 +40,8 @@ const { SessionManager, RENDERER_DIR, PRELOAD_DIR } = require('./session-manager
 const { getDisplays, isFakeScreen, cursorOnDisplay } = require('./displays');
 const { createTray } = require('./tray');
 const devflags = require('./devflags');
+const resolution = require('./resolution');
+const { createProvider: createResolutionProvider } = require('./resolution-providers');
 
 const PLATFORM = process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'linux';
 const IS_MAC = process.platform === 'darwin';
@@ -115,6 +117,8 @@ let sm = null;
 let mainWindow = null;
 let tray = null;
 let quitting = false;
+let resMgr = null;          // 被控端分辨率（修改 / 会话结束恢复）
+let resQuitDone = false;    // 退出前已等分辨率恢复完
 
 // ---------- 状态 ----------
 function effectiveServerUrl() {
@@ -715,6 +719,22 @@ function registerIpc() {
     return cursorOnDisplay(displayId);
   });
 
+  // 分辨率：displayId 为当前显示器 id；w/h 为要改成的分辨率（必须在 resList 列出的档里）
+  handle('host:resList', ['host'], (r, e, displayId) => {
+    assert(isStr(displayId, 64));
+    return sm.hostResList(r.sess, displayId);
+  });
+
+  handle('host:resSet', ['host'], (r, e, displayId, w, h) => {
+    assert(isStr(displayId, 64) && Number.isInteger(w) && Number.isInteger(h) && w >= 320 && h >= 200 && w <= 16384 && h <= 16384);
+    return sm.hostResSet(r.sess, displayId, w, h);
+  });
+
+  handle('host:resReset', ['host'], (r, e, displayId) => {
+    assert(isStr(displayId, 64));
+    return sm.hostResReset(r.sess, displayId);
+  });
+
   on('host:input', ['host'], (r, e, evt) => {
     const clean = sanitizeInput(evt);
     if (clean) sm.hostInput(r.sess, clean);
@@ -815,9 +835,22 @@ app.on('window-all-closed', () => {
   // 常驻托盘，不退出
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (e) => {
   quitting = true;
   if (sm) sm.endAll('app-quit', true);
+  // 被控期间改过对方（本机）分辨率：等恢复完再退出（最多 12 秒；恢复不了的下次启动再恢复）
+  if (resMgr && !resQuitDone && resMgr.pending()) {
+    e.preventDefault();
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      resQuitDone = true;
+      app.quit();
+    };
+    setTimeout(done, 12000);
+    resMgr.restoreAll('程序退出').catch((err) => log('[分辨率] 退出前恢复失败', err.message)).finally(done);
+  }
 });
 
 app.on('will-quit', () => {
@@ -858,7 +891,25 @@ app.whenReady().then(() => {
     log: (...a) => log('[signaling]', ...a),
   });
 
-  sm = new SessionManager({ store, signaling, log: (...a) => log('[session]', ...a) });
+  const resLog = (...a) => log(...a);
+  resMgr = resolution.createResolutionManager({
+    provider: createResolutionProvider({ dir: app.getPath('userData'), fakeResolution: devflags.FAKE_RESOLUTION, fakeScreen: isFakeScreen() }),
+    store: resolution.createRestoreStore(path.join(app.getPath('userData'), resolution.RESTORE_FILE)),
+    log: resLog,
+    onChanged: () => { if (sm) sm.notifyDisplaysChanged('分辨率已修改'); },
+  });
+  // 上次被控时改过分辨率、没来得及恢复（崩溃、被强制结束）：先恢复
+  if (resMgr.pending()) {
+    log('[分辨率] 发现上次没恢复的分辨率，正在恢复');
+    resMgr.restoreAll('启动时恢复上次残留').catch((e) => log('[分辨率] 启动时恢复失败', e.message));
+  }
+
+  sm = new SessionManager({ store, signaling, resolution: resMgr, log: (...a) => log('[session]', ...a) });
+  // 显示器分辨率 / 缩放 / 增减变化：通知被控会话重新抓屏（尺寸变了才重建采集）
+  const { screen: electronScreen } = require('electron');
+  for (const ev of ['display-metrics-changed', 'display-added', 'display-removed']) {
+    electronScreen.on(ev, () => sm.notifyDisplaysChanged(ev));
+  }
 
   signaling.on('registered', ({ deviceId, deviceKey }) => {
     if (deviceId !== store.get('deviceId') || deviceKey !== store.get('deviceKey')) {

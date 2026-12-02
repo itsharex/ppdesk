@@ -127,6 +127,8 @@ class SessionManager extends EventEmitter {
     this.presenceTimer = setInterval(() => this.pollPresence(), PRESENCE_INTERVAL_MS);
     // 被控期间阻止系统睡眠 / 熄屏（会话状态每次变化时在 _changed 里更新）
     this.power = createPowerBlock(powerSaveBlocker, (...a) => this.log(...a));
+    // 被控端分辨率管理（resolution.js）；会话结束时恢复它改过的分辨率
+    this.resolution = opts.resolution || null;
   }
 
   // =================== 公共：状态 ===================
@@ -935,6 +937,9 @@ class SessionManager extends EventEmitter {
     if (h.confirmAbort) h.confirmAbort();
     if (sendBye) this._sendBye(h.connId, reason);
     input.endSession(h.connId);
+    if (this.resolution) {
+      this.resolution.release(h.connId, '会话结束：' + reason).catch((e) => this.log('恢复分辨率失败', e.message));
+    }
     for (const id of Array.from(h.files.keys())) this.hostSaveFileAbort(h, id);
     if (h.win && !h.win.isDestroyed()) {
       this.wcRoles.delete(h.win.webContents.id);
@@ -1009,6 +1014,40 @@ class SessionManager extends EventEmitter {
           msg: '提示：对方电脑弹出 UAC 授权框或前台是管理员程序时，无法远程操作（画面也可能暂停）。请让对方手动处理，或以管理员身份运行PP远程。',
         });
       }
+    }
+  }
+
+  // ---- 分辨率 ----
+
+  hostResList(h, displayId) {
+    if (h.state !== 'active' || !this.resolution) return { supported: false, reason: 'unsupported' };
+    return this.resolution.list(displayId).catch((e) => {
+      this.log('读取分辨率失败', e.message);
+      return { supported: false, reason: 'error', msg: String(e.message || '').slice(0, 200) };
+    });
+  }
+
+  hostResSet(h, displayId, w, hh) {
+    if (h.state !== 'active' || !this.resolution) return { ok: false, w, h: hh, reason: 'unsupported' };
+    return this.resolution.set(h.connId, displayId, w, hh).then((r) => {
+      // 改的过程中会话结束了（排队等 PowerShell 期间对方断开）：立即恢复
+      if (h.state !== 'active') this.resolution.release(h.connId, '会话已结束').catch(() => {});
+      return r;
+    }, (e) => {
+      this.log('修改分辨率失败', e.message);
+      return { ok: false, w, h: hh, reason: 'failed', msg: String(e.message || '').slice(0, 200) };
+    });
+  }
+
+  hostResReset(h, displayId) {
+    if (h.state !== 'active' || !this.resolution) return { ok: false, reason: 'unsupported' };
+    return this.resolution.reset(displayId).catch((e) => ({ ok: false, reason: 'failed', msg: String(e.message || '').slice(0, 200) }));
+  }
+
+  /** 显示器分辨率 / 缩放 / 增减变化：通知所有被控会话（host 去抖后检查尺寸，变了才重新抓屏） */
+  notifyDisplaysChanged(why) {
+    for (const h of this.hosts.values()) {
+      if (h.state === 'active' && h.win) this._deliverHost(h, { kind: 'displays-changed', why: String(why || '') });
     }
   }
 
