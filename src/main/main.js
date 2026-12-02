@@ -26,6 +26,13 @@ app.enableSandbox();
 // Windows 防火墙、代理软件、macOS「本地网络」权限任一拦了组播都会解析失败、只能走中转。
 // 只有通过验证码认证后才交换候选地址，直接用真实局域网地址更稳（也便于日志判断双方是否在同一网段）。
 app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
+// 被控时抓屏/发画面的窗口是隐藏的；用户把主窗口最小化后，Chromium 认为整个程序都在后台，
+// 会给渲染进程降优先级、冻结被遮挡窗口，host 页面的定时器和数据通道处理都停住（实测：统计日志、光标同步全停，
+// 控制端只剩每秒约 1 帧、操作没反应，看起来就是「卡死」）。窗口自身的 backgroundThrottling:false 管不到这几层。
+// e2e 测不出来：Playwright 启动 Electron 时默认就带了这几个开关。
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 // 必须与 package.json 的 build.appId 一致，否则任务栏固定图标与运行中的窗口会分成两个、系统通知也不显示
 if (process.platform === 'win32') app.setAppUserModelId('dev.prompt2app.ppdesk');
 

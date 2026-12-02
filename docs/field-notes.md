@@ -48,3 +48,11 @@
 ## Rust 版路线（用户 2026-12-02 定）
 
 - **第三阶段（M3）：控制端原生收流与显示。** 控制端不再用 WebView（WKWebView / WebView2）的 WebRTC 播放画面，改成 Rust 自己收流、硬件解码（mac VideoToolbox、Windows Media Foundation / D3D11）、直接渲染：收到一帧立即显示，自己控制接收缓冲（实测 WebView 的 jitter buffer 在有丢包重传时会多等约一个 RTT，约 190ms），参考 Parsec 的做法。目标是端到端延迟质的下降。界面（工具栏、菜单）仍可用 WebView 叠加。
+
+## 被控端最小化后卡死（0.1.7，2026-12-02 用户实测复现）
+
+- 现象：被控端把 PP远程 主窗口最小化，控制端画面掉到约 1 fps、操作没反应。被控端日志里 host 页面的每 10 秒统计、码率调整全部停写，光标同步 0 次/s。
+- 原因：抓屏/发送在一个隐藏窗口（show:false）里，`backgroundThrottling:false` 只管该页的定时器节流；主窗口最小化后 Chromium 认为程序整体在后台，渲染进程降优先级、被遮挡窗口被冻结。
+- 修复：主进程加 `disable-renderer-backgrounding`、`disable-background-timer-throttling`、`disable-backgrounding-occluded-windows`。在 gwin 上用安装版带这三个参数启动验证过：最小化后统计、ABR、光标同步照常。
+- e2e 抓不到：Playwright 启动 Electron 默认带这几个开关。真机回归用 `pp-min` 计划任务（ShowWindow(hWnd, 6)）在会话中最小化主窗口。
+- Rust 版提醒：如果被控端有任何逻辑（信令、数据通道、定时器）放在 WebView2 / WKWebView 里，窗口隐藏或最小化时一样会被挂起（WebView2 `IsVisible=false` 会触发 TrySuspend 类行为）；关键路径要放在 Rust 侧。
