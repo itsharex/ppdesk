@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- 托盘/菜单栏模板图标（单色 currentColor，默认黑）：外窗框 + 偏右上的远端屏幕（隧道尽头） -->
+  <path fill="currentColor" fill-rule="evenodd" d="M16 4 h32 a12 12 0 0 1 12 12 v32 a12 12 0 0 1 -12 12 h-32 a12 12 0 0 1 -12 -12 v-32 a12 12 0 0 1 12 -12 Z M16 12 a4 4 0 0 0 -4 4 v32 a4 4 0 0 0 4 4 h32 a4 4 0 0 0 4 -4 v-32 a4 4 0 0 0 -4 -4 Z"/>
+  <rect x="28" y="20" width="16" height="16" rx="4" fill="currentColor"/>
+</svg>

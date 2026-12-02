@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- PP远程 方向B「远程光标」稿2：光标尖端发出信号波，隔空点击 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1C2142"/>
+      <stop offset="1" stop-color="#0A0C1B"/>
+    </linearGradient>
+    <linearGradient id="fg" gradientUnits="userSpaceOnUse" x1="180" y1="180" x2="840" y2="840">
+      <stop offset="0" stop-color="#5CFFC8"/>
+      <stop offset="1" stop-color="#12A9F0"/>
+    </linearGradient>
+    <!-- 光标自身坐标系下的渐变（path 带 transform，需单独定义） -->
+    <linearGradient id="cg" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="60" y2="116">
+      <stop offset="0" stop-color="#6BFFD0"/>
+      <stop offset="1" stop-color="#2FD3E6"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <g fill="none" stroke="url(#fg)" stroke-width="64" stroke-linecap="round">
+    <path d="M394 472 A140 140 0 0 1 534 332"/>
+    <path d="M264 472 A270 270 0 0 1 534 202"/>
+  </g>
+  <path transform="translate(534 472) scale(3.3)" d="M0 0 V100 L26 76 L44 116 L62 108 L45 70 H78 Z" fill="url(#cg)" stroke="url(#cg)" stroke-width="9" stroke-linejoin="round"/>
+</svg>

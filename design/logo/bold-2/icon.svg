@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- PP远程 · bold-2「双 P 双屏」：两个 P 一高一低错位并肩，碗部的方孔就是屏幕——本机（白）与远端（薄荷青）连在一起 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1E2544"/>
+      <stop offset="1" stop-color="#0A0D1C"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.62" cy="0.62" r="0.55">
+      <stop offset="0" stop-color="#22E6C0" stop-opacity="0.20"/>
+      <stop offset="1" stop-color="#22E6C0" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mint" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6BFFD8"/>
+      <stop offset="1" stop-color="#12B5FF"/>
+    </linearGradient>
+    <linearGradient id="white" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#D5DCEF"/>
+    </linearGradient>
+    <!-- 单个 P（300×470）：碗内方孔 = 屏幕 -->
+    <path id="p" fill-rule="evenodd" d="
+      M 60 0 H 200 A 70 70 0 0 1 270 70 V 180 A 70 70 0 0 1 200 250 H 92 V 420 A 40 40 0 0 1 52 460 H 40 A 40 40 0 0 1 0 420 V 60 A 60 60 0 0 1 60 0 Z
+      M 106 78 V 170 H 168 A 26 26 0 0 0 194 144 V 104 A 26 26 0 0 0 168 78 Z"/>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#glow)"/>
+  <rect x="102" y="102" width="820" height="820" rx="183" fill="none" stroke="#ffffff" stroke-opacity="0.10" stroke-width="4"/>
+  <g transform="translate(220 207)">
+    <use href="#p" fill="url(#white)"/>
+    <use href="#p" transform="translate(314 150)" fill="url(#mint)"/>
+  </g>
+</svg>

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- PP远程 · portal-1「交汇之窗」：两扇窗重叠，交汇处亮起成一道门
+       评审后修正：两扇窗改成横向屏幕比例（4:3 左右），错位以横向为主，减少"复制/多窗口"方块图标的既视感 -->
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#252E6E"/>
+      <stop offset="1" stop-color="#0D1233"/>
+    </linearGradient>
+    <linearGradient id="back" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#A487FF"/>
+      <stop offset="1" stop-color="#5B36F2"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3CF4D2"/>
+      <stop offset="1" stop-color="#0EA5D8"/>
+    </linearGradient>
+    <linearGradient id="gate" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E2FFF7"/>
+    </linearGradient>
+    <clipPath id="clipBack"><rect x="192" y="272" width="420" height="320" rx="84"/></clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#plate)"/>
+  <rect x="192" y="272" width="420" height="320" rx="84" fill="url(#back)"/>
+  <rect x="412" y="432" width="420" height="320" rx="84" fill="url(#front)"/>
+  <rect x="412" y="432" width="420" height="320" rx="84" fill="url(#gate)" clip-path="url(#clipBack)"/>
+</svg>

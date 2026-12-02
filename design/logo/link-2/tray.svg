@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <defs>
+    <!-- 右上交叉点 B 在上：A 在此处被 B 的粗描边挖缝 -->
+    <clipPath id="cB"><rect x="31" y="13" width="17" height="23"/></clipPath>
+    <!-- 左下交叉点 A 在上：B 在此处被 A 的粗描边挖缝 -->
+    <clipPath id="cA"><rect x="13" y="31" width="23" height="17"/></clipPath>
+    <mask id="mA" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+      <rect width="64" height="64" fill="#fff"/>
+      <g clip-path="url(#cB)">
+        <rect x="24.5" y="24.5" width="30" height="30" rx="10" fill="none" stroke="#000" stroke-width="15"/>
+      </g>
+    </mask>
+    <mask id="mB" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+      <rect width="64" height="64" fill="#fff"/>
+      <g clip-path="url(#cA)">
+        <rect x="9.5" y="9.5" width="30" height="30" rx="10" fill="none" stroke="#000" stroke-width="15"/>
+      </g>
+    </mask>
+  </defs>
+  <rect x="9.5" y="9.5" width="30" height="30" rx="10" fill="none" stroke="currentColor" stroke-width="9" mask="url(#mA)"/>
+  <rect x="24.5" y="24.5" width="30" height="30" rx="10" fill="none" stroke="currentColor" stroke-width="9" mask="url(#mB)"/>
+</svg>

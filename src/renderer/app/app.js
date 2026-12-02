@@ -10,7 +10,7 @@
   const S = (body, extra) => '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"' + (extra || '') + '>' + body + '</svg>';
   const F = (body) => '<svg class="ic" viewBox="0 0 24 24" fill="currentColor">' + body + '</svg>';
   const ICONS = {
-    logo: '<svg class="ic" viewBox="0 0 128 128"><defs><linearGradient id="edlg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4b8cff"/><stop offset="1" stop-color="#1f6fff"/></linearGradient></defs><rect x="4" y="4" width="120" height="120" rx="28" fill="url(#edlg)"/><rect x="26" y="30" width="52" height="38" rx="8" fill="none" stroke="#fff" stroke-width="7" opacity=".55"/><rect x="50" y="52" width="52" height="38" rx="8" fill="#fff"/><path d="M66 97h20" stroke="#fff" stroke-width="7" stroke-linecap="round"/><path d="M68 71l8-8 8 8" fill="none" stroke="#1f6fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    logo: '<svg class="ic" viewBox="0 0 128 128"><defs><linearGradient id="pplPlate" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2A2D37"/><stop offset="1" stop-color="#101217"/></linearGradient><linearGradient id="pplGold" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFE14D"/><stop offset="1" stop-color="#FFC400"/></linearGradient></defs><rect x="4" y="4" width="120" height="120" rx="27" fill="url(#pplPlate)"/><g transform="translate(27.65 27.65) scale(1.398)"><path fill="#fff" fill-rule="evenodd" d="M0 9A9 9 0 0 1 9 0H24A12 12 0 0 1 24 24H12V52H9A9 9 0 0 1 0 43ZM12 8H24A4 4 0 0 1 24 16H12Z"/><path fill="url(#pplGold)" transform="rotate(180 26 26)" d="M0 9A9 9 0 0 1 9 0H24A12 12 0 0 1 24 24H12V52H9A9 9 0 0 1 0 43Z"/></g></svg>',
     chevronDown: S('<path d="M6 9l6 6 6-6"/>'),
     chevronRight: S('<path d="M9 6l6 6-6 6"/>'),
     updown: S('<path d="M8 9l4-4 4 4M8 15l4 4 4-4"/>'),
@@ -88,7 +88,7 @@
         { connId: 'mock-1', role: 'controller', peerId: '612408337', peerName: '财务部-王会计', startedAt: now - 754e3 },
         { connId: 'mock-2', role: 'host', peerId: '508113920', peerName: 'IT 支持-小李', startedAt: now - 95e3 }
       ] : [],
-      version: '0.1.3'
+      version: '0.1.4'
     };
     let devices = qs.get('empty') === '1' ? [] : [
       { id: '612408337', name: 'DESKTOP-WANG', platform: 'win', remark: '财务部-王会计', favorite: true, lastConnectedAt: now - 2 * H, online: true },

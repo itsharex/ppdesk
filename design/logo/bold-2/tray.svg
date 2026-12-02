@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- PP远程 托盘符号：一高一低两个 P，碗部方孔即屏幕（单色模板图标） -->
+  <defs>
+    <path id="p" fill-rule="evenodd" d="M 4.5 0 H 21 A 6 6 0 0 1 27 6 V 19 A 6 6 0 0 1 21 25 H 10 V 43 A 3 3 0 0 1 7 46 H 3 A 3 3 0 0 1 0 43 V 4.5 A 4.5 4.5 0 0 1 4.5 0 Z M 10 8 V 17 H 16 A 2 2 0 0 0 18 15 V 10 A 2 2 0 0 0 16 8 Z"/>
+  </defs>
+  <g fill="currentColor" transform="translate(3.5 1)">
+    <use href="#p"/>
+    <use href="#p" transform="translate(30 16)"/>
+  </g>
+</svg>

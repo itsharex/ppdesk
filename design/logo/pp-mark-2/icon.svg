@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- PP远程 · 方向A 稿2「叠影双P」：墨色 P = 本机，压在右下方珊瑚粉 P（远端）的竖笔上，前后一牵就连上 -->
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E7EAF1"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2A2E3B"/>
+      <stop offset="1" stop-color="#0E1016"/>
+    </linearGradient>
+    <linearGradient id="hot" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FF6A95"/>
+      <stop offset="1" stop-color="#F01F5C"/>
+    </linearGradient>
+    <path id="p" fill-rule="evenodd" d="M0 8 A8 8 0 0 1 8 0 H20 A12 12 0 0 1 20 24 H12 V34 A6 6 0 0 1 0 34 Z M12 8 H20 A4 4 0 0 1 20 16 H12 Z"/>
+    <mask id="ko" maskUnits="userSpaceOnUse" x="-20" y="-20" width="100" height="100">
+      <rect x="-20" y="-20" width="100" height="100" fill="#fff"/>
+      <use href="#p" transform="translate(0 0)" fill="#000" stroke="#000" stroke-width="8" stroke-linejoin="round" fill-rule="nonzero"/>
+    </mask>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#plate)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="none" stroke="#0E1016" stroke-opacity="0.08" stroke-width="4"/>
+  <g transform="translate(243.2 281.6) scale(9.6)">
+    <g mask="url(#ko)"><use href="#p" fill="url(#hot)" transform="translate(24 8)"/></g>
+    <use href="#p" fill="url(#ink)" transform="translate(0 0)"/>
+  </g>
+</svg>

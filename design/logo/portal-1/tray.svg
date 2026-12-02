@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- 托盘/菜单栏模板图标：单色 currentColor。评审后修正：两扇窗都填实，交汇处的"门"用 1px@16 的缝单独切出来，
+       读成"两窗相交、中间一扇门"，不再是两个描边方框（像复制/链接）；坐标按 4 的倍数对齐 16px 像素 -->
+  <defs>
+    <clipPath id="cb"><rect x="4" y="8" width="40" height="36" rx="8"/></clipPath>
+    <clipPath id="cbs"><rect x="8" y="12" width="32" height="28" rx="4"/></clipPath>
+    <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+      <rect width="64" height="64" fill="#fff"/>
+      <rect x="20" y="20" width="40" height="36" rx="8" fill="#000" clip-path="url(#cb)"/>
+      <rect x="24" y="24" width="32" height="28" rx="4" fill="#fff" clip-path="url(#cbs)"/>
+    </mask>
+  </defs>
+  <g fill="currentColor" mask="url(#m)">
+    <rect x="4" y="8" width="40" height="36" rx="8"/>
+    <rect x="20" y="20" width="40" height="36" rx="8"/>
+  </g>
+</svg>

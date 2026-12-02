@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- 托盘/菜单栏模板图标：屏幕框 + 切口光标，单色 currentColor；框线 2px@16 对齐像素，光标与框留 1px 缝 -->
+  <defs>
+    <path id="cur" d="M0 0 V100 L26 76 L44 116 L62 108 L45 70 H78 Z"/>
+    <mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+      <rect width="64" height="64" fill="#fff"/>
+      <use href="#cur" transform="translate(32 22) scale(0.32)" fill="#000" stroke="#000" stroke-width="37" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <rect x="8" y="8" width="36" height="28" rx="6" fill="none" stroke="currentColor" stroke-width="8" mask="url(#cut)"/>
+  <use href="#cur" transform="translate(32 22) scale(0.32)" fill="currentColor" stroke="currentColor" stroke-width="12" stroke-linejoin="round"/>
+</svg>

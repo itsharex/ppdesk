@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- PP远程 方向B「远程光标」稿1：光标冲破屏幕边框（评审后修正：整体缩小留边、边框减到 64、加底座防读成 Q、光标与框留更大缝） -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7B5CFF"/>
+      <stop offset="1" stop-color="#3A1DC4"/>
+    </linearGradient>
+    <path id="cur" d="M0 0 V100 L26 76 L44 116 L62 108 L45 70 H78 Z"/>
+    <mask id="cut" maskUnits="userSpaceOnUse" x="-100" y="-100" width="1224" height="1224">
+      <rect x="-100" y="-100" width="1224" height="1224" fill="#fff"/>
+      <use href="#cur" transform="translate(604 452) scale(3.2)" fill="#000" stroke="#000" stroke-width="27" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <g transform="translate(-17 4)">
+    <g fill="#fff" mask="url(#cut)">
+      <!-- 屏幕边框（右下角被光标切开） -->
+      <rect x="236" y="236" width="480" height="340" rx="60" fill="none" stroke="#fff" stroke-width="64"/>
+      <!-- 底座：让它读成显示器 -->
+      <rect x="448" y="600" width="56" height="64" />
+      <rect x="396" y="648" width="160" height="56" rx="28"/>
+    </g>
+    <!-- 光标 -->
+    <use href="#cur" transform="translate(604 452) scale(3.2)" fill="#C6FF3D" stroke="#C6FF3D" stroke-width="6" stroke-linejoin="round"/>
+  </g>
+</svg>

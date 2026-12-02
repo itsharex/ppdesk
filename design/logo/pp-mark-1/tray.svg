@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- 托盘/菜单栏模板图标：单色，currentColor（mac 模板图标用黑色）。评审后修正：对扣的另一半为实心，不再读成 Pd -->
+  <defs>
+    <path id="p" fill-rule="evenodd" d="M0 9 A9 9 0 0 1 9 0 H24 A12 12 0 0 1 24 24 H12 V52 H9 A9 9 0 0 1 0 43 Z M12 8 H24 A4 4 0 0 1 24 16 H12 Z"/>
+    <path id="q" d="M0 9 A9 9 0 0 1 9 0 H24 A12 12 0 0 1 24 24 H12 V52 H9 A9 9 0 0 1 0 43 Z"/>
+  </defs>
+  <g transform="translate(6 6)" fill="currentColor">
+    <use href="#p"/>
+    <use href="#q" transform="rotate(180 26 26)"/>
+  </g>
+</svg>

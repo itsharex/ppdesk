@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- PP远程 · portal-2「直连隧道」：从这扇窗望进去，隧道尽头亮着另一台设备的屏幕 -->
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0D3440"/>
+      <stop offset="1" stop-color="#041A21"/>
+    </linearGradient>
+    <linearGradient id="core" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#EEFF7A"/>
+      <stop offset="1" stop-color="#53EB9B"/>
+    </linearGradient>
+    <clipPath id="open"><rect x="212" y="212" width="600" height="600" rx="128"/></clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#plate)"/>
+  <g clip-path="url(#open)">
+    <!-- 四面隧道壁：上亮下暗，形成纵深 -->
+    <polygon points="212,212 812,212 690,326 450,326" fill="#7FF2E2"/>
+    <polygon points="812,212 812,812 690,566 690,326" fill="#2FC2C2"/>
+    <polygon points="812,812 212,812 450,566 690,566" fill="#0E6874"/>
+    <polygon points="212,812 212,212 450,326 450,566" fill="#1A93A0"/>
+  </g>
+  <!-- 隧道尽头：远端屏幕 -->
+  <rect x="450" y="326" width="240" height="240" rx="40" fill="url(#core)"/>
+</svg>

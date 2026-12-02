@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- PP远程 · bold-1「跃迁光标」：一枚粗壮的指针拖着两道残影，从远端"跃迁"到你的屏幕上
+       评审后修正：指针补上尾柄（不再像播放/发送键）；残影改成指针本身的复制，沿运动方向错开；
+       最远残影用薄荷青做品牌点缀；左上高光减弱 -->
+  <defs>
+    <linearGradient id="bg" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#8E66FF"/>
+      <stop offset="0.55" stop-color="#5A2BEE"/>
+      <stop offset="1" stop-color="#3812B0"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.28" cy="0.18" r="0.78">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.1"/>
+      <stop offset="0.6" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#E9E2FF"/>
+    </linearGradient>
+    <!-- 带尾柄的箭头指针 -->
+    <path id="a" d="M0 0 L0 396 L98 304 L162 446 L236 414 L172 278 L300 278 Z" stroke-linejoin="round"/>
+    <!-- 镂空：后一层被前一层切开，留出干净间隙 -->
+    <mask id="m1" maskUnits="userSpaceOnUse" x="-300" y="-300" width="1600" height="1600">
+      <rect x="-300" y="-300" width="1600" height="1600" fill="#fff"/>
+      <use href="#a" fill="#000" stroke="#000" stroke-width="120"/>
+    </mask>
+    <mask id="m2" maskUnits="userSpaceOnUse" x="-300" y="-300" width="1600" height="1600">
+      <rect x="-300" y="-300" width="1600" height="1600" fill="#fff"/>
+      <use href="#a" transform="translate(150 40)" fill="#000" stroke="#000" stroke-width="120"/>
+    </mask>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#glow)"/>
+  <rect x="102" y="102" width="820" height="820" rx="183" fill="none" stroke="#ffffff" stroke-opacity="0.2" stroke-width="4"/>
+  <g transform="translate(284 314) scale(0.76)">
+    <g mask="url(#m2)"><use href="#a" transform="translate(300 80)" fill="#5CF2CF" stroke="#5CF2CF" stroke-width="64"/></g>
+    <g mask="url(#m1)"><use href="#a" transform="translate(150 40)" fill="#fff" stroke="#fff" stroke-width="64" opacity="0.5"/></g>
+    <use href="#a" transform="translate(8 16)" fill="#22087A" stroke="#22087A" stroke-width="64" opacity="0.3"/>
+    <use href="#a" fill="url(#fg)" stroke="url(#fg)" stroke-width="64"/>
+  </g>
+</svg>
