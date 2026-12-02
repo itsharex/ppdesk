@@ -33,6 +33,8 @@ function getUtility() {
       userDataDir: app.getPath('userData'),
       displayTable: () => buildDisplayTable(displays),
       axTrusted,
+      // 子进程崩溃时它记录的仍按着的键由主进程注入器抬起
+      releaseHeld: (connId, codes, buttons, why) => local.releaseHeld(connId, codes, buttons, why),
       log: (...a) => console.log(...a),
     });
   }

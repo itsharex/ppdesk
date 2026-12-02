@@ -6,8 +6,11 @@
 // 不经主进程 UI 线程（主进程卡在 Windows 模态循环里时也能把「抬起」注入进去，详见 input-worker.js 开头）。
 //
 // 开关：Windows 默认启用；macOS 默认关闭（辅助功能权限归属未经真机验证），PPDESK_INPUT_UTILITY=1 强制启用、=0 强制关闭。
-// 子进程启动失败 / nut-js 加载失败 / 崩溃：自动回退到主进程注入（host-preload 没有 port 时走原来的 IPC）；
-// 崩溃后下次会话重新启动，连续崩溃 MAX_CRASHES 次后本次运行不再启用。
+// 子进程启动失败 / nut-js 加载失败 / 崩溃：自动回退到主进程注入（host-preload 没有 port 时走原来的 IPC）。
+// 启动超时、启动后立即退出、运行中崩溃都算一次失败，下次会话重新启动；连续失败 MAX_CRASHES 次后本次运行不再启用。
+// 子进程正常服务完一个会话（会话结束时它还活着）就把计数清零。nut-js 加载失败这类确定性错误直接停用。
+// 崩溃时子进程记录的「仍按着的键 / 鼠标键」随进程丢失，所以子进程每次按下状态变化都同步一份（只有 code 和键号）给主进程，
+// 崩溃时由主进程注入器补抬起（o.releaseHeld）。
 const path = require('path');
 const { utilityProcess, MessageChannelMain, screen } = require('electron');
 
@@ -28,6 +31,7 @@ function enabledByEnv() {
  *   userDataDir   userData 目录
  *   displayTable() 当前显示器表（见 input.js buildDisplayTable）
  *   axTrusted()   mac 辅助功能是否已授权
+ *   releaseHeld(connId, codes, buttons, why)  子进程退出时抬起它记录的仍按着的键（主进程注入器执行）
  *   log(...a)
  */
 function createInputUtility(o) {
@@ -37,6 +41,7 @@ function createInputUtility(o) {
   let crashes = 0;
   let disabled = !enabled;
   const attached = new Map(); // connId -> webContents
+  const held = new Map(); // connId -> {codes, buttons}：子进程同步来的仍按着的键（换算后的 code）/ 鼠标键号
 
   function log(...a) {
     o.log('[input-utility]', ...a);
@@ -57,15 +62,34 @@ function createInputUtility(o) {
     });
   }
 
+  // 记一次失败（启动超时 / 启动后立即退出 / 运行中崩溃）；连续 MAX_CRASHES 次后本次运行不再启用
+  function countFailure() {
+    crashes++;
+    if (crashes >= MAX_CRASHES && !disabled) {
+      disabled = true;
+      log(`子进程连续失败 ${crashes} 次，本次运行不再启用，一律在主进程注入`);
+    }
+  }
+
+  // 子进程没了：它记录的仍按着的键由主进程补抬起（Windows 上 SendInput 注入的按下状态不会因注入进程退出而恢复）
+  function releaseOrphans(why) {
+    for (const [connId, h] of held) {
+      if (!h.codes.length && !h.buttons.length) continue;
+      log(`会话 ${connId} 子进程退出时仍按着 ${h.codes.length} 个键、${h.buttons.length} 个鼠标键，由主进程抬起`);
+      try { o.releaseHeld(connId, h.codes, h.buttons, why); } catch (e) { log('补抬起失败：', e && e.message); }
+    }
+    held.clear();
+  }
+
   function onExit(proc, code) {
     if (child !== proc) return;
     child = null;
     ready = null;
-    crashes++;
-    log(`子进程已退出（code=${code}），第 ${crashes} 次；本会话改回主进程注入`);
-    if (crashes >= MAX_CRASHES) {
-      disabled = true;
-      log(`子进程连续退出 ${crashes} 次，本次运行不再启用，一律在主进程注入`);
+    releaseOrphans('utility-exit');
+    // 还没就绪就退出的由 start() 里的 finish 记失败，这里不重复计数
+    if (proc.ppReady) {
+      countFailure();
+      log(`子进程已退出（code=${code}），连续第 ${crashes} 次；本会话改回主进程注入，下次会话${disabled ? '不再' : '重新'}启动子进程`);
     }
     // 还连着的 host 页面：丢掉 port，改走 IPC（主进程注入）
     for (const [connId, wc] of attached) {
@@ -85,8 +109,8 @@ function createInputUtility(o) {
         allowLoadingUnsignedLibraries: process.platform === 'darwin',
       });
     } catch (e) {
-      log('启动失败，回退到主进程注入：', e && e.message);
-      disabled = true;
+      countFailure();
+      log('启动失败，本会话回退到主进程注入：', e && e.message);
       return Promise.resolve(false);
     }
     child = proc;
@@ -95,13 +119,17 @@ function createInputUtility(o) {
     proc.on('exit', (code) => onExit(proc, code));
     return new Promise((resolve) => {
       let done = false;
-      const finish = (ok, why) => {
+      // fatal：确定性错误（nut-js 加载失败），重试也没用，直接停用；其它（超时、立即退出）记一次失败，下次会话再试
+      const finish = (ok, why, fatal) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        if (!ok) {
-          log('不可用，回退到主进程注入：', why);
-          disabled = true;
+        if (ok) {
+          proc.ppReady = true;
+        } else {
+          if (fatal) disabled = true;
+          else countFailure();
+          log(`不可用，${disabled ? '本次运行停用' : '本会话'}回退到主进程注入：`, why);
           if (child === proc) {
             child = null;
             ready = null;
@@ -115,9 +143,16 @@ function createInputUtility(o) {
         if (!m || typeof m !== 'object') return;
         if (m.type === 'log') {
           log(String(m.msg || ''));
+        } else if (m.type === 'held') {
+          // 只认主进程交付过 port 的会话；内容只是 code 字符串和 0..2 的键号
+          if (typeof m.connId !== 'string' || !attached.has(m.connId)) return;
+          const codes = Array.isArray(m.codes) ? m.codes.filter((c) => typeof c === 'string' && c.length <= 64).slice(0, 64) : [];
+          const buttons = Array.isArray(m.buttons) ? m.buttons.filter((b) => b === 0 || b === 1 || b === 2) : [];
+          if (codes.length || buttons.length) held.set(m.connId, { codes, buttons });
+          else held.delete(m.connId);
         } else if (m.type === 'ready') {
           if (!m.nut) {
-            finish(false, 'nut-js 加载失败：' + (m.error || ''));
+            finish(false, 'nut-js 加载失败：' + (m.error || ''), true);
             return;
           }
           let extra = '';
@@ -166,7 +201,16 @@ function createInputUtility(o) {
   function detach(connId, why) {
     if (!attached.has(connId)) return;
     attached.delete(connId);
-    if (child) child.postMessage({ type: 'close', connId, why: why || 'session-end' });
+    // 子进程收到 close 会自己抬起这个会话仍按着的键（endSession），这里不再重复
+    held.delete(connId);
+    if (child) {
+      child.postMessage({ type: 'close', connId, why: why || 'session-end' });
+      // 子进程完整服务了一个会话：「连续失败」计数清零
+      if (crashes) {
+        log(`子进程正常服务完一个会话，失败计数（${crashes}）清零`);
+        crashes = 0;
+      }
+    }
   }
 
   function displaysChanged() {

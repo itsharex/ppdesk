@@ -102,6 +102,20 @@ function cursorOnRect(p, rect) {
   return { x, y };
 }
 
+/** 指针形状名（cursor-shape.js 输出的 'arrow' / 'text' / 'hand' / 'ew-resize' …）的宽松校验；最终白名单在 host 页面 R.isCursorShape */
+const SHAPE_RE = /^[a-z-]{2,16}$/;
+
+/**
+ * 光标查询的回复：位置（0..1）加形状。与主进程 host:cursor 的返回格式一致：{x, y, shape?}，
+ * 取不到形状时没有 shape 字段；不在该显示器上时 null。
+ */
+function cursorReply(pos, shape) {
+  if (!pos) return null;
+  const out = { x: pos.x, y: pos.y };
+  if (typeof shape === 'string' && SHAPE_RE.test(shape)) out.shape = shape;
+  return out;
+}
+
 function scrollAmount(delta) {
   const a = Math.abs(delta);
   if (a === 0) return 0;
@@ -119,6 +133,8 @@ function scrollAmount(delta) {
  *   toScreen(p, d) Windows 上 DIP → 物理像素
  *   isAxTrusted() mac 是否已授予辅助功能权限（返回 false 时提示一次）
  *   logExtra      写进 input-log 每一行的附加字段（例如 {via:'utility'}），主进程不传，格式与以前完全一致
+ *   onHeldChange(connId, {codes, buttons})  该会话「仍按着」的键（换算后的 code）/ 鼠标键变化时回调。
+ *                 注入子进程用它把按下状态同步给主进程：子进程崩溃时由主进程补抬起（releaseHeld）
  */
 function createInjector(opts) {
   const FAKE_INPUT = !!opts.fake;
@@ -178,10 +194,21 @@ function createInjector(opts) {
   function sess(connId) {
     let s = sessions.get(connId);
     if (!s) {
-      s = { keys: new Map(), buttons: new Set(), warned: new Set(), dblDone: new Set() };
+      s = { keys: new Map(), buttons: new Set(), warned: new Set(), dblDone: new Set(), heldSig: '' };
       sessions.set(connId, s);
     }
     return s;
+  }
+
+  // 按下状态变了才回调（只有 code 和鼠标键号，不含按键内容以外的东西，也不写日志）
+  function notifyHeld(connId, s) {
+    if (!opts.onHeldChange) return;
+    const codes = Array.from(s.keys.keys());
+    const buttons = Array.from(s.buttons);
+    const sig = codes.join(',') + '|' + buttons.join(',');
+    if (sig === s.heldSig) return;
+    s.heldSig = sig;
+    try { opts.onHeldChange(connId, { codes, buttons }); } catch (_) { /* ignore */ }
   }
 
   // ---- 串行队列（保证事件顺序；连续 mm 合并） ----
@@ -290,6 +317,7 @@ function createInjector(opts) {
           s.buttons.delete(evt.b);
           enqueue({ connId, onError, fn: () => n.mouse.releaseButton(btn) });
         }
+        notifyHeld(connId, s);
         return;
       }
       case 'wh': {
@@ -316,6 +344,7 @@ function createInjector(opts) {
           s.keys.delete(k.code);
           enqueue({ connId, onError, fn: () => n.keyboard.releaseKey(k.value) });
         }
+        notifyHeld(connId, s);
         return;
       }
       case 'combo': {
@@ -351,6 +380,7 @@ function createInjector(opts) {
         if (evt.t === 'md') s.buttons.add(evt.b);
         else s.buttons.delete(evt.b);
         fakeLog(Object.assign(base, { b: evt.b }, evt.n ? { n: evt.n } : {}));
+        notifyHeld(ctx.connId, s);
         return;
       case 'wh':
         fakeLog(Object.assign(base, { dx: evt.dx, dy: evt.dy }));
@@ -363,6 +393,7 @@ function createInjector(opts) {
           else s.keys.delete(k.code);
         }
         fakeLog(Object.assign(base, { code: evt.code, key: evt.key, mapped: k ? k.name : null }));
+        notifyHeld(ctx.connId, s);
         return;
       }
       case 'combo': {
@@ -389,6 +420,7 @@ function createInjector(opts) {
     s.keys.clear();
     s.buttons.clear();
     s.dblDone.clear();
+    notifyHeld(connId, s);
     if (FAKE_INPUT) {
       fakeLog({ connId, t: 'release-all', keys: keys.map(String), buttons });
       return;
@@ -415,7 +447,40 @@ function createInjector(opts) {
     sessions.delete(connId);
   }
 
-  return { handle, releaseAll, endSession, mapPoint, loadNut, nutError: () => nutError };
+  /**
+   * 抬起「别的注入器」记录的仍按着的键和鼠标键（注入子进程崩溃时，主进程按它最后同步来的按下状态补抬起）。
+   * codes 是已换算过的 code（不再做 Meta/Control 互换）；不检查本注入器的状态，抬起没按着的键无副作用。
+   */
+  function releaseHeld(connId, codes, buttons, why) {
+    const cs = (Array.isArray(codes) ? codes : []).filter((c) => typeof c === 'string' && c.length <= 64);
+    const bs = (Array.isArray(buttons) ? buttons : []).filter((b) => b === 0 || b === 1 || b === 2);
+    if (!cs.length && !bs.length) return;
+    const s = sessions.get(connId);
+    if (s) {
+      for (const c of cs) s.keys.delete(c);
+      for (const b of bs) s.buttons.delete(b);
+    }
+    if (FAKE_INPUT) {
+      fakeLog({ connId, t: 'release-all', keys: cs.map((c) => { const r = keymap.resolve(c, null); return r ? r.name : c; }), buttons: bs, why: why || '' });
+      return;
+    }
+    const n = loadNut();
+    if (!n) return;
+    const keys = cs.map((c) => keymap.resolve(c, n.Key)).filter(Boolean).map((r) => r.value);
+    enqueue({
+      connId,
+      fn: async () => {
+        for (const k of keys.reverse()) {
+          try { await n.keyboard.releaseKey(k); } catch (_) { /* ignore */ }
+        }
+        for (const b of bs) {
+          try { await n.mouse.releaseButton([n.Button.LEFT, n.Button.MIDDLE, n.Button.RIGHT][b]); } catch (_) { /* ignore */ }
+        }
+      },
+    });
+  }
+
+  return { handle, releaseAll, endSession, releaseHeld, mapPoint, loadNut, nutError: () => nutError };
 }
 
-module.exports = { HOST_PLATFORM, sanitizeInput, pickFromPlatform, mapPointIn, dipToPhys, cursorOnRect, createInjector };
+module.exports = { HOST_PLATFORM, sanitizeInput, pickFromPlatform, mapPointIn, dipToPhys, cursorOnRect, cursorReply, createInjector };

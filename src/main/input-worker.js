@@ -11,6 +11,9 @@
 //   - 主进程交付的 MessagePort：对应会话的 host 页面（输入事件、光标查询）。connId 由主进程绑定，页面改不了。
 const util = require('util');
 const core = require('./input-core');
+// 指针形状（Windows：常驻 PowerShell 轮询 GetCursorInfo）也在这里取，和位置一起回给 host 页面，
+// 不依赖主进程 UI 线程；PowerShell 跟着本进程的 pid 走，本进程退出它也退出
+const cursorShape = require('./cursor-shape');
 
 const parent = process.parentPort;
 
@@ -37,14 +40,18 @@ function findDisplay(displayId) {
   return list.find((x) => x.id === table.primaryId) || list[0] || { id: '', bounds: { x: 0, y: 0, width: 1, height: 1 }, fake: true };
 }
 
-/** 本机光标在某显示器上的位置（0..1），不在该显示器上时 null。nut 取到的是注入用的坐标系（Windows 物理像素 / mac 点） */
+/**
+ * 本机光标在某显示器上的位置（0..1）和形状：{x, y, shape?}（与主进程 host:cursor 格式一致），不在该显示器上时 null。
+ * nut 取到的是注入用的坐标系（Windows 物理像素 / mac 点）。
+ */
 async function cursorOn(displayId) {
   if (cfg.fake || !inj) return null;
   const n = inj.loadNut();
   if (!n) return null;
   const p = await n.mouse.getPosition();
   const d = findDisplay(displayId);
-  return core.cursorOnRect(p, (process.platform === 'win32' && d.phys) || d.bounds);
+  const pos = core.cursorOnRect(p, (process.platform === 'win32' && d.phys) || d.bounds);
+  return core.cursorReply(pos, pos ? cursorShape.get() : null);
 }
 
 function detach(connId, why) {
@@ -96,6 +103,10 @@ async function init(m) {
     toScreen: core.dipToPhys,
     isAxTrusted: () => cfg.ax,
     logExtra: { via: 'utility' },
+    // 按下状态同步给主进程：本进程崩溃时主进程据此补抬起（只有 code 和鼠标键号）
+    onHeldChange: (connId, held) => {
+      try { parent.postMessage({ type: 'held', connId, codes: held.codes, buttons: held.buttons }); } catch (_) { /* ignore */ }
+    },
   });
   const ready = { type: 'ready', pid: process.pid, nut: true };
   if (!cfg.fake) {

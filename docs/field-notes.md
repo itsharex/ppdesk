@@ -78,9 +78,10 @@
   - 输入注入原来在主进程做（host 页面 → IPC → `input.js`，nut-js / libnut，Windows 上是 SendInput）。
   - 注入的「按下」落在主进程**自己拥有的窗口**的非客户区（标题栏按钮）时，Windows 的 DefWindowProc 在该线程里进入模态跟踪循环，一直等到鼠标抬起；这期间 Electron 主进程的 JS / IPC 都不处理，「抬起」永远注入不了——自己等自己。
   - 同类情形：拖 PP 窗口标题栏、拖边框调大小、点最大化/关闭、点系统菜单等。主进程里的光标轮询（`screen.getCursorScreenPoint`）、信令心跳也一起停，所以控制端光标 0 次/s、服务器判离线。
-- 修复（fix/input-utility）：输入注入移到 Electron `utilityProcess`（`src/main/input-worker.js`），主进程用 `MessageChannelMain` 给每个已认证会话的 host 页面和注入子进程之间建一条直连 MessagePort，输入事件 renderer → 子进程直接走，不经主进程 UI 线程；主进程卡在模态循环里时「抬起」照常注入，模态循环随即结束。Windows 上光标位置也改由子进程取。
+- 修复（fix/input-utility）：输入注入移到 Electron `utilityProcess`（`src/main/input-worker.js`），主进程用 `MessageChannelMain` 给每个已认证会话的 host 页面和注入子进程之间建一条直连 MessagePort，输入事件 renderer → 子进程直接走，不经主进程 UI 线程；主进程卡在模态循环里时「抬起」照常注入，模态循环随即结束。Windows 上光标位置和指针形状（cursor-shape.js 的常驻 PowerShell）也改由子进程取，主进程卡住时控制端照样看得到光标在动、形状在变。
   - 开关：Windows 默认启用；mac 默认仍在主进程注入（辅助功能权限归属未经真机验证），`PPDESK_INPUT_UTILITY=1` 强制启用、`=0` 强制关闭。
-  - 子进程启动失败 / nut-js 加载失败 / 崩溃：自动回退主进程注入（日志 `[input-utility]`），下次会话重启子进程。
+  - 子进程启动失败 / nut-js 加载失败 / 崩溃：自动回退主进程注入（日志 `[input-utility]`）。启动超时、启动后立即退出、运行中崩溃都只算一次失败，下次会话重启子进程；连续失败 3 次才本次运行停用，子进程正常服务完一个会话就清零。nut-js 加载失败这种确定性错误直接停用。
+  - 崩溃时子进程记的「仍按着的键 / 鼠标键」会随进程丢失，而 SendInput 注入的按下状态不会因注入进程退出而恢复。所以子进程每次按下状态变化都把 code 和键号同步给主进程，崩溃时主进程按最后同步的状态补抬起（input-log 里是 `release-all`、`why:'utility-exit'`）。host-preload 也监听 port 的 close 事件，尽早改走 IPC。
   - 本机验证：`node test/e2e/input-block.mjs` 在主进程里 busy-wait 3 秒模拟 UI 线程卡住，期间控制端的移动、按下、抬起、按键都由子进程注入（`--control` 对照组走主进程注入，阻塞期间一条都注入不了）。
 - 真机验证（gwin，Windows Server 2022，1920×1080 / 100% 缩放，2026-12-02）：
   - 基线 0.1.7 安装版：从控制端远程点 PP 主窗口的最小化按钮 6 次，4 次卡住——主进程写日志空档 18 s / 132 s / 55 s / 49 s，控制端画面 1 fps；132 s 那次控制端约 114 s 时「连接已断开」，主进程恢复后才记「心跳超时，重连」。另 2 次只有几秒抓屏降帧。卡住期间窗口一直没最小化。

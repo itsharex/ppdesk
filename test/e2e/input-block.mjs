@@ -176,9 +176,27 @@ async function main() {
     const logFile = path.join(DIR_A, 'logs', 'ppdesk.log');
     const readyPids = () => Array.from(fs.readFileSync(logFile, 'utf8').matchAll(/\[input-utility\] 已就绪 pid=(\d+)/g), (m) => Number(m[1]));
     const pid1 = (await waitFor(() => readyPids().pop(), 'ppdesk.log 里有注入子进程 pid'));
-    log(`杀掉注入子进程 pid=${pid1}（模拟崩溃）`);
+    // 崩溃前按住 Shift 和左键（只记在子进程里）：崩溃后应由主进程按子进程同步来的按下状态补抬起
+    const n0 = readInputLog().length;
+    await viewer.mouse.move(...at(0.6, 0.6));
+    await viewer.keyboard.down('Shift');
+    await viewer.mouse.down({ button: 'left' });
+    await waitFor(() => {
+      const l = readInputLog().slice(n0);
+      return l.some((e) => e.t === 'kd' && e.code === 'ShiftLeft' && e.via === 'utility') && l.some((e) => e.t === 'md' && e.b === 0 && e.via === 'utility');
+    }, '子进程注入了 Shift 和左键按下', 5000);
+    await sleep(200); // 等按下状态同步到主进程
+    const n0k = readInputLog().length;
+    log(`按住 Shift 和左键时杀掉注入子进程 pid=${pid1}（模拟崩溃）`);
     process.kill(pid1, 'SIGKILL');
     await waitFor(async () => (await hostPage.evaluate(() => window.ppdesk.inputVia())) === 'main', '崩溃后 host 页面改走主进程注入', 5000);
+    const orphan = await waitFor(() => readInputLog().slice(n0k).find((e) => e.t === 'release-all' && e.why === 'utility-exit'), '崩溃后主进程补抬起仍按着的键', 5000);
+    if ('via' in orphan || JSON.stringify(orphan.buttons) !== '[0]' || !orphan.keys.includes('LeftShift')) {
+      throw new Error('崩溃后补抬起不对：' + JSON.stringify(orphan));
+    }
+    log(`崩溃后主进程已补抬起：键 ${orphan.keys.join(',')}、鼠标键 ${orphan.buttons.join(',')}`);
+    await viewer.mouse.up({ button: 'left' });
+    await viewer.keyboard.up('Shift');
     const n1 = readInputLog().length;
     await viewer.mouse.move(...at(0.7, 0.7));
     const fb = await waitFor(() => readInputLog().slice(n1).find((e) => e.t === 'mm'), '崩溃后输入仍被注入（主进程）', 5000);

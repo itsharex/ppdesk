@@ -51,12 +51,23 @@ ipcRenderer.on('host:inputPort', (e, info) => {
       cursorWaits.delete(m.id);
       clearTimeout(w.timer);
       if (m.err) w.reject(new Error('读取光标失败'));
-      else w.resolve(m.p && Number.isFinite(m.p.x) && Number.isFinite(m.p.y) ? { x: m.p.x, y: m.p.y } : null);
+      else w.resolve(cursorFromPort(m.p));
     }
   };
+  // 子进程那头断了（崩溃 / 被杀）：Chromium 支持 MessagePort 的 close 事件时，比主进程的 host:inputPortLost 更早改走 IPC，
+  // 缩短事件被投到失效 port 上静默丢掉的窗口期（丢掉的抬起由主进程按子进程同步的按下状态补上，见 input-utility.js）
+  p.addEventListener('close', () => { if (inputPort === p) dropInputPort(); });
   p.start();
 });
 ipcRenderer.on('host:inputPortLost', () => dropInputPort());
+
+// 子进程回的光标：{x, y, shape?}，与主进程 host:cursor 格式一致；形状只放行 'arrow' / 'ew-resize' 这类短名，页面再按白名单过滤
+function cursorFromPort(p) {
+  if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
+  const out = { x: p.x, y: p.y };
+  if (typeof p.shape === 'string' && /^[a-z-]{2,16}$/.test(p.shape)) out.shape = p.shape;
+  return out;
+}
 
 function sendInput(evt) {
   if (inputPort) {
@@ -107,7 +118,7 @@ contextBridge.exposeInMainWorld('ppdesk', {
     };
   },
   input: sendInput,
-  // 本机光标在该显示器上的位置 {x, y}（0..1），不在该显示器上时为 null
+  // 本机光标在该显示器上的位置 {x, y, shape?}（0..1；shape 为指针形状，取不到时没有），不在该显示器上时为 null
   getCursor,
   // 输入当前走哪条通路：'utility'（直连注入子进程）/ 'main'（主进程）。测试与日志用
   inputVia: () => (inputPort ? 'utility' : 'main'),

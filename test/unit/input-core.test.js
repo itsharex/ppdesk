@@ -105,3 +105,54 @@ test('createInjector（假输入）：不传 logExtra 时 input-log 行格式与
   assert.deepEqual(Object.keys(e), ['ts', 'connId', 't', 'b', 'n']);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('cursorReply：子进程回的光标带上形状，格式与主进程 host:cursor 一致', () => {
+  assert.deepEqual(core.cursorReply({ x: 0.25, y: 0.75 }, 'text'), { x: 0.25, y: 0.75, shape: 'text' });
+  assert.deepEqual(core.cursorReply({ x: 0.5, y: 0.5 }, 'ew-resize'), { x: 0.5, y: 0.5, shape: 'ew-resize' });
+  // 取不到形状（非 Windows / PowerShell 还没出结果）：没有 shape 字段
+  assert.deepEqual(core.cursorReply({ x: 0.5, y: 0.5 }, null), { x: 0.5, y: 0.5 });
+  assert.deepEqual(Object.keys(core.cursorReply({ x: 0.5, y: 0.5 }, 'Bad Shape!')), ['x', 'y']);
+  assert.equal(core.cursorReply(null, 'hand'), null);
+});
+
+test('createInjector：按下状态变化回调 onHeldChange；releaseHeld 按别的注入器同步来的状态补抬起', async () => {
+  const dir = tmpDir();
+  const changes = [];
+  const opts = {
+    fake: true,
+    userDataDir: () => dir,
+    findDisplay: () => ({ bounds: { x: 0, y: 0, width: 100, height: 100 }, fake: true }),
+  };
+  const worker = core.createInjector(Object.assign({}, opts, {
+    logExtra: { via: 'utility' },
+    onHeldChange: (connId, h) => changes.push([connId, h.codes.slice(), h.buttons.slice()]),
+  }));
+  const ctx = { connId: 'c3', fromPlatform: 'win' };
+  worker.handle({ t: 'mm', x: 0.1, y: 0.1 }, ctx);
+  worker.handle({ t: 'kd', code: 'ShiftLeft', key: 'Shift' }, ctx);
+  worker.handle({ t: 'md', b: 0 }, ctx);
+  worker.handle({ t: 'kd', code: 'KeyA', key: 'a' }, ctx);
+  worker.handle({ t: 'ku', code: 'KeyA', key: 'a' }, ctx);
+  assert.deepEqual(changes, [
+    ['c3', ['ShiftLeft'], []],
+    ['c3', ['ShiftLeft'], [0]],
+    ['c3', ['ShiftLeft', 'KeyA'], [0]],
+    ['c3', ['ShiftLeft'], [0]],
+  ], '只有按下状态变化才回调，移动不回调');
+  // 「子进程崩溃」：主进程注入器按最后同步的状态抬起
+  const local = core.createInjector(opts);
+  const last = changes[changes.length - 1];
+  local.releaseHeld('c3', last[1], last[2], 'utility-exit');
+  local.releaseHeld('c3', [], [], 'utility-exit'); // 没有按着的：不写
+  await flush();
+  const rel = readLog(dir).filter((e) => e.t === 'release-all');
+  assert.equal(rel.length, 1);
+  assert.deepEqual(rel[0].keys, ['LeftShift']);
+  assert.deepEqual(rel[0].buttons, [0]);
+  assert.equal(rel[0].why, 'utility-exit');
+  assert.ok(!('via' in rel[0]), '补抬起由主进程执行');
+  // 会话结束：回调一次「全部抬起」
+  worker.endSession('c3');
+  assert.deepEqual(changes[changes.length - 1], ['c3', [], []]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
