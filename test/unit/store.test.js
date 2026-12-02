@@ -79,7 +79,7 @@ test('非法字段被丢弃', () => {
   assert.equal(s.get('deviceId'), null);
   assert.equal(s.get('verifyMode'), 'temp');
   assert.equal(s.get('defaultQuality'), 'balanced');
-  assert.equal(s.get('serverUrl'), 'ws://127.0.0.1:7788');
+  assert.equal(s.get('serverUrl'), 'wss://desk.prompt2app.dev');
   assert.match(s.get('tempCode'), /^[A-Z2-9]{8}$/);
   assert.equal(s.getDevices().length, 1);
 });

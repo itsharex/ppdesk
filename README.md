@@ -60,7 +60,7 @@ npm install                       # 国内网络慢可加 ELECTRON_MIRROR=https:
 npm install --prefix server
 
 npm run server                    # 终端 1：信令服务器，默认 ws://0.0.0.0:7788
-npm start                         # 终端 2：客户端，默认连 ws://127.0.0.1:7788
+PPDESK_SERVER=ws://127.0.0.1:7788 npm start   # 终端 2：客户端连本地信令（不设则连官方服务器 wss://desk.prompt2app.dev）
 ```
 
 同一台电脑上跑两个客户端互相测试：

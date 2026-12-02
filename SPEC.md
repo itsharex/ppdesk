@@ -46,7 +46,7 @@ ppdesk/
 
 | 变量 | 作用 |
 |---|---|
-| `PPDESK_SERVER` | 信令地址，默认 `ws://127.0.0.1:7788`（设置里也能改，环境变量优先） |
+| `PPDESK_SERVER` | 信令地址，默认 `wss://desk.prompt2app.dev`（官方中心服务器，香港；设置里也能改，环境变量优先） |
 | `PPDESK_USER_DATA` | 覆盖 userData 目录；设置后**不加单实例锁**，用于同机跑两个实例 |
 | `PPDESK_FAKE_SCREEN=1` | host 不抓真实屏幕，改用 1280x720 canvas 动画流（显示时间戳和移动方块），displays 返回一个假显示器 `{id:'fake-1',name:'Fake Display',width:1280,height:720,primary:true}` |
 | `PPDESK_FAKE_INPUT=1` | 输入不调用 nut-js，改为逐行追加 JSON 到 `<userData>/input-log.jsonl` |

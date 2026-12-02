@@ -74,7 +74,7 @@
       deviceName: platform === 'mac' ? 'Scott 的 MacBook Pro' : platform === 'win' ? 'DESKTOP-SCOTT' : 'scott-linux',
       platform,
       online: false,
-      serverUrl: 'ws://127.0.0.1:7788',
+      serverUrl: 'wss://desk.prompt2app.dev',
       serverSecure: false,
       allowRemote: qs.get('allow') === '1',
       verifyMode: 'temp',

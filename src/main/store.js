@@ -6,7 +6,7 @@ const os = require('os');
 const crypto = require('crypto');
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const DEFAULT_SERVER = 'ws://127.0.0.1:7788';
+const DEFAULT_SERVER = 'wss://desk.prompt2app.dev';
 const QUALITIES = ['smooth', 'balanced', 'hd'];
 const VERIFY_MODES = ['temp', 'fixed', 'both'];
 const MAX_DEVICES = 200;

@@ -96,17 +96,26 @@ function errorCode(v) {
 }
 
 /** UDP 收发一个请求（重传 3 次） */
-function udpRequest(host, port, buf, tid) {
+// TURN 的 nonce 绑定在客户端的「IP:端口」上，同一次申请的多条请求必须走同一个 UDP 端口，所以可以传入共用的 socket
+function udpRequest(host, port, buf, tid, shared) {
   return new Promise((resolve, reject) => {
-    const sock = dgram.createSocket('udp4');
+    const sock = shared || dgram.createSocket('udp4');
     let tries = 0;
     let timer;
-    const done = (err, msg) => { clearTimeout(timer); sock.close(); err ? reject(err) : resolve(msg); };
-    sock.on('message', (m) => {
+    const onMsg = (m) => {
       const msg = parseMsg(m);
       if (msg && msg.tid.equals(tid)) done(null, msg);
-    });
-    sock.on('error', (e) => done(e));
+    };
+    const onErr = (e) => done(e);
+    const done = (err, msg) => {
+      clearTimeout(timer);
+      sock.off('message', onMsg);
+      sock.off('error', onErr);
+      if (!shared) sock.close();
+      err ? reject(err) : resolve(msg);
+    };
+    sock.on('message', onMsg);
+    sock.on('error', onErr);
     const send = () => {
       if (tries++ >= 3) return done(new Error('UDP 无响应（检查安全组是否放行 UDP 端口）'));
       sock.send(buf, port, host);
@@ -171,9 +180,10 @@ async function checkStun(e) {
 /** 用临时凭证真正申请一次 UDP 中转（验证 TURN_SECRET 与 coturn 一致），然后立即释放 */
 async function checkAllocate(e, username, password) {
   const name = `TURN 中转申请（UDP ${e.host}:${e.port}）`;
+  const sock = dgram.createSocket('udp4');
   try {
     const req1 = buildMsg(0x0003, [attr(0x0019, Buffer.from([17, 0, 0, 0]))]);
-    const r1 = await udpRequest(e.host, e.port, req1.buf, req1.tid);
+    const r1 = await udpRequest(e.host, e.port, req1.buf, req1.tid, sock);
     const err1 = errorCode(r1.attrs[0x0009]);
     if (!err1 || err1.code !== 401) return bad(name, `预期 401 质询，收到 ${err1 ? err1.code + ' ' + err1.reason : '0x' + r1.type.toString(16)}`);
     const realm = r1.attrs[0x0014];
@@ -181,7 +191,7 @@ async function checkAllocate(e, username, password) {
     const key = crypto.createHash('md5').update(`${username}:${realm.toString('utf8')}:${password}`).digest();
     const authAttrs = [attr(0x0006, Buffer.from(username)), attr(0x0014, realm), attr(0x0015, nonce)];
     const req2 = buildMsg(0x0003, [attr(0x0019, Buffer.from([17, 0, 0, 0])), ...authAttrs], key);
-    const r2 = await udpRequest(e.host, e.port, req2.buf, req2.tid);
+    const r2 = await udpRequest(e.host, e.port, req2.buf, req2.tid, sock);
     if (r2.type !== 0x0103) {
       const err2 = errorCode(r2.attrs[0x0009]);
       const hint = err2 && err2.code === 401 ? '（凭证被拒：检查信令和 coturn 的 TURN_SECRET 是否一致、服务器时间是否准确）' : '';
@@ -191,9 +201,11 @@ async function checkAllocate(e, username, password) {
     // 释放（Refresh lifetime=0），失败无所谓，10 分钟后自动过期
     const lt = Buffer.alloc(4);
     const rel = buildMsg(0x0004, [attr(0x000d, lt), ...authAttrs], key);
-    await udpRequest(e.host, e.port, rel.buf, rel.tid).catch(() => {});
+    await udpRequest(e.host, e.port, rel.buf, rel.tid, sock).catch(() => {});
   } catch (err) {
     bad(name, err.message);
+  } finally {
+    sock.close();
   }
 }
 
