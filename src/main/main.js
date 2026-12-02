@@ -623,8 +623,10 @@ function registerIpc() {
     // 读剪贴板是同步调用，会卡住整个主进程（信令、认证、其它会话都停）。
     // Windows 远程桌面开着剪贴板重定向时，剪贴板内容由 rdpclip 延迟提供，远程桌面客户端不响应时一次读取能卡几十秒；
     // 读得慢就暂停同步一段时间，避免每秒卡一次。
+    // 暂停期间返回 null（不是 ''）：渲染进程据此区分「暂时读不到」和「剪贴板是空的」，
+    // 被控端不会把暂停结束后读到的、本机原有的剪贴板内容当成新复制的发给对方。
     const now = Date.now();
-    if (now < clipPauseUntil) return '';
+    if (now < clipPauseUntil) return null;
     const t = clipboard.readText();
     const cost = Date.now() - now;
     if (cost > CLIP_SLOW_MS) {

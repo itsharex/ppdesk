@@ -484,6 +484,7 @@
     updateTitle('');
     applyScale();
     focusStage();
+    tbOnStreaming();
   }
 
   var video = $('video');
@@ -531,7 +532,6 @@
   function onDisplays(msg) {
     if (!Array.isArray(msg.list)) return;
     var prev = st.currentDisplay;
-    tbOnStreaming();
     st.displays = msg.list;
     st.currentDisplay = msg.current;
     renderDisplays();
@@ -989,77 +989,6 @@
   // 工具栏按钮不抢焦点（保持键盘转发）
   toolbar.addEventListener('mousedown', function (e) { e.preventDefault(); });
 
-  toolbar.addEventListener('click', function (e) {
-    var menuBtn = e.target.closest('[data-menu]');
-    if (menuBtn) {
-      var item = menuBtn.parentElement;
-      var wasOpen = item.classList.contains('open');
-      closeMenus();
-      if (!wasOpen) { item.classList.add('open'); clearTimer('tbHide'); }
-      return;
-    }
-    var q = e.target.closest('[data-quality]');
-    if (q) {
-      closeMenus();
-      setQuality(q.dataset.quality);
-      sendCtrl({ t: 'quality', level: st.quality });
-      toast('画质已切换为「' + R.QUALITY[st.quality].label + '」');
-      return;
-    }
-    var d = e.target.closest('[data-display-id]');
-    if (d) {
-      closeMenus();
-      if (String(d.dataset.displayId) !== String(st.currentDisplay)) {
-        // 显示器 id 可能是数字或字符串，按 displays 列表里原始类型发回
-        var target = st.displays.find(function (x) { return String(x.id) === d.dataset.displayId; });
-        sendCtrl({ t: 'switch-display', id: target ? target.id : d.dataset.displayId });
-        toast('正在切换显示器…', 1500);
-      }
-      return;
-    }
-    var combo = e.target.closest('[data-combo]');
-    if (combo) {
-      closeMenus();
-      var parts = combo.dataset.combo.split(':');
-      sendCombo(parts[0], Number(parts[1]));
-      return;
-    }
-    var act = e.target.closest('[data-action]');
-    if (!act) return;
-    closeMenus();
-    switch (act.dataset.action) {
-      case 'scale':
-        st.scale = st.scale === 'fit' ? 'original' : 'fit';
-        applyScale();
-        break;
-      case 'fullscreen':
-        setFullScreen(!st.fullscreen);
-        break;
-      case 'clip':
-        setClipSync(!st.clipSync);
-        toast(st.clipSync ? '剪贴板同步已开启' : '剪贴板同步已关闭');
-        break;
-      case 'file':
-        $('file-input').click();
-        break;
-      case 'disconnect':
-        disconnect();
-        break;
-      case 'collapse':
-        tbHide();
-        break;
-      case 'expand':
-        tbShow();
-        break;
-      case 'pin':
-        tbSetPinned(!tbPinned);
-        toast(tbPinned ? '工具栏已固定，不再自动收起' : '已取消固定，工具栏会自动收起', 1500);
-        break;
-      default:
-        break;
-    }
-  });
-
   // ---------------------------------------------------------------- 工具栏自动收起
   // 出画面约 3 秒后自动收起成顶部小把手；鼠标移到窗口最顶部几像素（工具栏左右范围内）或悬停把手时展开，
   // 离开工具栏 1.5 秒后再收起；下拉菜单打开期间不收起；「固定工具栏」后不自动收起（记在 localStorage）。
@@ -1146,6 +1075,77 @@
     }, TB_HOTZONE_DWELL_MS);
   }
   window.addEventListener('mousemove', tbCheckHotzone, true);
+
+  toolbar.addEventListener('click', function (e) {
+    var menuBtn = e.target.closest('[data-menu]');
+    if (menuBtn) {
+      var item = menuBtn.parentElement;
+      var wasOpen = item.classList.contains('open');
+      closeMenus();
+      if (!wasOpen) { item.classList.add('open'); clearTimer('tbHide'); }
+      return;
+    }
+    var q = e.target.closest('[data-quality]');
+    if (q) {
+      closeMenus();
+      setQuality(q.dataset.quality);
+      sendCtrl({ t: 'quality', level: st.quality });
+      toast('画质已切换为「' + R.QUALITY[st.quality].label + '」');
+      return;
+    }
+    var d = e.target.closest('[data-display-id]');
+    if (d) {
+      closeMenus();
+      if (String(d.dataset.displayId) !== String(st.currentDisplay)) {
+        // 显示器 id 可能是数字或字符串，按 displays 列表里原始类型发回
+        var target = st.displays.find(function (x) { return String(x.id) === d.dataset.displayId; });
+        sendCtrl({ t: 'switch-display', id: target ? target.id : d.dataset.displayId });
+        toast('正在切换显示器…', 1500);
+      }
+      return;
+    }
+    var combo = e.target.closest('[data-combo]');
+    if (combo) {
+      closeMenus();
+      var parts = combo.dataset.combo.split(':');
+      sendCombo(parts[0], Number(parts[1]));
+      return;
+    }
+    var act = e.target.closest('[data-action]');
+    if (!act) return;
+    closeMenus();
+    switch (act.dataset.action) {
+      case 'scale':
+        st.scale = st.scale === 'fit' ? 'original' : 'fit';
+        applyScale();
+        break;
+      case 'fullscreen':
+        setFullScreen(!st.fullscreen);
+        break;
+      case 'clip':
+        setClipSync(!st.clipSync);
+        toast(st.clipSync ? '剪贴板同步已开启' : '剪贴板同步已关闭');
+        break;
+      case 'file':
+        $('file-input').click();
+        break;
+      case 'disconnect':
+        disconnect();
+        break;
+      case 'collapse':
+        tbHide();
+        break;
+      case 'expand':
+        tbShow();
+        break;
+      case 'pin':
+        tbSetPinned(!tbPinned);
+        toast(tbPinned ? '工具栏已固定，不再自动收起' : '已取消固定，工具栏会自动收起', 1500);
+        break;
+      default:
+        break;
+    }
+  });
 
   document.addEventListener('mousedown', function (e) {
     if (!e.target.closest || !e.target.closest('.tb-item')) closeMenus();

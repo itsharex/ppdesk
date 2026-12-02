@@ -437,15 +437,17 @@
   }
 
   function startClipboardPoll() {
+    // 先记下本机原有的剪贴板内容（不发给对方）；主进程暂停剪贴板同步时读到 null，留到下次轮询再记
     ED.readClipboard().then(function (t) {
-      if (state.lastClip === null) state.lastClip = typeof t === 'string' ? t : '';
-    }).catch(function () { state.lastClip = ''; });
+      if (state.lastClip === null && typeof t === 'string') state.lastClip = t;
+    }).catch(function () { /* 下次轮询再记 */ });
     state.timers.clip = setInterval(function () {
       if (state.clipBusy || !state.ctrl || state.ctrl.readyState !== 'open') return;
       state.clipBusy = true;
       ED.readClipboard().then(function (text) {
         state.clipBusy = false;
-        if (typeof text !== 'string' || state.lastClip === null) return;
+        if (typeof text !== 'string') return;
+        if (state.lastClip === null) { state.lastClip = text; return; }
         if (text === state.lastClip || !text) return;
         if (!R.clipFits(text)) {
           if (state.clipTooBig !== text) toast('对方剪贴板内容过大（超过 ' + R.formatBytes(R.CLIP_MAX) + '），未同步');
