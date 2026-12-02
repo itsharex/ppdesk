@@ -88,7 +88,7 @@
         { connId: 'mock-1', role: 'controller', peerId: '612408337', peerName: '财务部-王会计', startedAt: now - 754e3 },
         { connId: 'mock-2', role: 'host', peerId: '508113920', peerName: 'IT 支持-小李', startedAt: now - 95e3 }
       ] : [],
-      version: '0.1.2'
+      version: '0.1.3'
     };
     let devices = qs.get('empty') === '1' ? [] : [
       { id: '612408337', name: 'DESKTOP-WANG', platform: 'win', remark: '财务部-王会计', favorite: true, lastConnectedAt: now - 2 * H, online: true },
@@ -957,7 +957,8 @@
     const p = await checkPerms();
     if (!p) { toast('无法检查权限', 'err'); return; }
     const platform = (state && state.platform) || api.platform;
-    if (platform !== 'mac' || (p.screen === 'granted' && p.accessibility)) toast('系统权限正常，可以被远程协助');
+    if (platform === 'win' && p.captureOk === false) toast('现在抓不到屏幕：通过远程桌面登录时，断开远程桌面后无法被远控。断开时请用托盘菜单「断开远程桌面（保持可被远控）」', 'err');
+    else if (platform !== 'mac' || (p.screen === 'granted' && p.accessibility)) toast('系统权限正常，可以被远程协助');
     else { toast('缺少系统权限，请按提示授权', 'info'); setPage('local'); }
   }
 

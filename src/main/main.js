@@ -13,6 +13,7 @@ const {
   systemPreferences,
   desktopCapturer,
   safeStorage,
+  dialog,
 } = require('electron');
 
 // ---------- userData 覆盖与单实例锁（必须在 ready 之前） ----------
@@ -226,6 +227,20 @@ function applyLoginItem(enabled) {
   } catch (e) {
     log('设置开机启动失败', e.message);
   }
+}
+
+// ---------- Windows 远程桌面 ----------
+async function rdpToConsole() {
+  const rdp = require('./rdp');
+  const r = await rdp.switchToConsole();
+  log('[rdp] 切回本机显示器', JSON.stringify(r));
+  if (r.ok) return;
+  const msg = {
+    'not-rdp': '当前不是通过远程桌面登录的，不需要切换。直接关闭远程桌面窗口即可。',
+    cancelled: '没有获得管理员权限，未切换。',
+    unknown: '无法识别当前会话，未切换。',
+  }[r.reason] || '切换失败。';
+  dialog.showMessageBox({ type: 'info', title: 'PP远程', message: '断开远程桌面（保持可被远控）', detail: msg }).catch(() => {});
 }
 
 // ---------- 权限 ----------
@@ -785,6 +800,7 @@ app.whenReady().then(() => {
       showMain,
       setAllowRemote: (v) => setAllowRemote(!!v),
       quit: quitApp,
+      rdpToConsole,
     });
     tray.update(buildState());
   } catch (e) {

@@ -93,6 +93,10 @@ function createTray(opts) {
         checked: !!state.allowRemote,
         click: (item) => opts.setAllowRemote(item.checked),
       },
+      ...(process.platform === 'win32' && opts.rdpToConsole ? [
+        { type: 'separator' },
+        { label: '断开远程桌面（保持可被远控）', click: () => opts.rdpToConsole() },
+      ] : []),
       { type: 'separator' },
       { label: '退出PP远程', click: () => opts.quit() },
     ]);

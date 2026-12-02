@@ -27,7 +27,7 @@ function physicalSize(d) {
 /**
  * @returns {Promise<Array<{id,name,width,height,primary,sourceId,scaleFactor,bounds}>>}
  */
-async function getDisplays() {
+async function getDisplaysOnce() {
   if (FAKE) return [Object.assign({}, FAKE_DISPLAY, { scaleFactor: 1, bounds: { x: 0, y: 0, width: 1280, height: 720 } })];
 
   const all = screen.getAllDisplays();
@@ -82,6 +82,25 @@ function findDisplay(displayId) {
     if (d) return d;
   }
   return screen.getPrimaryDisplay();
+}
+
+/**
+ * Windows 上抓不到屏幕时，多半是远程桌面断开了（Windows 不再渲染这个会话）：
+ * 自动把会话切回本机显示器，再试一次。
+ */
+async function getDisplays() {
+  const list = await getDisplaysOnce();
+  if (list.length || process.platform !== 'win32' || isFakeScreen()) return list;
+  let switched = false;
+  try { switched = await require('./rdp').ensureDesktop(); } catch (_) { /* ignore */ }
+  console.log('[displays] 没有可抓的屏幕，尝试把远程桌面会话切回本机显示器：', switched ? '已切换' : '未切换');
+  if (!switched) return list;
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setTimeout(r, 700));
+    const again = await getDisplaysOnce();
+    if (again.length) return again;
+  }
+  return [];
 }
 
 module.exports = { getDisplays, findDisplay, isFakeScreen, FAKE_DISPLAY };
