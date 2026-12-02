@@ -577,6 +577,26 @@ async function main() {
   await sleep(150);
   await viewer.click('[data-cursor-mode="remote"]');
   await waitFor(async () => (await videoCursor(viewer)) === 'none', '改回只显示对方的指针', 3000, 50);
+  {
+    // 黑边（object-fit:contain 留出的空白）上不藏本机指针：那里的移动不发给对方，藏了就找不到鼠标
+    const bar = await viewer.evaluate(() => {
+      const v = document.getElementById('video');
+      const r = v.getBoundingClientRect();
+      const s = Math.min(r.width / v.videoWidth, r.height / v.videoHeight);
+      const bx = (r.width - v.videoWidth * s) / 2, by = (r.height - v.videoHeight * s) / 2;
+      if (by >= 8) return { x: r.left + r.width / 2, y: r.bottom - by / 2 };
+      if (bx >= 8) return { x: r.right - bx / 2, y: r.top + r.height / 2 };
+      return null;
+    });
+    if (bar) {
+      await viewer.mouse.move(bar.x, bar.y);
+      await waitFor(async () => (await videoCursor(viewer)) === 'default', '黑边上显示本机指针', 3000, 50);
+      await viewer.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.5);
+      await waitFor(async () => (await videoCursor(viewer)) === 'none', '回到画面上又只显示对方的指针', 3000, 50);
+    } else {
+      log('画面没有黑边，跳过黑边指针检查');
+    }
+  }
   await setShape(A, null);
   await setCursor(A, null);
 

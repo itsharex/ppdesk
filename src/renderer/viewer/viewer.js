@@ -81,6 +81,7 @@
     cursorMode: R.CURSOR_MODE_DEFAULT, // remote：只看画面里对方的指针（隐藏本机指针）| local：显示本机指针（形状跟随对方）
     curInFrame: true,        // 对方画面里是否带指针（被控端 cur-caps 告知；旧版被控端不发，真实抓屏都带）
     remoteShape: null,       // 对方当前指针形状（'arrow' / 'text' / 'hand' / …，被控端支持时才有）
+    pointerOnPicture: true,  // 本机鼠标是否在画面内容上（object-fit 留出的黑边、原始大小时窗口外的部分不算）
     vlog: null,
     // 对方屏幕分辨率：status unknown（还没收到）| loading | ok | unsupported | old（对方旧版本）
     res: { status: 'unknown', data: null, busy: false },
@@ -1026,7 +1027,8 @@
    */
   function applyPointer() {
     var hide = R.hideLocalPointer(st.cursorMode, st.curInFrame);
-    video.style.cursor = hide ? 'none' : R.cursorCss(st.remoteShape);
+    // 黑边上：鼠标移动不发给对方、画面里的指针停在边上，这时再藏本机指针用户就找不到鼠标了，按普通箭头显示
+    video.style.cursor = !st.pointerOnPicture ? 'default' : hide ? 'none' : R.cursorCss(st.remoteShape);
     document.body.classList.toggle('pointer-hidden', hide);
     renderCursorMenu();
   }
@@ -1123,6 +1125,8 @@
     if (!dragging && isOverUi(e.target)) { st.pan.vx = st.pan.vy = 0; return; }
     updatePan(e);
     var p = mapPoint(e.clientX, e.clientY);
+    var onPicture = !!(p && p.inside);
+    if (onPicture !== st.pointerOnPicture) { st.pointerOnPicture = onPicture; applyPointer(); }
     if (!p) return;
     if (!p.inside && !dragging) return;
     st.pendingMove = { x: clamp01(p.x), y: clamp01(p.y) };
