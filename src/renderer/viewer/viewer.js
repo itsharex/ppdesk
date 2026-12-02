@@ -484,6 +484,7 @@
   function onDisplays(msg) {
     if (!Array.isArray(msg.list)) return;
     var prev = st.currentDisplay;
+    tbOnStreaming();
     st.displays = msg.list;
     st.currentDisplay = msg.current;
     renderDisplays();
@@ -809,7 +810,9 @@
   // ================================================================ 工具栏
 
   function closeMenus() {
-    Array.prototype.forEach.call(document.querySelectorAll('.tb-item.open'), function (el) { el.classList.remove('open'); });
+    var had = false;
+    Array.prototype.forEach.call(document.querySelectorAll('.tb-item.open'), function (el) { el.classList.remove('open'); had = true; });
+    if (had && typeof tbScheduleHide === 'function') tbScheduleHide();
   }
 
   function setQuality(level) {
@@ -925,7 +928,7 @@
       var item = menuBtn.parentElement;
       var wasOpen = item.classList.contains('open');
       closeMenus();
-      if (!wasOpen) item.classList.add('open');
+      if (!wasOpen) { item.classList.add('open'); clearTimer('tbHide'); }
       return;
     }
     var q = e.target.closest('[data-quality]');
@@ -976,15 +979,106 @@
         disconnect();
         break;
       case 'collapse':
-        toolbar.classList.add('collapsed');
+        tbHide();
         break;
       case 'expand':
-        toolbar.classList.remove('collapsed');
+        tbShow();
+        break;
+      case 'pin':
+        tbSetPinned(!tbPinned);
+        toast(tbPinned ? '工具栏已固定，不再自动收起' : '已取消固定，工具栏会自动收起', 1500);
         break;
       default:
         break;
     }
   });
+
+  // ---------------------------------------------------------------- 工具栏自动收起
+  // 出画面约 3 秒后自动收起成顶部小把手；鼠标移到窗口最顶部几像素（工具栏左右范围内）或悬停把手时展开，
+  // 离开工具栏 1.5 秒后再收起；下拉菜单打开期间不收起；「固定工具栏」后不自动收起（记在 localStorage）。
+  // 热区只看 mousemove 的坐标，不拦截事件，顶部的鼠标移动照常发给远端。
+  var TB_FIRST_HIDE_MS = 3000;
+  var TB_LEAVE_HIDE_MS = 1500;
+  var TB_HOTZONE_PX = 6;
+  var TB_HOTZONE_DWELL_MS = 150; // 鼠标只是快速划过顶部（比如去点远端的菜单栏）不展开
+  var TB_PIN_KEY = 'ppdesk.viewer.toolbarPinned';
+  var tbHover = false;
+  var tbPinned = false;
+  try { tbPinned = localStorage.getItem(TB_PIN_KEY) === '1'; } catch (e) { /* ignore */ }
+
+  function tbCollapsed() { return toolbar.classList.contains('collapsed'); }
+  function tbMenuOpen() { return !!document.querySelector('.tb-item.open'); }
+
+  function tbShow() {
+    clearTimer('tbHotzone');
+    toolbar.classList.remove('collapsed');
+  }
+  function tbHide() {
+    clearTimer('tbHide');
+    clearTimer('tbHotzone');
+    toolbar.classList.add('collapsed');
+    closeMenus();
+  }
+  /** 稍后自动收起（固定、菜单打开、鼠标在工具栏上时不收） */
+  function tbScheduleHide(ms) {
+    clearTimer('tbHide');
+    if (tbPinned || st.phase !== 'streaming' || tbCollapsed()) return;
+    setTimer('tbHide', function () {
+      if (tbPinned || tbHover || tbMenuOpen() || st.phase !== 'streaming') return;
+      tbHide();
+    }, ms || TB_LEAVE_HIDE_MS);
+  }
+  function tbSetPinned(on) {
+    tbPinned = !!on;
+    try { localStorage.setItem(TB_PIN_KEY, tbPinned ? '1' : '0'); } catch (e) { /* ignore */ }
+    var b = $('btn-pin');
+    b.classList.toggle('active', tbPinned);
+    b.setAttribute('aria-pressed', tbPinned ? 'true' : 'false');
+    b.title = tbPinned ? '取消固定（工具栏会自动收起）' : '固定工具栏（不自动收起）';
+    if (tbPinned) clearTimer('tbHide');
+    else if (!tbHover) tbScheduleHide();
+  }
+  /** 进入远程画面：先完整显示，约 3 秒后收起 */
+  function tbOnStreaming() {
+    tbShow();
+    tbScheduleHide(TB_FIRST_HIDE_MS);
+  }
+  tbSetPinned(tbPinned);
+
+  ['toolbar', 'toolbar-handle'].forEach(function (id) {
+    $(id).addEventListener('mouseenter', function () {
+      tbHover = true;
+      clearTimer('tbHide');
+      if (id === 'toolbar-handle') tbShow();
+    });
+    $(id).addEventListener('mouseleave', function () {
+      tbHover = false;
+      tbScheduleHide();
+    });
+  });
+  // 鼠标离开窗口（比如移到别的程序）：mouseleave 不一定触发，补一次
+  document.addEventListener('mouseleave', function () {
+    if (tbHover) { tbHover = false; tbScheduleHide(); }
+  });
+
+  /** 收起状态下，鼠标停在窗口最顶部几像素（工具栏左右范围内）→ 展开 */
+  function tbCheckHotzone(e) {
+    if (st.phase !== 'streaming' || !tbCollapsed()) return;
+    var inZone = e.clientY >= 0 && e.clientY <= TB_HOTZONE_PX;
+    if (inZone) {
+      var r = $('toolbar').getBoundingClientRect();
+      var slack = 40;
+      inZone = e.clientX >= r.left - slack && e.clientX <= r.right + slack;
+    }
+    if (!inZone) { clearTimer('tbHotzone'); return; }
+    if (st.timers.tbHotzone) return;
+    setTimer('tbHotzone', function () {
+      if (st.phase !== 'streaming' || !tbCollapsed()) return;
+      tbShow();
+      tbScheduleHide(); // 鼠标没移进工具栏，1.5 秒后再收起
+    }, TB_HOTZONE_DWELL_MS);
+  }
+  window.addEventListener('mousemove', tbCheckHotzone, true);
 
   document.addEventListener('mousedown', function (e) {
     if (!e.target.closest || !e.target.closest('.tb-item')) closeMenus();

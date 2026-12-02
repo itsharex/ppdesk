@@ -1,4 +1,6 @@
-/* PP远程 — 被控端顶部悬浮条（透明无边框窗口，可拖动） */
+/* PP远程 — 被控端顶部悬浮条（透明无边框窗口，可拖动）
+ * 平时窗口缩成约 132×28 的小标签（.mini），鼠标移上去主进程把窗口放大成完整条（.bar），
+ * 两种形态按窗口宽度切换（见文末 @media），不靠透明遮挡，窗口外的区域不拦截鼠标。 */
 * { box-sizing: border-box; }
 html, body {
   margin: 0;
@@ -75,3 +77,40 @@ button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
 .btn.all { background: rgba(255, 69, 58, .18); color: #ff6961; }
 .btn.all:hover { background: rgba(255, 69, 58, .3); }
 .single .count, .single .nav, .single .all { display: none; }
+
+/* ---------------------------------------------------------------- 小标签 */
+.mini {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 100%;
+  padding: 0 10px;
+  border-radius: 14px;
+  background: rgba(24, 24, 28, .86);
+  border: 1px solid rgba(255, 255, 255, .14);
+  color: #f2f2f7;
+  white-space: nowrap;
+  -webkit-app-region: drag;
+  cursor: default;
+}
+.mini .rec { width: 7px; height: 7px; box-shadow: 0 0 0 2px rgba(255, 69, 58, .28); }
+.mini-label { font-size: 12px; font-weight: 600; letter-spacing: .5px; }
+.mini-count {
+  padding: 2px 5px;
+  border-radius: 7px;
+  background: #1f6fff;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.mini-count:empty { display: none; }
+.mini-timer { color: #c7c7cc; font: 11.5px "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+.mini.hidden { visibility: hidden; }
+
+/* 窗口缩成小标签时：只显示 .mini；完整条移出文档流、隐藏（仍可量出完整宽度） */
+@media (max-width: 220px) {
+  body { padding: 0; }
+  .mini { display: flex; }
+  .bar { position: absolute; left: 0; top: 0; visibility: hidden; pointer-events: none; }
+}

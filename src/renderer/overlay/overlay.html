@@ -7,6 +7,13 @@
   <link rel="stylesheet" href="overlay.css">
 </head>
 <body>
+  <!-- 平时缩成的小标签（窗口也真的缩小）：鼠标移上去主进程把窗口放大成完整条 -->
+  <div id="mini" class="mini" aria-hidden="true">
+    <span class="rec"></span>
+    <span class="mini-label">远控中</span>
+    <span id="mini-count" class="mini-count"></span>
+    <span id="mini-timer" class="mini-timer">00:00:00</span>
+  </div>
   <div id="bar" class="bar" role="status" aria-live="polite">
     <span class="rec" aria-hidden="true"></span>
     <span id="count" class="count"></span>

@@ -136,7 +136,44 @@ async function launch(tag, userData, extraEnv) {
       globalThis.__e2eWrites.push(String(t));
     };
   });
+  // 鼠标位置打桩：被控端悬浮条按 screen.getCursorScreenPoint() 判断展开/缩回，
+  // 测试用 globalThis.__e2eCursor 指定位置；没指定时当作在屏幕外，避免本机真实鼠标干扰。
+  await app.evaluate(({ screen }) => {
+    globalThis.__e2eCursor = null;
+    screen.getCursorScreenPoint = () => globalThis.__e2eCursor || { x: -99999, y: -99999 };
+  });
   return { app, main, tag };
+}
+
+// 被控端悬浮条窗口的位置大小
+function overlayBounds(inst) {
+  return inst.app.evaluate(({ BrowserWindow }) => {
+    const w = BrowserWindow.getAllWindows().find((x) => !x.isDestroyed() && x.webContents.getURL().includes('/overlay/'));
+    return w ? w.getBounds() : null;
+  });
+}
+function setCursor(inst, pt) {
+  return inst.app.evaluate((_e, p) => {
+    globalThis.__e2eCursor = p;
+  }, pt);
+}
+const isMini = (b) => b && b.width <= 170 && b.height <= 32;
+const isFull = (b) => b && b.width >= 240 && b.height >= 40;
+
+// 控制端工具栏
+const toolbarCollapsed = (page) => page.evaluate(() => document.getElementById('toolbar-wrap').classList.contains('collapsed'));
+/** 像用户一样把鼠标移到窗口最顶部热区，等工具栏展开，再移到工具栏上 */
+async function showToolbar(page) {
+  if (await toolbarCollapsed(page)) {
+    const r = await page.evaluate(() => {
+      const b = document.getElementById('toolbar').getBoundingClientRect();
+      return { x: b.left + b.width / 2 };
+    });
+    await page.mouse.move(r.x, 2);
+    await waitFor(async () => !(await toolbarCollapsed(page)), '鼠标移到顶部热区后工具栏展开', 3000, 50);
+  }
+  const box = await page.locator('#toolbar').boundingBox();
+  await page.mouse.move(box.x + 20, box.y + box.height / 2);
 }
 
 function windowsOf(inst, file) {
@@ -266,6 +303,78 @@ async function main() {
   await waitFor(async () => ((await overlay.textContent('body')) || '').includes(fmt(idB)), '悬浮条显示控制端 ID');
   await shot(overlay, '05-host-overlay');
 
+  stepLog('被控端悬浮条：约 3 秒后缩成小标签，悬停展开，离开 2 秒缩回');
+  const fullB = await overlayBounds(A);
+  assert(isFull(fullB), '刚开始被控时悬浮条应完整显示：' + JSON.stringify(fullB));
+  const miniB = await waitFor(async () => {
+    const b = await overlayBounds(A);
+    return isMini(b) ? b : null;
+  }, '悬浮条窗口缩成小标签（窗口尺寸真的变小）', 8000);
+  assert(Math.abs(miniB.x + miniB.width / 2 - (fullB.x + fullB.width / 2)) <= 2, '小标签仍在屏幕顶部正中');
+  await waitFor(() => overlay.evaluate(() => getComputedStyle(document.getElementById('mini')).display === 'flex' && getComputedStyle(document.getElementById('bar')).visibility === 'hidden'), '小标签形态的样式');
+  await sleep(200);
+  await shot(overlay, '05b-host-overlay-mini');
+  log(`悬浮条 ${fullB.width}x${fullB.height} → 小标签 ${miniB.width}x${miniB.height}`);
+  await setCursor(A, { x: miniB.x + miniB.width / 2, y: miniB.y + miniB.height / 2 });
+  await waitFor(async () => isFull(await overlayBounds(A)), '鼠标悬停小标签后展开成完整条', 3000, 50);
+  await overlay.waitForSelector('#disconnect', { state: 'visible', timeout: 3000 });
+  await setCursor(A, null);
+  await sleep(1200);
+  assert(isFull(await overlayBounds(A)), '鼠标离开不到 2 秒不应缩回');
+  await waitFor(async () => isMini(await overlayBounds(A)), '鼠标离开约 2 秒后缩回小标签', 4000, 100);
+
+  stepLog('被控端悬浮条：拖到屏幕左边缘附近自动贴边，展开时也靠左');
+  const waA = await A.app.evaluate(({ BrowserWindow, screen }) => {
+    const w = BrowserWindow.getAllWindows().find((x) => !x.isDestroyed() && x.webContents.getURL().includes('/overlay/'));
+    const b = w.getBounds();
+    const wa = screen.getDisplayMatching(b).workArea;
+    w.setPosition(wa.x + 15, b.y + 30); // 模拟用户拖动
+    return wa;
+  });
+  const snapped = await waitFor(async () => {
+    const b = await overlayBounds(A);
+    return b && b.x === waA.x && isMini(b) ? b : null;
+  }, '小标签贴到左边缘', 3000, 100);
+  await setCursor(A, { x: snapped.x + 10, y: snapped.y + 10 });
+  const fullLeft = await waitFor(async () => {
+    const b = await overlayBounds(A);
+    return isFull(b) ? b : null;
+  }, '贴边后悬停展开', 3000, 50);
+  assert(fullLeft.x === waA.x && fullLeft.y === snapped.y, '贴左边时完整条也从左边缘展开：' + JSON.stringify(fullLeft));
+  await setCursor(A, null);
+  await waitFor(async () => isMini(await overlayBounds(A)), '离开后缩回', 4000, 100);
+
+  stepLog('控制端工具栏：出画面约 3 秒后自动收起，顶部热区展开，离开 1.5 秒收起');
+  await waitFor(() => toolbarCollapsed(viewer), '工具栏自动收起', 8000);
+  const hit = await viewer.evaluate(() => {
+    const r = document.getElementById('toolbar').getBoundingClientRect();
+    const el = document.elementFromPoint(r.left + 30, 30);
+    return el && el.id;
+  });
+  assert(hit === 'video', '收起后工具栏原位置应能点到远程画面，实际：' + hit);
+  await sleep(300);
+  await shot(viewer, '04b-viewer-toolbar-collapsed');
+  const vbox = await viewer.locator('#video').boundingBox();
+  await viewer.mouse.move(vbox.x + vbox.width / 2, vbox.y + vbox.height / 2);
+  await showToolbar(viewer);
+  await viewer.mouse.move(vbox.x + vbox.width / 2, vbox.y + vbox.height / 2);
+  await sleep(900);
+  assert(!(await toolbarCollapsed(viewer)), '离开工具栏不到 1.5 秒不应收起');
+  await waitFor(() => toolbarCollapsed(viewer), '离开工具栏约 1.5 秒后收起', 3000, 50);
+
+  stepLog('控制端工具栏：固定后不自动收起');
+  await showToolbar(viewer);
+  await viewer.click('#btn-pin');
+  assert(await viewer.evaluate(() => localStorage.getItem('ppdesk.viewer.toolbarPinned') === '1'), '固定状态写入 localStorage');
+  await viewer.mouse.move(vbox.x + vbox.width / 2, vbox.y + vbox.height / 2);
+  await sleep(2200);
+  assert(!(await toolbarCollapsed(viewer)), '固定后不应自动收起');
+  await showToolbar(viewer);
+  await viewer.click('#btn-pin');
+  assert(await viewer.evaluate(() => localStorage.getItem('ppdesk.viewer.toolbarPinned') === '0'), '取消固定写入 localStorage');
+  await viewer.mouse.move(vbox.x + vbox.width / 2, vbox.y + vbox.height / 2);
+  await waitFor(() => toolbarCollapsed(viewer), '取消固定后自动收起', 4000);
+
   stepLog('A 主界面显示活动会话');
   await waitFor(() => A.main.locator('#badge-sessions').evaluate((e) => !e.classList.contains('hidden') && e.textContent.trim() === '1'), 'A 会话角标显示 1', 5000);
   await waitFor(() => B.main.locator('#badge-sessions').evaluate((e) => !e.classList.contains('hidden') && e.textContent.trim() === '1'), 'B 会话角标显示 1', 5000);
@@ -315,10 +424,15 @@ async function main() {
   assert(kdA.mapped === 'A', 'KeyA 应映射为 nut-js Key.A');
   log(`输入事件 ${evts.length} 条，最后一次移动 x=${lastMm.x.toFixed(3)} y=${lastMm.y.toFixed(3)} → (${lastMm.px},${lastMm.py})`);
 
-  stepLog('快捷键菜单：发送组合键');
+  stepLog('快捷键菜单：发送组合键（菜单打开期间工具栏不收起）');
+  await showToolbar(viewer);
   await viewer.click('#menu-keys [data-menu="keys"]');
   await sleep(200);
   await shot(viewer, '06-viewer-keys-menu');
+  await viewer.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.8);
+  await sleep(2000);
+  assert(!(await toolbarCollapsed(viewer)), '下拉菜单打开期间工具栏不应收起');
+  assert(await viewer.evaluate(() => document.getElementById('menu-keys').classList.contains('open')), '菜单仍打开');
   // 被控端是 mac：菜单只列 mac 组合键，「Cmd + Shift + 3」按对方系统编写，⌘ 应映射到 LeftSuper
   await viewer.locator('#keys-list [data-combo]', { hasText: 'Shift + 3' }).first().click();
   const combo = await waitFor(() => readInputLog().find((e) => e.t === 'combo'), 'input-log 出现 combo', 5000);
@@ -362,6 +476,7 @@ async function main() {
   stepLog('B 点击断开');
   const tempBefore = readConfig(DIR_A).tempCode;
   const closed = viewer.waitForEvent('close', { timeout: 10000 });
+  await showToolbar(viewer);
   await viewer.click('#btn-disconnect');
   await closed;
   await waitFor(() => windowsOf(A, 'host').length === 0, 'A 的 host 窗口关闭', 10000);
@@ -420,8 +535,14 @@ async function main() {
 
   stepLog('A 在悬浮条上点「断开」，B 显示对方已结束');
   const ov = await waitFor(() => windowsOf(A, 'overlay')[0], 'A 的悬浮条', 10000);
+  const ovMini = await waitFor(async () => {
+    const b = await overlayBounds(A);
+    return isMini(b) ? b : null;
+  }, '悬浮条缩成小标签', 8000);
+  await setCursor(A, { x: ovMini.x + ovMini.width / 2, y: ovMini.y + ovMini.height / 2 });
   await ov.waitForSelector('#disconnect', { state: 'visible' });
   await ov.click('#disconnect');
+  await setCursor(A, null);
   await waitFor(async () => /对方已结束远程控制/.test((await viewer2.textContent('#card-ended')) || ''), 'viewer 显示「对方已结束远程控制」', 10000);
   await waitFor(() => windowsOf(A, 'host').length === 0, 'A 的 host 窗口关闭', 10000);
   await shot(viewer2, '10-viewer-host-disconnected');

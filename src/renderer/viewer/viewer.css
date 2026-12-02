@@ -170,21 +170,26 @@ body.state-streaming #toolbar-wrap { display: flex; }
   justify-content: center;
 }
 #toolbar-wrap.collapsed #toolbar { transform: translateY(-140%); opacity: 0; pointer-events: none; position: absolute; }
+/* 收起后只留顶部正中的小把手（48×14），其余区域不拦截发往远端的鼠标；
+   鼠标移到窗口最顶部几像素或悬停把手时自动展开（viewer.js 工具栏自动收起） */
 #toolbar-handle {
   display: none;
-  width: 56px;
-  height: 16px;
+  width: 48px;
+  height: 14px;
   border: 0;
   border-radius: 0 0 8px 8px;
-  background: rgba(28, 28, 32, .8);
-  color: #fff;
+  background: rgba(28, 28, 32, .62);
+  color: rgba(255,255,255,.85);
   cursor: pointer;
   align-items: center;
   justify-content: center;
   padding: 0;
+  transition: background .15s;
 }
-#toolbar-handle:hover { background: #1f6fff; }
-#toolbar-handle svg { width: 14px; height: 14px; }
+#toolbar-handle:hover { background: #1f6fff; color: #fff; }
+#toolbar-handle svg { width: 13px; height: 13px; }
+#btn-pin svg { transform: rotate(35deg); }
+#btn-pin.active svg { fill: currentColor; transform: none; }
 #toolbar-wrap.collapsed #toolbar-handle { display: flex; }
 
 .tb-peer { display: flex; align-items: center; gap: 6px; padding: 0 8px; max-width: 180px; overflow: hidden; text-overflow: ellipsis; color: #d1d1d6; }
