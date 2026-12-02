@@ -44,3 +44,7 @@
 ## 协议兼容
 
 - webrtc-rs 生成的 SDP 若 `a=msid:` 没有 stream id，Chromium 报「Failed to parse SessionDescription. a=msid: Missing stream ID in msid attribute」，连接直接失败（M2 测试时在用户屏幕上弹出过）。
+
+## Rust 版路线（用户 2026-12-02 定）
+
+- **第三阶段（M3）：控制端原生收流与显示。** 控制端不再用 WebView（WKWebView / WebView2）的 WebRTC 播放画面，改成 Rust 自己收流、硬件解码（mac VideoToolbox、Windows Media Foundation / D3D11）、直接渲染：收到一帧立即显示，自己控制接收缓冲（实测 WebView 的 jitter buffer 在有丢包重传时会多等约一个 RTT，约 190ms），参考 Parsec 的做法。目标是端到端延迟质的下降。界面（工具栏、菜单）仍可用 WebView 叠加。
