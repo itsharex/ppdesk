@@ -88,7 +88,7 @@
         { connId: 'mock-1', role: 'controller', peerId: '612408337', peerName: '财务部-王会计', startedAt: now - 754e3 },
         { connId: 'mock-2', role: 'host', peerId: '508113920', peerName: 'IT 支持-小李', startedAt: now - 95e3 }
       ] : [],
-      version: '0.1.7'
+      version: '0.1.8'
     };
     let devices = qs.get('empty') === '1' ? [] : [
       { id: '612408337', name: 'DESKTOP-WANG', platform: 'win', remark: '财务部-王会计', favorite: true, lastConnectedAt: now - 2 * H, online: true },
@@ -984,8 +984,17 @@
       '<div class="about-sub">版本 v' + esc(v) + ' · 支持 macOS 与 Windows<br>点对点加密传输画面，服务器只负责牵线，不保存验证码。</div></div></div>';
   }
 
+  // 源码仓库地址写死在这里，不从状态或网络读取；主进程 app:openExternal 也只放行 github.com 的 https 链接
+  const SOURCE_URL = 'https://github.com/prompt2app/ppdesk';
   function aboutDialog() {
-    openModal({ title: '关于', body: aboutHtml(true) + '<p class="modal-text" style="text-align:center;color:#86868b;font-size:12px;margin-top:12px">开源协议 AGPL-3.0</p>', actions: [{ text: '好的', kind: 'primary' }] });
+    const m = openModal({
+      title: '关于',
+      body: aboutHtml(true) +
+        '<p class="modal-text about-license">开源协议 AGPL-3.0 · 可自由获取、修改和分发源代码</p>' +
+        '<p class="modal-text about-license"><button type="button" class="link-btn" id="about-source" title="' + esc(SOURCE_URL) + '">源代码：github.com/prompt2app/ppdesk</button></p>',
+      actions: [{ text: '好的', kind: 'primary' }]
+    });
+    $('#about-source', m.body).addEventListener('click', () => { safe(api.openExternal(SOURCE_URL), '无法打开浏览器，请手动访问 ' + SOURCE_URL); });
   }
 
   function settingsDialog() {

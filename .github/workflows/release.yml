@@ -57,9 +57,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+      - name: 从 CHANGELOG.md 取本版本的更新说明
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          LC_ALL=C awk -v h="## $ver" 'index($0, "## ") == 1 { p = (index($0, h) == 1 && substr($0, length(h) + 1, 1) !~ /[0-9.]/); next } p' CHANGELOG.md > release-notes.md
+          echo "更新说明 $(wc -l < release-notes.md) 行"
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/**/*
+          body_path: release-notes.md

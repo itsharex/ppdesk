@@ -473,6 +473,8 @@ svg.ic { width: 18px; height: 18px; display: block; flex: none; }
 .about-sub { font-size: 12px; color: var(--text-2); margin-top: 3px; line-height: 1.5; }
 .about-center { flex-direction: column; text-align: center; border: none; background: none; padding: 10px 0 0; }
 .about-center .about-logo svg { width: 72px; height: 72px; }
+.about-license { text-align: center; color: #86868b; font-size: 12px; margin-top: 10px; line-height: 1.6; }
+.about-license + .about-license { margin-top: 2px; }
 
 /* ---------------- Toast ---------------- */
 .toast-layer {

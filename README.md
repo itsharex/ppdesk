@@ -205,7 +205,8 @@ npm run dist:win:zip  # dist/PPDesk-<版本>-win-x64.zip（免安装版，在 Ma
   - 或在终端执行 `xattr -cr /Applications/PP远程.app` 去掉隔离属性后再打开
 - 正式发布需要 Apple Developer ID 签名和公证：设置 `CSC_LINK`、`CSC_KEY_PASSWORD`，把 `mac.identity` 删掉（或改成证书名），并配置 notarize
 - 在 Apple Silicon 的 Mac 上打 NSIS 安装包需要 Rosetta 2（electron-builder 自带的 makensis 是 x86_64 程序）；没装 Rosetta 时可以用 `dist:win:zip` 或 GitHub Actions
-- `.github/workflows/release.yml`：推 `v*` 标签或手动触发后，先跑测试，再在 `macos-latest` / `windows-latest` 上分别打包，产物上传到 Release
+- `.github/workflows/release.yml`：推 `v*` 标签或手动触发后，先跑测试，再在 `macos-latest` / `windows-latest` 上分别打包，产物上传到 Release；Release 说明取自 [CHANGELOG.md](CHANGELOG.md) 里对应版本的一节（发版前先写好）
+- 打包前自动运行 `npm run notices`（`scripts/gen-third-party-notices.js`），按 package-lock.json 和实际安装的生产依赖生成 `build/THIRD_PARTY_NOTICES.txt`（第三方组件及许可原文）。它和本项目的 `LICENSE` 一起经 `extraResources` 放进安装包：mac 在 `PP远程.app/Contents/Resources/`（另附 Electron 的 `LICENSES.chromium.html`），Windows 在安装目录的 `resources\` 下
 
 ## 许可
 

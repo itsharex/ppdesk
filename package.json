@@ -1,7 +1,7 @@
 {
   "name": "ppdesk",
   "productName": "PP远程",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "PP远程（PPDesk）：跨平台（macOS / Windows）远程桌面协助工具。https://github.com/prompt2app/ppdesk",
   "main": "src/main/main.js",
   "license": "AGPL-3.0-only",
@@ -21,12 +21,13 @@
     "e2e": "npm run -s test:security && node test/e2e/run.mjs",
     "e2e:input-block": "node test/e2e/input-block.mjs",
     "test:security": "electron test/security/sdp-fingerprint/run.js",
-    "dist:mac": "electron-builder --mac --publish never && node scripts/verify-mac-sign.js",
-    "dist:win": "electron-builder --win --x64 --publish never",
-    "dist": "electron-builder --mac --win",
-    "dist:win:zip": "electron-builder --win zip --x64",
+    "dist:mac": "npm run -s notices && electron-builder --mac --publish never && node scripts/verify-mac-sign.js",
+    "dist:win": "npm run -s notices && electron-builder --win --x64 --publish never",
+    "dist": "npm run -s notices && electron-builder --mac --win",
+    "dist:win:zip": "npm run -s notices && electron-builder --win zip --x64",
     "verify:mac-sign": "node scripts/verify-mac-sign.js",
-    "icons": "node scripts/build-icons.mjs"
+    "icons": "node scripts/build-icons.mjs",
+    "notices": "node scripts/gen-third-party-notices.js"
   },
   "dependencies": {
     "@nut-tree-fork/nut-js": "^4.2.6"
@@ -53,7 +54,18 @@
       "build/tray.png",
       "!**/*.map",
       "!**/test/**",
-      "!**/*.md"
+      "!src/**/*.md",
+      "!**/node_modules/**/{README,Readme,readme,CHANGELOG,Changelog,changelog,HISTORY,History,history}.md"
+    ],
+    "extraResources": [
+      {
+        "from": "LICENSE",
+        "to": "LICENSE"
+      },
+      {
+        "from": "build/THIRD_PARTY_NOTICES.txt",
+        "to": "THIRD_PARTY_NOTICES.txt"
+      }
     ],
     "asar": true,
     "asarUnpack": [
@@ -85,7 +97,13 @@
         "NSAccessibilityUsageDescription": "PP远程需要辅助功能权限，伙伴才能远程操作本机的键盘和鼠标。",
         "NSLocalNetworkUsageDescription": "PP远程需要访问本地网络，和同一局域网里的电脑直接连接，画面更流畅、延迟更低；不允许时只能经服务器中转。",
         "LSUIElement": false
-      }
+      },
+      "extraResources": [
+        {
+          "from": "node_modules/electron/dist/LICENSES.chromium.html",
+          "to": "LICENSES.chromium.html"
+        }
+      ]
     },
     "dmg": {
       "title": "PP远程 ${version}",

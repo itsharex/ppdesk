@@ -6,3 +6,6 @@ server/data/
 test-results/
 deploy/.env
 test/latency/results/
+
+# 打包前由 scripts/gen-third-party-notices.js 生成
+build/THIRD_PARTY_NOTICES.txt
