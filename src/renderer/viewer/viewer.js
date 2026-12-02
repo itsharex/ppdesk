@@ -351,13 +351,34 @@
 
   // ================================================================ WebRTC
 
+  // 连接排障日志（写进 logs/ppdesk.log）：关键时间点相对收到 offer 的时间，候选只记类型和网段
+  var iceDiag = { t0: 0, key: '', firstFrame: false, lanHintShown: false };
+  function vlog() {
+    var args = Array.prototype.slice.call(arguments);
+    console.log.apply(console, ['[viewer]'].concat(args));
+  }
+  function since() { return '+' + (Date.now() - iceDiag.t0) + 'ms'; }
+  /** iceServers 摘要：只记协议和传输方式（turn:udp turns:tcp stun），不记主机名和凭证 */
+  function iceServersText(list) {
+    var out = [];
+    list.forEach(function (s) {
+      [].concat((s && s.urls) || []).forEach(function (u) {
+        var m = /^(stuns?|turns?):[^?]*(?:\?transport=(\w+))?/i.exec(String(u));
+        if (m) out.push(m[1].toLowerCase() + (m[2] ? ':' + m[2].toLowerCase() : ''));
+      });
+    });
+    return out.join(' ') || '无';
+  }
+
   async function onOffer(data) {
     if (st.phase === 'ended') return;
     if (st.pc) { console.warn('[viewer] 重复的 offer，忽略'); return; }
     clearTimer('offer');
+    iceDiag.t0 = Date.now();
     var session = await st.sessionPromise;
     if (st.phase === 'ended') return;
     var iceServers = session && Array.isArray(session.iceServers) ? session.iceServers : [];
+    vlog('收到 offer，开始建立连接；ICE 服务器', iceServersText(iceServers));
     var pc = new RTCPeerConnection({ iceServers: iceServers });
     st.pc = pc;
     st.iceQueue = R.createIceQueue(pc);
@@ -376,13 +397,29 @@
       if (ch.label === 'ctrl') bindCtrl(ch);
       else if (ch.label === 'file') bindFile(ch);
     };
+    var gathered = [];
     pc.onicecandidate = function (e) {
-      if (e.candidate) ED.sendSignal({ kind: 'ice', candidate: e.candidate.toJSON() });
+      if (e.candidate) {
+        var d = R.describeCandidate(e.candidate);
+        if (d) gathered.push(d.type + '/' + d.protocol + ':' + d.kind);
+        ED.sendSignal({ kind: 'ice', candidate: e.candidate.toJSON() });
+      }
     };
+    pc.onicegatheringstatechange = function () {
+      if (pc.iceGatheringState === 'complete') vlog('[ICE] 本地候选收集完成', since(), gathered.join(' ') || '无');
+    };
+    var iceErrors = 0;
+    pc.onicecandidateerror = function (e) {
+      if (++iceErrors > 6) return;
+      vlog('[ICE] 候选收集出错', since(), (e && e.url) || '', (e && e.errorCode) || '', (e && e.errorText) || '');
+    };
+    pc.oniceconnectionstatechange = function () { vlog('iceConnectionState', pc.iceConnectionState, since()); };
     pc.onconnectionstatechange = onConnectionState;
 
     setTimer('ice', function () {
-      if (st.pc === pc && !st.connected) end('ice-failed');
+      if (st.pc !== pc || st.connected) return;
+      logIceNow(pc, '连接超时');
+      end('ice-failed');
     }, ICE_TIMEOUT);
 
     try {
@@ -391,6 +428,7 @@
       var answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       ED.sendSignal({ kind: 'answer', sdp: pc.localDescription.sdp });
+      vlog('已发送 answer', since());
     } catch (e) {
       console.error('[viewer] 处理 offer 失败', e);
       if (st.pc === pc) end('ice-failed', { detail: '协商失败：' + (e && e.message ? e.message : e) });
@@ -403,10 +441,18 @@
     st.iceQueue.add(candidate);
   }
 
+  /** 立即读一次 getStats 记 ICE 摘要（连接失败/超时时用，此时统计采样还没启动） */
+  function logIceNow(pc, tag) {
+    pc.getStats().then(function (report) {
+      vlog('[ICE]', tag, since(), R.formatIceSummary(R.summarizeIce(report)));
+    }).catch(function () { /* ignore */ });
+  }
+
   function onConnectionState() {
     var pc = st.pc;
     if (!pc) return;
     var s = pc.connectionState;
+    vlog('connectionState', s, since());
     if (s === 'connected') {
       st.connected = true;
       clearTimer('ice');
@@ -427,6 +473,7 @@
         }, DISCONNECT_GRACE);
       }
     } else if (s === 'failed') {
+      logIceNow(pc, '连接失败');
       end(st.connected ? 'network-lost' : 'ice-failed');
     }
   }
@@ -576,19 +623,39 @@
     $('st-res').textContent = s.width && s.height ? s.width + '×' + s.height : '--';
     $('st-fps').textContent = (s.fps || 0) + ' fps';
     renderPath(s.path, s.rtt);
+    logIceStats(s);
+  }
+
+  /** 选中的候选对变化时记日志；首帧解码记时间；同一局域网却走中转时提示一次原因 */
+  function logIceStats(s) {
+    var key = R.selectedKey(s.ice);
+    if (key && key !== iceDiag.key) {
+      vlog('[ICE]', iceDiag.key ? '候选对变化' : '已连接', since(), R.formatIceSummary(s.ice));
+      iceDiag.key = key;
+    }
+    if (!iceDiag.firstFrame && s.frames > 0) {
+      iceDiag.firstFrame = true;
+      vlog('首帧已解码', since(), (s.width || 0) + '×' + (s.height || 0));
+    }
+    if (s.path && s.path.lanHint && !iceDiag.lanHintShown) {
+      iceDiag.lanHintShown = true;
+      toast(R.lanHintShort(s.path, R.detectPlatform()), 12000);
+      vlog('[ICE] 同一局域网却走了中转', R.formatIceSummary(s.ice));
+    }
   }
 
   /** 连接类型：直连（本地 host/srflx/prflx）或 中转（relay，附到 TURN 的协议 udp/tcp/tls） */
   function renderPath(path, rtt) {
     var el = $('st-path');
     if (!path) { el.textContent = ''; el.className = 'path'; el.removeAttribute('title'); return; }
-    el.textContent = R.pathText(path);
+    el.textContent = R.pathText(path) + (path.lanHint ? ' · ' + path.lanHint : '');
     el.className = 'path ' + (path.relay ? 'relay' : 'direct');
     var tip = path.relay ?
       '经 TURN 服务器中转' + (path.protocol ? '（' + path.protocol.toUpperCase() + '）' : path.via === 'remote' ? '（对方经中转）' : '') :
       '点对点直连';
     tip += '\n本地候选：' + (path.localType || '?') + '，对方候选：' + (path.remoteType || '?');
     if (rtt != null) tip += '\nRTT：' + rtt + ' ms';
+    if (path.lanHint) tip += '\n\n' + R.lanHintDetail(path, R.detectPlatform());
     el.title = tip;
   }
 

@@ -22,6 +22,10 @@ if (USER_DATA_OVERRIDE) {
   app.setPath('userData', path.resolve(USER_DATA_OVERRIDE));
 }
 app.enableSandbox();
+// WebRTC 默认把本机局域网地址藏成 xxx.local（mDNS），对方得靠组播解析才能直连：
+// Windows 防火墙、代理软件、macOS「本地网络」权限任一拦了组播都会解析失败、只能走中转。
+// 只有通过验证码认证后才交换候选地址，直接用真实局域网地址更稳（也便于日志判断双方是否在同一网段）。
+app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
 // 必须与 package.json 的 build.appId 一致，否则任务栏固定图标与运行中的窗口会分成两个、系统通知也不显示
 if (process.platform === 'win32') app.setAppUserModelId('dev.prompt2app.ppdesk');
 
@@ -40,9 +44,69 @@ const devflags = require('./devflags');
 const PLATFORM = process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'linux';
 const IS_MAC = process.platform === 'darwin';
 const MAX_CLIP = 4 * 1024 * 1024;
+const CLIP_SLOW_MS = 1000;          // 读一次剪贴板超过 1s 算卡住
+const CLIP_PAUSE_BASE = 30000;      // 卡住后暂停同步 30s，连续卡住逐次加长
+const CLIP_PAUSE_MAX = 5 * 60000;
+let clipPauseUntil = 0;
+let clipSlowCount = 0;
 
 function log(...args) {
   console.log(`[main ${new Date().toISOString()}]`, ...args);
+}
+
+/**
+ * macOS「本地网络」隐私权限探测：向本机所在网段的 .1（通常是路由器）发起一次 TCP 连接。
+ * 被系统拦截时立刻（几毫秒内）返回 EHOSTUNREACH；放行时会连上、被拒绝或超时。
+ * 顺带在启动时就触发系统的授权询问，而不是等到第一次远程连接时才弹。
+ * @returns {Promise<{state: 'allowed'|'denied'|'unknown', detail: string}>}
+ */
+function probeLocalNetwork() {
+  return new Promise((resolve) => {
+    let target = null;
+    try {
+      const nets = require('os').networkInterfaces();
+      for (const name of Object.keys(nets)) {
+        for (const a of nets[name] || []) {
+          if (a.internal || a.family !== 'IPv4') continue;
+          const p = a.address.split('.').map(Number);
+          const lan = p[0] === 10 || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 192 && p[1] === 168);
+          if (!lan) continue;
+          target = `${p[0]}.${p[1]}.${p[2]}.${p[3] === 1 ? 254 : 1}`;
+          break;
+        }
+        if (target) break;
+      }
+    } catch (_) { /* ignore */ }
+    if (!target) { resolve({ state: 'unknown', detail: '没有局域网地址' }); return; }
+    const t0 = Date.now();
+    const sock = require('net').connect({ host: target, port: 80 });
+    const done = (state, detail) => { sock.destroy(); clearTimeout(timer); resolve({ state, detail: `${detail}，${Date.now() - t0}ms` }); };
+    const timer = setTimeout(() => done('allowed', '超时（未被拦截）'), 3000);
+    sock.on('connect', () => done('allowed', '已连通'));
+    sock.on('error', (e) => {
+      if (e.code === 'EHOSTUNREACH' && Date.now() - t0 < 300) done('denied', e.code);
+      else done(e.code === 'EHOSTUNREACH' ? 'unknown' : 'allowed', e.code || 'error');
+    });
+  });
+}
+
+/** 本机网卡摘要（只记网段，不记完整地址），排查「局域网连不上」用：en0=192.168.1.* utun4=198.18.0.*(代理) */
+function networkSummary() {
+  try {
+    const out = [];
+    const nets = require('os').networkInterfaces();
+    for (const name of Object.keys(nets)) {
+      for (const a of nets[name] || []) {
+        if (a.internal || a.family !== 'IPv4') continue;
+        const p = a.address.split('.');
+        const proxy = p[0] === '198' && (p[1] === '18' || p[1] === '19') ? '(代理)' : '';
+        out.push(`${name}=${p.slice(0, 3).join('.')}.*${proxy}`);
+      }
+    }
+    return out.join(' ') || '无';
+  } catch (_) {
+    return '?';
+  }
 }
 
 let store = null;
@@ -556,7 +620,21 @@ function registerIpc() {
   });
 
   handle('clip:read', ['viewer', 'host'], () => {
+    // 读剪贴板是同步调用，会卡住整个主进程（信令、认证、其它会话都停）。
+    // Windows 远程桌面开着剪贴板重定向时，剪贴板内容由 rdpclip 延迟提供，远程桌面客户端不响应时一次读取能卡几十秒；
+    // 读得慢就暂停同步一段时间，避免每秒卡一次。
+    const now = Date.now();
+    if (now < clipPauseUntil) return '';
     const t = clipboard.readText();
+    const cost = Date.now() - now;
+    if (cost > CLIP_SLOW_MS) {
+      clipSlowCount++;
+      const pause = Math.min(CLIP_PAUSE_MAX, CLIP_PAUSE_BASE * clipSlowCount);
+      clipPauseUntil = Date.now() + pause;
+      log(`[clipboard] 读取剪贴板用了 ${cost}ms（可能是远程桌面剪贴板重定向卡住），暂停剪贴板同步 ${Math.round(pause / 1000)}s`);
+    } else if (clipSlowCount && cost < 100) {
+      clipSlowCount = 0;
+    }
     return t.length > MAX_CLIP ? '' : t;
   });
 
@@ -615,7 +693,10 @@ function registerIpc() {
   handle('host:getSession', ['host'], (r) => sm.hostGetSession(r.sess));
 
   handle('host:getDisplays', ['host'], async () => {
+    const t0 = Date.now();
     const list = await getDisplays();
+    const cost = Date.now() - t0;
+    if (cost > 1500) log(`[displays] 枚举显示器用了 ${cost}ms`);
     return list.map((d) => ({
       id: d.id,
       name: d.name,
@@ -745,6 +826,18 @@ app.whenReady().then(() => {
     log: (...a) => log('[store]', ...a),
   });
   log('userData:', app.getPath('userData'), isFakeScreen() ? '(FAKE_SCREEN)' : '');
+  log('版本', app.getVersion(), process.platform, process.arch, app.isPackaged ? '安装版' : '开发版', '网卡', networkSummary());
+  if (IS_MAC) {
+    setTimeout(() => {
+      probeLocalNetwork().then((r) => {
+        if (r.state === 'denied') {
+          log(`[网络] 本地网络权限：被 macOS 拦截（${r.detail}），局域网内只能走中转。请在「系统设置 › 隐私与安全性 › 本地网络」里打开 PP远程`);
+        } else {
+          log(`[网络] 本地网络权限：${r.state === 'allowed' ? '正常' : '未知'}（${r.detail}）`);
+        }
+      });
+    }, 2000);
+  }
 
   signaling = new Signaling({
     getUrl: effectiveServerUrl,

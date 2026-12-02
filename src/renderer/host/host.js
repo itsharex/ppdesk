@@ -37,7 +37,10 @@
     abr: null,               // 弱网自适应码率状态 {ceiling, bitrate, goodSince}
     abrPrev: null,           // 上次采样 {packetsSent, packetsLost}
     abrBusy: false,
-    timers: { connect: null, disconnect: null, ping: null, clip: null, abr: null },
+    timers: { connect: null, disconnect: null, ping: null, clip: null, abr: null, iceLog: null },
+    t0: Date.now(),          // 会话开始时间（日志里的关键时间点都相对它）
+    iceKey: '',              // 上次记日志的选中候选对
+    firstFrameLogged: false,
     switching: Promise.resolve(),
     hostPlatform: R.detectPlatform()
   };
@@ -57,6 +60,9 @@
       logEl.scrollTop = logEl.scrollHeight;
     }
   }
+
+  /** 距会话开始的毫秒数，日志里标关键时间点用 */
+  function since() { return '+' + (Date.now() - state.t0) + 'ms'; }
 
   // ---------------------------------------------------------------- 抓屏
 
@@ -602,23 +608,63 @@
     state.file = file;
   }
 
+  /** 读一次 getStats，记选中的候选对（类型/协议/地址类型）；选中对变化或首帧编码出来时也记 */
+  async function logIce(tag, force) {
+    var pc = state.pc;
+    if (!pc) return null;
+    var report;
+    try { report = await pc.getStats(); } catch (e) { return null; }
+    var sum = R.summarizeIce(report);
+    var key = R.selectedKey(sum);
+    if (force || (key && key !== state.iceKey)) {
+      state.iceKey = key || state.iceKey;
+      log('[ICE]', tag, since(), R.formatIceSummary(sum));
+    }
+    if (!state.firstFrameLogged) {
+      report.forEach(function (s) {
+        if (!state.firstFrameLogged && s.type === 'outbound-rtp' && (s.kind === 'video' || s.mediaType === 'video') && s.framesEncoded > 0) {
+          state.firstFrameLogged = true;
+          log('首帧已编码', since(), (s.frameWidth || 0) + '×' + (s.frameHeight || 0), s.encoderImplementation || '');
+        }
+      });
+    }
+    return sum;
+  }
+
+  /** 连上后 1s 记一次 ICE 摘要，之后每 5s 检查选中的候选对是否变化（网络切换、ICE 重启） */
+  function startIceLog() {
+    if (state.timers.iceLog) return;
+    var n = 0;
+    function tick() {
+      n++;
+      logIce(n === 1 ? '已连接' : '候选对变化', n === 1).finally(function () {
+        if (state.closing || !state.pc) return;
+        state.timers.iceLog = setTimeout(tick, state.firstFrameLogged ? 5000 : 1000);
+      });
+    }
+    state.timers.iceLog = setTimeout(tick, 1000);
+  }
+
   function onConnectionState() {
     var pc = state.pc;
     if (!pc) return;
     var s = pc.connectionState;
     log('connectionState', s);
     if (s === 'connected') {
+      if (!state.connected) log('连接建立', since());
       state.connected = true;
       clearTimeout(state.timers.connect);
       clearTimeout(state.timers.disconnect);
       state.timers.disconnect = null;
+      startIceLog();
     } else if (s === 'disconnected') {
       clearTimeout(state.timers.disconnect);
       state.timers.disconnect = setTimeout(function () {
         if (state.pc && state.pc.connectionState !== 'connected') close('network-lost');
       }, DISCONNECT_GRACE);
     } else if (s === 'failed') {
-      close(state.connected ? 'network-lost' : 'ice-failed');
+      var why = state.connected ? 'network-lost' : 'ice-failed';
+      logIce('连接失败', true).finally(function () { close(why); });
     } else if (s === 'closed') {
       close('peer-closed');
     }
@@ -632,7 +678,7 @@
           if (!state.pc || state.pc.signalingState !== 'have-local-offer') return;
           await state.pc.setRemoteDescription(R.toDescription('answer', data.sdp));
           await state.iceQueue.flush();
-          log('已设置 answer');
+          log('已设置 answer', since());
           break;
         case 'ice':
           if (state.iceQueue && data.candidate) await state.iceQueue.add(data.candidate);
@@ -664,6 +710,7 @@
     log('会话', state.session.connId, '控制端', state.session.peerId, state.session.peerName || '');
 
     var displays = await ED.getDisplays();
+    log('枚举显示器', since(), Array.isArray(displays) ? displays.length + ' 个' : '失败');
     if (!Array.isArray(displays) || !displays.length) {
       // 没有可抓的屏幕：mac 未授权屏幕录制，或 Windows 远程桌面会话已断开/最小化
       log('没有可用的显示器');
@@ -685,15 +732,30 @@
     state.track = stream.getVideoTracks()[0];
     watchTrack(state.track);
     setPreview(stream);
+    log('抓屏已开始', since(), state.current.width + '×' + state.current.height);
 
     var pc = new RTCPeerConnection({ iceServers: Array.isArray(state.session.iceServers) ? state.session.iceServers : [] });
     state.pc = pc;
     state.iceQueue = R.createIceQueue(pc);
+    var gathered = [];
     pc.onicecandidate = function (e) {
-      if (e.candidate) ED.sendSignal({ kind: 'ice', candidate: e.candidate.toJSON() });
+      if (e.candidate) {
+        var d = R.describeCandidate(e.candidate);
+        if (d) gathered.push(d.type + '/' + d.protocol + ':' + d.kind);
+        ED.sendSignal({ kind: 'ice', candidate: e.candidate.toJSON() });
+      }
+    };
+    pc.onicegatheringstatechange = function () {
+      if (pc.iceGatheringState === 'complete') log('[ICE] 本地候选收集完成', since(), gathered.join(' ') || '无');
+    };
+    var iceErrors = 0;
+    pc.onicecandidateerror = function (e) {
+      // TURN/STUN 不可达时会报，只记服务器地址和错误码（最多 6 条），便于排查「中转连不上」
+      if (++iceErrors > 6) return;
+      log('[ICE] 候选收集出错', since(), (e && e.url) || '', (e && e.errorCode) || '', (e && e.errorText) || '');
     };
     pc.onconnectionstatechange = onConnectionState;
-    pc.oniceconnectionstatechange = function () { log('iceConnectionState', pc.iceConnectionState); };
+    pc.oniceconnectionstatechange = function () { log('iceConnectionState', pc.iceConnectionState, since()); };
 
     state.sender = pc.addTrack(state.track, stream);
     setupChannels(pc);
@@ -701,12 +763,13 @@
     var offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     ED.sendSignal({ kind: 'offer', sdp: pc.localDescription.sdp });
-    log('已发送 offer');
+    log('已发送 offer', since());
     // 编码器参数需要在 setLocalDescription 之后设置
     applyQuality(state.quality);
 
     state.timers.connect = setTimeout(function () {
-      if (!state.connected) close('ice-timeout');
+      if (state.connected) return;
+      logIce('连接超时', true).finally(function () { close('ice-timeout'); });
     }, CONNECT_TIMEOUT);
   }
 

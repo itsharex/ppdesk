@@ -81,6 +81,7 @@
         "NSScreenCaptureUsageDescription": "PP远程需要录制屏幕，才能把本机画面发送给正在协助你的伙伴。",
         "NSAppleEventsUsageDescription": "PP远程需要控制键盘和鼠标，伙伴才能远程操作本机。",
         "NSAccessibilityUsageDescription": "PP远程需要辅助功能权限，伙伴才能远程操作本机的键盘和鼠标。",
+        "NSLocalNetworkUsageDescription": "PP远程需要访问本地网络，和同一局域网里的电脑直接连接，画面更流畅、延迟更低；不允许时只能经服务器中转。",
         "LSUIElement": false
       }
     },

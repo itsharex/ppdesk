@@ -29,7 +29,9 @@ try {
   log('出现验证码框');
   await viewer.fill('#code-input', code);
   await viewer.click('#code-submit');
-  const deadline = Date.now() + 40000;
+  log('已提交验证码');
+  const tSubmit = Date.now();
+  const deadline = Date.now() + 60000;
   let got = null;
   while (Date.now() < deadline) {
     got = await viewer.evaluate(() => {
@@ -37,7 +39,7 @@ try {
       const ended = document.querySelector('.ended, #ended, [data-state="ended"]');
       return { w: v ? v.videoWidth : 0, h: v ? v.videoHeight : 0, title: document.title, text: (document.body.innerText || '').slice(0, 300) };
     });
-    if (got.w > 0) break;
+    if (got.w > 0) { log(`出画面，距提交验证码 ${((Date.now() - tSubmit) / 1000).toFixed(1)}s`); break; }
     await new Promise((r) => setTimeout(r, 1000));
   }
   log('结果', JSON.stringify(got));

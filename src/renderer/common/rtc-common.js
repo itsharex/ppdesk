@@ -208,23 +208,11 @@
       }
       var rtpType = direction === 'outbound' ? 'outbound-rtp' : 'inbound-rtp';
       var rtp = null;
-      var pair = null;
-      var pairsById = {};
-      var transport = null;
-      var candidates = {};
       report.forEach(function (s) {
         if (s.type === rtpType && (s.kind === 'video' || s.mediaType === 'video')) rtp = s;
-        else if (s.type === 'candidate-pair') pairsById[s.id] = s;
-        else if (s.type === 'transport') transport = s;
-        else if (s.type === 'local-candidate' || s.type === 'remote-candidate') candidates[s.id] = s;
       });
-      if (transport && transport.selectedCandidatePairId) pair = pairsById[transport.selectedCandidatePairId];
-      if (!pair) {
-        Object.keys(pairsById).forEach(function (k) {
-          var p = pairsById[k];
-          if (!pair && (p.selected || (p.nominated && p.state === 'succeeded'))) pair = p;
-        });
-      }
+      var ice = summarizeIce(report);
+      var pair = ice.pair;
       var now = performance.now();
       var bytes = rtp ? (direction === 'outbound' ? rtp.bytesSent : rtp.bytesReceived) || 0 : 0;
       var frames = rtp ? (direction === 'outbound' ? rtp.framesEncoded : rtp.framesDecoded) || 0 : 0;
@@ -236,10 +224,12 @@
         rtt: pair && typeof pair.currentRoundTripTime === 'number' ? Math.round(pair.currentRoundTripTime * 1000) : null,
         relay: false,
         path: null,
+        ice: ice,
+        frames: frames,
         packetsLost: rtp ? rtp.packetsLost || 0 : 0
       };
       if (pair) {
-        sample.path = classifyPath(candidates[pair.localCandidateId], candidates[pair.remoteCandidateId]);
+        sample.path = ice.path;
         sample.relay = !!(sample.path && sample.path.relay);
       }
       if (prev) {
@@ -303,6 +293,218 @@
     if (!path.relay) return '直连';
     if (path.protocol) return '中转 ' + path.protocol.toUpperCase();
     return path.via === 'remote' ? '中转（对方）' : '中转';
+  }
+
+  // ---------------------------------------------------------------- ICE 排障信息
+  // 日志里只记地址的「类型」和掩码后的网段（192.168.1.*），不记完整 IP。
+
+  function ipv4(addr) {
+    var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(addr || ''));
+    if (!m) return null;
+    var p = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    return p.every(function (x) { return x <= 255; }) ? p : null;
+  }
+
+  /**
+   * 地址类型：lan（私网）/ cgnat（100.64/10，运营商级 NAT 或 Tailscale 一类）/ proxy（198.18/15，
+   * Clash 等代理软件 TUN 网卡常用）/ loopback / linklocal / mdns（*.local，浏览器隐藏的本机地址）/
+   * public / ipv6-lan / ipv6 / unknown
+   */
+  function addrKind(addr) {
+    var a = String(addr || '').toLowerCase();
+    if (!a) return 'unknown';
+    if (/\.local\.?$/.test(a)) return 'mdns';
+    var p = ipv4(a);
+    if (p) {
+      if (p[0] === 10 || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 192 && p[1] === 168)) return 'lan';
+      if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return 'cgnat';
+      if (p[0] === 198 && (p[1] === 18 || p[1] === 19)) return 'proxy';
+      if (p[0] === 127) return 'loopback';
+      if (p[0] === 169 && p[1] === 254) return 'linklocal';
+      return 'public';
+    }
+    if (a.indexOf(':') >= 0) {
+      if (a === '::1') return 'loopback';
+      if (/^fe[89ab]/.test(a)) return 'linklocal';
+      if (/^f[cd]/.test(a)) return 'ipv6-lan';
+      return 'ipv6';
+    }
+    return 'unknown';
+  }
+
+  /** 192.168.1.23 → 192.168.1.*；IPv6 只留前两段；mDNS 名 → *.local */
+  function maskAddr(addr) {
+    var a = String(addr || '');
+    if (!a) return '';
+    if (/\.local\.?$/i.test(a)) return '*.local';
+    var p = ipv4(a);
+    if (p) return p[0] + '.' + p[1] + '.' + p[2] + '.*';
+    if (a.indexOf(':') >= 0) return a.split(':').slice(0, 2).join(':') + ':*';
+    return '?';
+  }
+
+  function candInfo(c) {
+    if (!c) return null;
+    var addr = c.address || c.ip || '';
+    return {
+      type: c.candidateType || '?',
+      protocol: String(c.protocol || '').toLowerCase() || null,
+      relayProtocol: c.relayProtocol ? String(c.relayProtocol).toLowerCase() : null,
+      kind: addrKind(addr),
+      net: maskAddr(addr),
+      networkType: c.networkType || null,
+      _subnet: (function () { var p = ipv4(addr); return p ? p[0] + '.' + p[1] + '.' + p[2] : null; })(),
+      _addr: addr
+    };
+  }
+
+  /** 解析 candidate 字符串（a=candidate:... typ host ...）→ {type, protocol, kind, net} */
+  function describeCandidate(cand) {
+    var s = cand && typeof cand === 'object' ? cand.candidate : cand;
+    var parts = String(s || '').replace(/^a=/, '').split(/\s+/);
+    if (parts.length < 8) return null;
+    var typIdx = parts.indexOf('typ');
+    var info = {
+      type: typIdx >= 0 ? parts[typIdx + 1] : '?',
+      protocol: String(parts[2] || '').toLowerCase(),
+      kind: addrKind(parts[4]),
+      net: maskAddr(parts[4])
+    };
+    var tcpIdx = parts.indexOf('tcptype');
+    if (tcpIdx >= 0) info.tcptype = parts[tcpIdx + 1];
+    return info;
+  }
+
+  function candText(c) {
+    if (!c) return '?';
+    var s = c.type + '/' + (c.relayProtocol ? c.relayProtocol : c.protocol || '?');
+    return s + '(' + c.kind + (c.net && c.net !== '?' ? ' ' + c.net : '') + ')';
+  }
+
+  /**
+   * 从 getStats 报告里整理 ICE 状态：选中的候选对、双方候选的类型统计、候选对状态统计，
+   * 以及「双方明明在同一局域网却走了中转」的判断。
+   * 返回 {pair, path, selected:{local, remote, rtt, state}|null, local:[], remote:[], pairs:{state:n}, lan:{...}, lanHint}
+   */
+  function summarizeIce(report) {
+    var pairsById = {};
+    var transport = null;
+    var cands = {};
+    var locals = [];
+    var remotes = [];
+    report.forEach(function (s) {
+      if (s.type === 'candidate-pair') pairsById[s.id] = s;
+      else if (s.type === 'transport') transport = transport || s;
+      else if (s.type === 'local-candidate' || s.type === 'remote-candidate') {
+        cands[s.id] = s;
+        (s.type === 'local-candidate' ? locals : remotes).push(candInfo(s));
+      }
+    });
+    var pair = null;
+    if (transport && transport.selectedCandidatePairId) pair = pairsById[transport.selectedCandidatePairId] || null;
+    if (!pair) {
+      Object.keys(pairsById).forEach(function (k) {
+        var p = pairsById[k];
+        if (!pair && (p.selected || (p.nominated && p.state === 'succeeded'))) pair = p;
+      });
+    }
+    var pairs = {};
+    Object.keys(pairsById).forEach(function (k) {
+      var st = pairsById[k].state || '?';
+      pairs[st] = (pairs[st] || 0) + 1;
+    });
+    var out = { pair: pair, path: null, selected: null, local: locals, remote: remotes, pairs: pairs, lan: null, lanHint: null };
+    if (pair) {
+      var lc = cands[pair.localCandidateId];
+      var rc = cands[pair.remoteCandidateId];
+      out.path = classifyPath(lc, rc);
+      out.selected = {
+        local: candInfo(lc),
+        remote: candInfo(rc),
+        rtt: typeof pair.currentRoundTripTime === 'number' ? Math.round(pair.currentRoundTripTime * 1000) : null,
+        state: pair.state || null
+      };
+    }
+    out.lan = lanInfo(locals, remotes);
+    if (out.path && out.path.relay && (out.lan.sameSubnet || out.lan.sameNat)) {
+      out.lanHint = '局域网直连失败';
+      out.path.lanHint = out.lanHint;
+    }
+    if (out.path) out.path.proxy = out.lan.proxy;
+    return out;
+  }
+
+  /**
+   * 双方是否像在同一局域网：本地与对方的 host 候选在同一 /24 私网网段（sameSubnet），
+   * 或双方 STUN 探到的公网出口地址相同（sameNat，host 地址被 mDNS 隐藏时靠它判断）。
+   * proxy：本机有 198.18/15 的 host 候选（代理软件的 TUN 虚拟网卡）。
+   */
+  function lanInfo(locals, remotes) {
+    var info = { sameSubnet: false, sameNat: false, proxy: false };
+    var localNets = {};
+    var localPub = {};
+    locals.forEach(function (c) {
+      if (c.type === 'host' && c.kind === 'lan' && c._subnet) localNets[c._subnet] = 1;
+      if (c.type === 'host' && c.kind === 'proxy') info.proxy = true;
+      if ((c.type === 'srflx' || c.type === 'prflx') && c.kind === 'public' && c._addr) localPub[c._addr] = 1;
+    });
+    remotes.forEach(function (c) {
+      if (c.type === 'host' && c.kind === 'lan' && c._subnet && localNets[c._subnet]) info.sameSubnet = true;
+      if (c.type === 'srflx' && c.kind === 'public' && c._addr && localPub[c._addr]) info.sameNat = true;
+    });
+    return info;
+  }
+
+  function countTypes(list) {
+    var m = {};
+    list.forEach(function (c) {
+      var k = c.type + '/' + (c.relayProtocol || c.protocol || '?') + (c.kind && c.kind !== 'unknown' ? ':' + c.kind : '');
+      m[k] = (m[k] || 0) + 1;
+    });
+    return Object.keys(m).map(function (k) { return k + (m[k] > 1 ? '×' + m[k] : ''); }).join(' ') || '无';
+  }
+
+  /** 一行日志：选中候选对 + 双方候选统计 + 候选对状态 */
+  function formatIceSummary(sum) {
+    if (!sum) return '无 ICE 统计';
+    var parts = [];
+    if (sum.selected) {
+      parts.push('选中 ' + pathText(sum.path) + '：本地 ' + candText(sum.selected.local) + ' ⇄ 对方 ' + candText(sum.selected.remote) +
+        (sum.selected.rtt != null ? ' RTT ' + sum.selected.rtt + 'ms' : ''));
+    } else {
+      parts.push('尚无选中的候选对');
+    }
+    parts.push('本地候选 ' + countTypes(sum.local));
+    parts.push('对方候选 ' + countTypes(sum.remote));
+    parts.push('候选对 ' + (Object.keys(sum.pairs).map(function (k) { return k + '×' + sum.pairs[k]; }).join(' ') || '无'));
+    if (sum.lan) {
+      var flags = [];
+      if (sum.lan.sameSubnet) flags.push('同一网段');
+      else if (sum.lan.sameNat) flags.push('同一公网出口');
+      if (sum.lan.proxy) flags.push('本机有代理 TUN 网卡');
+      if (flags.length) parts.push(flags.join('，'));
+    }
+    if (sum.lanHint) parts.push('⚠ ' + sum.lanHint);
+    return parts.join('；');
+  }
+
+  /** 选中候选对的指纹（变化时重新记日志） */
+  function selectedKey(sum) {
+    if (!sum || !sum.selected) return '';
+    return candText(sum.selected.local) + '|' + candText(sum.selected.remote);
+  }
+
+  /**
+   * 「局域网直连失败、改走中转」的可读原因。platform 为本机系统（'mac'/'win'/...）。
+   */
+  function lanHintDetail(path, platform) {
+    if (!path || !path.lanHint) return '';
+    var reasons = [];
+    if (platform === 'mac') reasons.push('本机的 PP远程 没有「本地网络」权限（系统设置 › 隐私与安全性 › 本地网络，打开 PP远程 后重新连接）');
+    reasons.push(path.proxy ? '本机开着代理软件的 TUN/增强模式（如 Clash），局域网流量被它接管' : '代理软件（如 Clash 的 TUN/增强模式）接管了局域网流量');
+    reasons.push('对方电脑的防火墙拦截了 PP远程');
+    return '双方在同一局域网，但直连失败，已改走中转服务器（延迟更高、画质受限）。可能原因：\n' +
+      reasons.map(function (r, i) { return (i + 1) + '. ' + r; }).join('\n');
   }
 
   // ---------------------------------------------------------------- 弱网自适应码率
@@ -445,6 +647,14 @@
     return { x: x, y: y, inside: x >= 0 && x <= 1 && y >= 0 && y <= 1 };
   }
 
+  /** 一句话版本（弹出提示用，单行） */
+  function lanHintShort(path, platform) {
+    if (!path || !path.lanHint) return '';
+    return '双方在同一局域网，但直连失败，已改走中转（延迟更高）。' + (platform === 'mac' ?
+      '请在「系统设置 › 隐私与安全性 › 本地网络」里打开 PP远程，或关闭代理软件的 TUN 模式后重新连接' :
+      '可能是代理软件（TUN 模式）或防火墙拦截了局域网连接');
+  }
+
   var api = Object.freeze({
     mapToVideo: mapToVideo,
     CHUNK_SIZE: CHUNK_SIZE,
@@ -467,6 +677,14 @@
     createStatsSampler: createStatsSampler,
     classifyPath: classifyPath,
     pathText: pathText,
+    addrKind: addrKind,
+    maskAddr: maskAddr,
+    describeCandidate: describeCandidate,
+    summarizeIce: summarizeIce,
+    formatIceSummary: formatIceSummary,
+    selectedKey: selectedKey,
+    lanHintDetail: lanHintDetail,
+    lanHintShort: lanHintShort,
     ABR: ABR,
     computeLossRate: computeLossRate,
     createAbrState: createAbrState,

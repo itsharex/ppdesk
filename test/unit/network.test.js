@@ -116,3 +116,87 @@ test('TURN 临时凭证过半时续期；静态凭证不续期；默认不带 Go
   assert.equal(iceRefreshDelay(86400), 43200 * 1000);
   assert.equal(iceRefreshDelay(60), 60 * 1000, '最短 60 秒');
 });
+
+test('地址类型与掩码：日志只记网段，不记完整 IP', () => {
+  assert.equal(R.addrKind('192.168.1.23'), 'lan');
+  assert.equal(R.addrKind('10.0.0.8'), 'lan');
+  assert.equal(R.addrKind('172.20.48.1'), 'lan');
+  assert.equal(R.addrKind('172.32.0.1'), 'public');
+  assert.equal(R.addrKind('198.18.0.1'), 'proxy');
+  assert.equal(R.addrKind('100.100.1.2'), 'cgnat');
+  assert.equal(R.addrKind('abcd-1234.local'), 'mdns');
+  assert.equal(R.addrKind('8.8.8.8'), 'public');
+  assert.equal(R.addrKind('fdfe:dcba:9876::1'), 'ipv6-lan');
+  assert.equal(R.addrKind('2408:8207::1'), 'ipv6');
+  assert.equal(R.addrKind(''), 'unknown');
+  assert.equal(R.maskAddr('192.168.1.23'), '192.168.1.*');
+  assert.equal(R.maskAddr('abcd.local'), '*.local');
+  assert.equal(R.maskAddr('2408:8207:1855::1'), '2408:8207:*');
+  const d = R.describeCandidate({ candidate: 'candidate:1 1 udp 2122194687 192.168.1.246 54561 typ host generation 0' });
+  assert.deepEqual(d, { type: 'host', protocol: 'udp', kind: 'lan', net: '192.168.1.*' });
+  assert.equal(R.describeCandidate('garbage'), null);
+});
+
+function fakeReport(list) {
+  return { forEach: (fn) => list.forEach(fn) };
+}
+
+test('ICE 摘要：同一网段却走了中转 → 给出「局域网直连失败」', () => {
+  const report = fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p1' },
+    { type: 'candidate-pair', id: 'p1', localCandidateId: 'l3', remoteCandidateId: 'r2', state: 'succeeded', currentRoundTripTime: 0.354 },
+    { type: 'candidate-pair', id: 'p2', localCandidateId: 'l1', remoteCandidateId: 'r1', state: 'failed' },
+    { type: 'local-candidate', id: 'l1', candidateType: 'host', protocol: 'udp', address: '192.168.1.246' },
+    { type: 'local-candidate', id: 'l2', candidateType: 'host', protocol: 'udp', address: '198.18.0.1' },
+    { type: 'local-candidate', id: 'l3', candidateType: 'relay', protocol: 'udp', relayProtocol: 'udp', address: '47.1.2.3' },
+    { type: 'remote-candidate', id: 'r1', candidateType: 'host', protocol: 'udp', address: '192.168.1.188' },
+    { type: 'remote-candidate', id: 'r2', candidateType: 'relay', protocol: 'udp', address: '47.1.2.3' }
+  ]);
+  const sum = R.summarizeIce(report);
+  assert.equal(sum.path.relay, true);
+  assert.equal(R.pathText(sum.path), '中转 UDP');
+  assert.equal(sum.selected.rtt, 354);
+  assert.equal(sum.lan.sameSubnet, true);
+  assert.equal(sum.lan.proxy, true);
+  assert.equal(sum.lanHint, '局域网直连失败');
+  assert.equal(sum.path.lanHint, '局域网直连失败');
+  assert.deepEqual(sum.pairs, { succeeded: 1, failed: 1 });
+  const line = R.formatIceSummary(sum);
+  assert.match(line, /选中 中转 UDP：本地 relay\/udp\(public 47\.1\.2\.\*\)/);
+  assert.match(line, /同一网段/);
+  assert.match(line, /本机有代理 TUN 网卡/);
+  assert.doesNotMatch(line, /192\.168\.1\.246|192\.168\.1\.188/, '不记完整局域网地址');
+  assert.match(R.lanHintShort(sum.path, 'mac'), /本地网络/);
+  assert.match(R.lanHintDetail(sum.path, 'win'), /防火墙/);
+  assert.doesNotMatch(R.lanHintDetail(sum.path, 'win'), /本地网络」权限/);
+});
+
+test('ICE 摘要：直连或不在同一局域网时不提示；公网出口相同也算同一局域网', () => {
+  const direct = R.summarizeIce(fakeReport([
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded', nominated: true },
+    { type: 'local-candidate', id: 'l', candidateType: 'host', protocol: 'udp', address: '192.168.1.246' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'host', protocol: 'udp', address: '192.168.1.188' }
+  ]));
+  assert.equal(direct.path.relay, false);
+  assert.equal(direct.lanHint, null);
+  const far = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded' },
+    { type: 'local-candidate', id: 'l', candidateType: 'relay', relayProtocol: 'tls', address: '47.1.2.3' },
+    { type: 'local-candidate', id: 'h', candidateType: 'host', address: '192.168.1.5' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'host', address: '10.0.0.9' }
+  ]));
+  assert.equal(far.path.relay, true);
+  assert.equal(far.lanHint, null);
+  const nat = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded' },
+    { type: 'local-candidate', id: 'l', candidateType: 'relay', relayProtocol: 'udp', address: '47.1.2.3' },
+    { type: 'local-candidate', id: 's', candidateType: 'srflx', address: '58.1.2.3' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'srflx', address: '58.1.2.3' }
+  ]));
+  assert.equal(nat.lan.sameNat, true);
+  assert.equal(nat.lanHint, '局域网直连失败');
+  assert.equal(R.summarizeIce(fakeReport([])).selected, null);
+  assert.match(R.formatIceSummary(R.summarizeIce(fakeReport([]))), /尚无选中的候选对/);
+});

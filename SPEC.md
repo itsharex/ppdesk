@@ -252,4 +252,9 @@ window.ppdesk = { onSessions(cb), getSessions(): Promise<[...]>, disconnect(conn
 - 剪贴板：viewer 获得焦点时读本地剪贴板，与上次不同则发 `clip`；收到 host 的 clip 写入本地剪贴板。
 - 统计栏连接类型：取 selected candidate-pair，本地候选 host/srflx/prflx 显示「直连」（绿色），本地 relay 显示「中转 UDP/TCP/TLS」（`relayProtocol`，黄色），本地非 relay 但对端 relay 显示「中转（对方）」；悬停显示双方候选类型和 RTT。host 发来 `abr` 且 auto 时显示「自动降码率」。
 - 连接失败（ICE failed 15s）给出提示「无法建立点对点连接，可能需要配置 TURN 服务器」。
+- 同一局域网却走了中转（双方 host 候选在同一 /24 私网网段，或 STUN 探到的公网出口相同，而选中的是 relay）：连接类型后面加「· 局域网直连失败」，弹一次提示说明可能原因（mac：本机没有「本地网络」权限；代理软件 TUN 模式；对方防火墙），悬停显示完整原因。
+- 连接排障日志（写进 `logs/ppdesk.log`，只记候选类型、协议、地址类型和掩码网段如 `192.168.1.*`，不记完整 IP）：viewer/host 记收到 offer、answer、候选收集完成、candidate 出错、connectionState、选中的候选对（及其变化）、首帧编码/解码的相对时间；主进程启动时记网卡网段，mac 上探测一次「本地网络」权限（向本网段 .1 发 TCP 连接，几毫秒内 EHOSTUNREACH 视为被系统拦截）。
+- 主进程关闭 WebRTC 的 mDNS 地址隐藏（`--disable-features=WebRtcHideLocalIpsWithMdns`），候选里直接是局域网地址，不依赖组播解析 `xxx.local`。
+- mac 安装包 Info.plist 带 `NSLocalNetworkUsageDescription`；Windows 安装包（`build/installer.nsh`）给 PP远程.exe 加防火墙入站放行规则（无管理员权限时静默失败），卸载时删除；安装/卸载前 `taskkill /F /T` 结束正在运行的 PP远程。
+- 主进程读剪贴板是同步调用：单次超过 1s（Windows 远程桌面剪贴板重定向卡住时会卡几十秒）就暂停剪贴板同步 30s 起、逐次加长，避免整个主进程（信令、认证）每秒被卡一次。
 - 断开后显示原因与「重新连接」按钮。
