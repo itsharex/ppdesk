@@ -107,3 +107,17 @@ node deploy/check.mjs wss://ppdesk.example.com
 
 - 信令：见根目录 README「部署信令服务器」，设置 `TURN_HOST=域名`、`TURN_SECRET=…`、`TRUST_PROXY=1`，前面放 Nginx/Caddy 反代 wss。
 - coturn：`apt install coturn`，把 `coturn/turnserver.conf.template` 里的 `__XXX__` 占位符手工替换后存为 `/etc/turnserver.conf`，`cert`/`pkey` 指向你的证书，`systemctl restart coturn`。
+
+## 已有 Caddy（80/443 被占用）的服务器
+
+服务器上已经跑着别的 Caddy 时，不要再起一个 Caddy，改用 `docker-compose.external-caddy.yml`，只跑信令（`127.0.0.1:7788`）和 coturn：
+
+1. `.env` 里额外填 `CADDY_DATA_VOLUME=<已有 Caddy 的数据卷名>`（`docker volume ls` 查），coturn 从里面读证书；
+2. 在已有的 Caddyfile 里加一段并 `caddy reload`：
+   ```
+   desk.example.com {
+       reverse_proxy 127.0.0.1:7788
+   }
+   ```
+3. `docker compose -f docker-compose.external-caddy.yml --env-file .env up -d --build`；
+4. 证书申请下来后 `docker restart ppdesk-coturn-1`，让 coturn 带上 TLS（5349）。

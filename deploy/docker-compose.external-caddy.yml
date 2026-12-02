@@ -1,0 +1,57 @@
+# PP远程 PPDesk：服务器上已经有 Caddy（占用 80/443）时用这个文件，只跑信令 + coturn。
+# 在已有的 Caddyfile 里加一段（见 deploy/README.md「已有 Caddy」一节）：
+#   desk.example.com {
+#     reverse_proxy 127.0.0.1:7788
+#   }
+# coturn 复用已有 Caddy 的证书目录：CADDY_DATA_VOLUME 填那个 Caddy 的数据卷名（docker volume ls 查看）。
+# 用法：docker compose -f docker-compose.external-caddy.yml --env-file .env up -d --build
+
+name: ppdesk
+
+services:
+  signal:
+    build: ../server
+    image: ppdesk-server:local
+    restart: always
+    network_mode: host          # 只监听 127.0.0.1:7788，由宿主机上的 Caddy 反代成 wss
+    environment:
+      PORT: "7788"
+      HOST: "127.0.0.1"
+      DATA_FILE: /data/devices.json
+      TRUST_PROXY: "1"
+      TURN_HOST: ${DOMAIN:?请在 .env 里设置 DOMAIN}
+      TURN_PORT: ${TURN_PORT:-3478}
+      TURNS_PORT: ${TURNS_PORT:-5349}
+      TURN_SECRET: ${TURN_SECRET:?请在 .env 里设置 TURN_SECRET（openssl rand -hex 32）}
+      TURN_TTL: ${TURN_TTL:-86400}
+    volumes:
+      - signal-data:/data
+
+  coturn:
+    image: coturn/coturn:4.6
+    restart: always
+    network_mode: host
+    user: "0:0"
+    entrypoint: ["/bin/sh", "/etc/coturn/run.sh"]
+    environment:
+      DOMAIN: ${DOMAIN}
+      TURN_SECRET: ${TURN_SECRET}
+      TURN_PORT: ${TURN_PORT:-3478}
+      TURNS_PORT: ${TURNS_PORT:-5349}
+      EXTERNAL_IP: ${EXTERNAL_IP:-}
+      MIN_PORT: ${MIN_PORT:-49160}
+      MAX_PORT: ${MAX_PORT:-49999}
+      MAX_BPS: ${MAX_BPS:-3000000}
+      BPS_CAPACITY: ${BPS_CAPACITY:-0}
+      USER_QUOTA: ${USER_QUOTA:-12}
+      TOTAL_QUOTA: ${TOTAL_QUOTA:-300}
+    volumes:
+      - ./coturn/turnserver.conf.template:/etc/coturn/turnserver.conf.template:ro
+      - ./coturn/run.sh:/etc/coturn/run.sh:ro
+      - caddy-data:/caddy-data:ro
+
+volumes:
+  signal-data:
+  caddy-data:
+    external: true
+    name: ${CADDY_DATA_VOLUME:?请在 .env 里设置 CADDY_DATA_VOLUME（已有 Caddy 的数据卷名）}
