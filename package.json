@@ -1,7 +1,7 @@
 {
   "name": "ppdesk",
   "productName": "PP远程",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "PP远程（PPDesk）：跨平台（macOS / Windows）远程桌面协助工具。https://github.com/prompt2app/ppdesk",
   "main": "src/main/main.js",
   "license": "AGPL-3.0-only",
