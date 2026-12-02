@@ -246,6 +246,18 @@ async function main() {
   assert(vsize.w === 1280 && vsize.h === 720, '假屏幕应为 1280x720');
   // 等画面真的在动（假屏幕带时间戳动画）
   await sleep(1200);
+  // 统计栏显示连接类型：同机两个实例走 host 候选，应为「直连」
+  const pathText = await waitFor(
+    () => viewer.evaluate(() => {
+      const t = (document.getElementById('tb-stats').innerText || '').trim();
+      return t.includes('直连') ? t : null;
+    }),
+    '统计栏显示「直连」',
+    10000
+  );
+  assert(!pathText.includes('中转'), '本机直连不应显示中转：' + pathText);
+  assert(await viewer.evaluate(() => document.getElementById('st-abr').hidden), '正常网络不应显示「自动降码率」');
+  log('统计栏：' + pathText.replace(/\s+/g, ' '));
   await shot(viewer, '04-viewer-streaming');
   const hostWins = windowsOf(A, 'host');
   assert(hostWins.length === 1, 'A 应有 1 个 host 窗口');

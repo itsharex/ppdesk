@@ -1,0 +1,71 @@
+# PP远程 PPDesk 服务端一键部署：信令(signal) + 自动 HTTPS 反代(caddy, wss) + TURN 中转(coturn)
+# 用法：cp .env.example .env && 编辑 .env && docker compose up -d
+# 详见 deploy/README.md
+
+name: ppdesk
+
+services:
+  signal:
+    build: ../server
+    image: ppdesk-server:local
+    restart: always
+    environment:
+      PORT: "7788"
+      HOST: "0.0.0.0"            # 只在 compose 内部网络监听，没有映射到宿主机，公网只能经 caddy 访问
+      DATA_FILE: /data/devices.json
+      TRUST_PROXY: "1"           # 在 caddy 后面，按 X-Forwarded-For 取真实 IP 限流
+      TURN_HOST: ${DOMAIN:?请在 .env 里设置 DOMAIN}
+      TURN_PORT: ${TURN_PORT:-3478}
+      TURNS_PORT: ${TURNS_PORT:-5349}
+      TURN_SECRET: ${TURN_SECRET:?请在 .env 里设置 TURN_SECRET（openssl rand -hex 32）}
+      TURN_TTL: ${TURN_TTL:-86400}
+    volumes:
+      - signal-data:/data
+
+  caddy:
+    image: caddy:2-alpine
+    restart: always
+    depends_on:
+      - signal
+    environment:
+      DOMAIN: ${DOMAIN}
+      WSS_PORT: ${WSS_PORT:-443}
+    ports:
+      - "80:80"                                  # ACME HTTP-01 验证 + 跳转 https
+      - "${WSS_PORT:-443}:${WSS_PORT:-443}"      # wss:// 信令
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+  coturn:
+    image: coturn/coturn:4.6
+    restart: always
+    # TURN 要用大段 UDP 中转端口，用宿主机网络最省事、性能最好（不经 docker-proxy）
+    network_mode: host
+    # 需要读取 caddy 申请的证书私钥（root 0600），所以以 root 启动
+    user: "0:0"
+    depends_on:
+      - caddy
+    entrypoint: ["/bin/sh", "/etc/coturn/run.sh"]
+    environment:
+      DOMAIN: ${DOMAIN}
+      TURN_SECRET: ${TURN_SECRET}
+      TURN_PORT: ${TURN_PORT:-3478}
+      TURNS_PORT: ${TURNS_PORT:-5349}
+      EXTERNAL_IP: ${EXTERNAL_IP:-}
+      MIN_PORT: ${MIN_PORT:-49160}
+      MAX_PORT: ${MAX_PORT:-49999}
+      MAX_BPS: ${MAX_BPS:-3000000}
+      BPS_CAPACITY: ${BPS_CAPACITY:-0}
+      USER_QUOTA: ${USER_QUOTA:-12}
+      TOTAL_QUOTA: ${TOTAL_QUOTA:-300}
+    volumes:
+      - ./coturn/turnserver.conf.template:/etc/coturn/turnserver.conf.template:ro
+      - ./coturn/run.sh:/etc/coturn/run.sh:ro
+      - caddy-data:/caddy-data:ro
+
+volumes:
+  signal-data:
+  caddy-data:
+  caddy-config:

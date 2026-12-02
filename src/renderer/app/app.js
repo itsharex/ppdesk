@@ -75,6 +75,7 @@
       platform,
       online: false,
       serverUrl: 'ws://127.0.0.1:7788',
+      serverSecure: false,
       allowRemote: qs.get('allow') === '1',
       verifyMode: 'temp',
       tempCode: 'LR7BWUPQ',
@@ -429,7 +430,10 @@
     $('#nav-local-name').textContent = state.deviceName || '本机';
     const dot = $('#foot-dot');
     dot.className = 'status-dot' + (state.online ? ' on' : '');
-    $('#foot-status').textContent = state.online ? '已连接服务器' : '正在连接服务器…';
+    const foot = $('#foot-status');
+    const enc = state.serverSecure ? ' · 已加密' : state.serverInsecure ? ' · 未加密' : '';
+    foot.textContent = (state.online ? '已连接服务器' : '正在连接服务器…') + enc;
+    foot.title = state.serverSecure ? '信令经 wss://（TLS）加密传输' : state.serverInsecure ? 'ws:// 是明文连接，建议服务器配置 TLS 后改用 wss://' : '';
     $('#foot-version').textContent = state.version ? 'v' + state.version : '';
   }
 
@@ -686,6 +690,7 @@
       '<li class="info-row"><span class="info-key">信令服务器</span><span class="info-val">' +
       (s.online ? '<span class="tag ok"><span class="status-dot on"></span>已连接</span>' : '<span class="tag warn"><span class="status-dot"></span>连接中…</span>') +
       '<span class="sub" title="' + esc(s.serverUrl) + '">' + esc(s.serverUrl || '') + '</span>' +
+      (s.serverSecure ? '<span class="tag ok" title="信令经 wss://（TLS）加密传输">已加密</span>' : '') +
       (s.serverInsecure ? '<span class="tag warn" title="ws:// 是明文连接，建议服务器配置 TLS 后改用 wss://">未加密</span>' : '') +
       (s.serverUrlLocked ? '<span class="sub">（由环境变量 PPDESK_SERVER 锁定）</span>' : '') + '</span></li>' +
       '<li class="info-row"><span class="info-key">允许远程协助</span><span class="info-val"><span class="switch"><input type="checkbox" id="local-allow"' + (s.allowRemote ? ' checked' : '') + '><span class="slider"></span></span>' +
@@ -983,7 +988,7 @@
     let quality = s.defaultQuality || 'balanced';
     const body = el('<div>' +
       '<div class="form-row"><label>设备名称</label><input class="input" id="st-name" maxlength="40"><div class="form-help">伙伴连接你时看到的名字</div></div>' +
-      '<div class="form-row"><label>信令服务器地址</label><input class="input" id="st-server" spellcheck="false" placeholder="ws://127.0.0.1:7788"><div class="form-help">以 ws:// 或 wss:// 开头。若设置了环境变量 PPDESK_SERVER，则以环境变量为准</div></div>' +
+      '<div class="form-row"><label>信令服务器地址</label><input class="input" id="st-server" spellcheck="false" placeholder="wss://ppdesk.example.com"><div class="form-help">支持 wss://（TLS 加密，公网服务器推荐，如 wss://ppdesk.example.com）和 ws://（明文，仅建议本机或局域网）。若设置了环境变量 PPDESK_SERVER，则以环境变量为准</div></div>' +
       '<div class="form-row"><span class="form-label">默认画质</span><div class="segmented" id="st-quality">' +
       ['smooth', 'balanced', 'hd'].map((q) => '<button type="button" data-q="' + q + '">' + QUALITY_LABEL[q] + '</button>').join('') + '</div></div>' +
       '<div class="form-row form-inline"><div><span class="form-label">开机自动启动</span><div class="form-help" style="margin-top:0">登录系统后在后台运行，随时可被协助</div></div>' +

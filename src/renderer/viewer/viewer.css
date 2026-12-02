@@ -227,6 +227,10 @@ body.fullscreen #btn-fullscreen .ic-enter { display: none; }
 .tb-stats .bad { color: #ff6961; }
 .tb-stats .path { min-width: 0; color: #8e8e93; }
 .tb-stats .path:empty { display: none; }
+.tb-stats .path.direct { color: #30d158; }
+.tb-stats .path.relay { color: #ffd60a; }
+.tb-stats .abr { min-width: 0; color: #ff9f0a; }
+.tb-stats .abr[hidden] { display: none; }
 
 .menu {
   display: none;

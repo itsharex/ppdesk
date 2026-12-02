@@ -235,12 +235,12 @@
         height: rtp ? rtp.frameHeight || 0 : 0,
         rtt: pair && typeof pair.currentRoundTripTime === 'number' ? Math.round(pair.currentRoundTripTime * 1000) : null,
         relay: false,
+        path: null,
         packetsLost: rtp ? rtp.packetsLost || 0 : 0
       };
       if (pair) {
-        var lc = candidates[pair.localCandidateId];
-        var rc = candidates[pair.remoteCandidateId];
-        sample.relay = !!((lc && lc.candidateType === 'relay') || (rc && rc.candidateType === 'relay'));
+        sample.path = classifyPath(candidates[pair.localCandidateId], candidates[pair.remoteCandidateId]);
+        sample.relay = !!(sample.path && sample.path.relay);
       }
       if (prev) {
         var dt = (now - prev.time) / 1000;
@@ -270,6 +270,104 @@
         prev = null;
       }
     };
+  }
+
+  /**
+   * 根据选中 candidate-pair 的本地/远端候选判断连接类型。
+   * 本地 host/srflx/prflx 为「直连」，本地 relay 为「中转」（relayProtocol 为到 TURN 的协议 udp/tcp/tls）；
+   * 本地不是 relay 但对端是 relay 时也是经 TURN 中转（对端那一段的协议本端看不到）。
+   * 返回 {relay, label, localType, remoteType, protocol, via:'local'|'remote'|null}，无候选信息返回 null。
+   */
+  function classifyPath(local, remote) {
+    if (!local && !remote) return null;
+    var lt = (local && local.candidateType) || null;
+    var rt = (remote && remote.candidateType) || null;
+    var via = lt === 'relay' ? 'local' : rt === 'relay' ? 'remote' : null;
+    var protocol = null;
+    if (via === 'local') {
+      protocol = String(local.relayProtocol || local.protocol || '').toLowerCase() || null;
+    }
+    return {
+      relay: !!via,
+      label: via ? '中转' : '直连',
+      localType: lt,
+      remoteType: rt,
+      protocol: protocol,
+      via: via
+    };
+  }
+
+  /** 连接类型的展示文字：'直连' / '中转 TLS' / '中转（对方）' */
+  function pathText(path) {
+    if (!path) return '';
+    if (!path.relay) return '直连';
+    if (path.protocol) return '中转 ' + path.protocol.toUpperCase();
+    return path.via === 'remote' ? '中转（对方）' : '中转';
+  }
+
+  // ---------------------------------------------------------------- 弱网自适应码率
+
+  var ABR = {
+    INTERVAL: 2000,          // host 每 2s 采样一次
+    LOSS_HIGH: 0.05,         // 丢包 > 5% 降码率
+    LOSS_LOW: 0.01,          // 丢包 < 1% 持续一段时间后回升
+    DOWN_FACTOR: 0.7,        // 每次降 30%
+    RECOVER_AFTER: 10000,    // 好网络持续 10s 才开始回升
+    UP_STEP: 0.1,            // 每次回升档位上限的 10%
+    MIN_BITRATE: 300000,     // 下限 300 Kbps（且不低于档位上限的 10%）
+    MIN_PACKETS: 20          // 采样周期内发出的包太少时不判断
+  };
+
+  /**
+   * 两次 outbound-rtp / remote-inbound-rtp 采样之间的丢包率（0..1）。
+   * prev/cur: {packetsSent, packetsLost}（packetsLost 来自 remote-inbound-rtp 的累计值）
+   * 包太少或数据异常时返回 null（不据此调整）。
+   */
+  function computeLossRate(prev, cur, minPackets) {
+    if (!prev || !cur) return null;
+    var sent = Number(cur.packetsSent) - Number(prev.packetsSent);
+    var lost = Number(cur.packetsLost) - Number(prev.packetsLost);
+    if (!isFinite(sent) || !isFinite(lost)) return null;
+    if (sent < (minPackets == null ? ABR.MIN_PACKETS : minPackets)) return null;
+    if (lost < 0) lost = 0;
+    return Math.min(1, lost / sent);
+  }
+
+  function abrFloor(ceiling) {
+    return Math.min(ceiling, Math.max(ABR.MIN_BITRATE, Math.round(ceiling * 0.1)));
+  }
+
+  /** 新的自适应码率状态：从档位上限开始 */
+  function createAbrState(ceiling) {
+    return { ceiling: ceiling, bitrate: ceiling, goodSince: null };
+  }
+
+  /**
+   * 纯函数：根据一次采样更新自适应码率。
+   * state: {ceiling, bitrate, goodSince}；sample: {loss: 0..1|null, rtt?: ms}；now: ms
+   * 规则：丢包 > 5% 立即降 30%（不低于下限）；丢包 < 1% 持续 10s 后每次采样回升档位上限的 10%，直到上限；
+   *       介于两者之间保持不变并重新计时。loss 为 null（样本不足）时不改变。
+   * 返回 {state: 新状态, changed: 码率是否变化, action: 'down'|'up'|'hold'}
+   */
+  function abrStep(state, sample, now) {
+    var next = { ceiling: state.ceiling, bitrate: state.bitrate, goodSince: state.goodSince };
+    var loss = sample ? sample.loss : null;
+    if (loss == null || !isFinite(loss)) return { state: next, changed: false, action: 'hold' };
+    if (loss > ABR.LOSS_HIGH) {
+      next.bitrate = Math.max(abrFloor(next.ceiling), Math.round(next.bitrate * ABR.DOWN_FACTOR));
+      next.goodSince = null;
+      return { state: next, changed: next.bitrate !== state.bitrate, action: next.bitrate !== state.bitrate ? 'down' : 'hold' };
+    }
+    if (loss < ABR.LOSS_LOW) {
+      if (next.goodSince == null) next.goodSince = now;
+      if (next.bitrate < next.ceiling && now - next.goodSince >= ABR.RECOVER_AFTER) {
+        next.bitrate = Math.min(next.ceiling, Math.round(next.bitrate + next.ceiling * ABR.UP_STEP));
+        return { state: next, changed: true, action: 'up' };
+      }
+      return { state: next, changed: false, action: 'hold' };
+    }
+    next.goodSince = null;
+    return { state: next, changed: false, action: 'hold' };
   }
 
   function formatBitrate(bps) {
@@ -367,6 +465,12 @@
     waitBufferedLow: waitBufferedLow,
     sendFile: sendFile,
     createStatsSampler: createStatsSampler,
+    classifyPath: classifyPath,
+    pathText: pathText,
+    ABR: ABR,
+    computeLossRate: computeLossRate,
+    createAbrState: createAbrState,
+    abrStep: abrStep,
     formatBitrate: formatBitrate,
     formatBytes: formatBytes,
     formatDuration: formatDuration,

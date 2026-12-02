@@ -35,6 +35,7 @@ ppdesk/
   src/renderer/overlay/     # 【远控会话 agent】被控端悬浮条：overlay.html overlay.css overlay.js
   src/renderer/common/      # 【远控会话 agent】rtc-common.js（两端共享的 DataChannel 消息编解码、ICE 处理、文件分片），以 <script> 引入，挂到 window.EDRtc
   src/renderer/assets/      # 【主界面 agent】图标 SVG
+  deploy/                   # 服务端部署：docker-compose.yml（signal + caddy wss + coturn）、coturn 配置模板、.env.example、check.mjs 自检
   build/                    # 【集成 agent】icon、entitlements.mac.plist
   test/                     # 【集成 agent】e2e
 ```
@@ -55,7 +56,9 @@ ppdesk/
 
 `PPDESK_FAKE_SCREEN`、`PPDESK_FAKE_INPUT`、`PPDESK_AUTO_ACCEPT`、`PPDESK_SHOW_HOST`、`PPDESK_DOWNLOAD_DIR` 只在开发构建（`app.isPackaged === false`）生效，正式安装包里忽略。`PPDESK_SERVER` 生效时界面会标明「由环境变量锁定」。
 
-服务端：`PORT`（默认 7788）、`HOST`（默认 0.0.0.0）、`DATA_FILE`（默认 `./data/devices.json`）、`TRUST_PROXY=1`（只在直连方是回环/私网地址时读 `X-Forwarded-For` 的**最后一个**地址）、`NEW_ID_PER_IP_PER_HOUR`（默认 20）、`MAX_CONN_PER_IP`（默认 200）、`MAX_CONNECTIONS`（默认 20000）、`DEVICE_TTL_DAYS`（默认 180，超过这么久没上线的设备记录被清理）、`ICE_SERVERS`（JSON 数组，默认 `[{"urls":"stun:stun.l.google.com:19302"},{"urls":"stun:stun.qq.com:3478"}]`）、`TURN_URL`/`TURN_USER`/`TURN_PASS`（可选，追加到 iceServers）。
+服务端：`PORT`（默认 7788）、`HOST`（默认 0.0.0.0）、`DATA_FILE`（默认 `./data/devices.json`）、`TRUST_PROXY=1`（只在直连方是回环/私网地址时读 `X-Forwarded-For` 的**最后一个**地址）、`NEW_ID_PER_IP_PER_HOUR`（默认 20）、`MAX_CONN_PER_IP`（默认 200）、`MAX_CONNECTIONS`（默认 20000）、`DEVICE_TTL_DAYS`（默认 180，超过这么久没上线的设备记录被清理）、`ICE_SERVERS`（JSON 数组，**默认空**；不再默认 Google STUN，中国大陆不可达）。TURN：
+- 地址：`TURN_HOST=域名` 自动生成 `turn:H:3478?transport=udp`、`turn:H:3478?transport=tcp`、`turns:H:443?transport=tcp`（`TURN_PORT` 默认 3478，`TURNS_PORT` 默认 443，设 0 不生成 turns:）；或 `TURN_URL`（逗号分隔，原样使用，优先于 TURN_HOST）。配置了 TURN 时自动在 iceServers 里加同主机同端口的 `stun:` 地址（已存在则不重复）。
+- 凭证：`TURN_SECRET`（coturn `use-auth-secret` / `static-auth-secret`，TURN REST API）时按设备签发临时凭证：`username = 过期时间戳(秒):deviceId`、`credential = base64(HMAC-SHA1(secret, username))`，有效期 `TURN_TTL` 秒（默认 86400，最小 600）；否则 `TURN_USER`/`TURN_PASS` 静态凭证原样下发（兼容旧配置）。两者都设时以 TURN_SECRET 为准并打印警告。
 
 ## 4. 信令协议（WebSocket，JSON 文本帧，单条 ≤ 64KB）
 
@@ -70,11 +73,13 @@ ppdesk/
 | `presence` | `ids: string[]`(≤200) | 查询在线状态 |
 | `rename` | `name` | 修改设备名 |
 | `ping` | — | 应用层心跳，回 `pong` |
+| `ice-refresh` | — | 续期 TURN 临时凭证，回 `ice-servers`；每连接每分钟最多 1 次（超出回 `error`） |
 
 ### 服务器 → 客户端
 | type | 字段 |
 |---|---|
-| `registered` | `deviceId`, `deviceKey`, `iceServers` |
+| `registered` | `deviceId`, `deviceKey`, `iceServers`, `iceTtl?`（TURN_SECRET 临时凭证的有效秒数；静态凭证时不带） |
+| `ice-servers` | `iceServers`, `iceTtl?`（对 `ice-refresh` 的回复，内容同 registered） |
 | `incoming` | `connId`, `from`(控制端 ID), `fromName`, `fromPlatform` |
 | `connect-error` | `connId`, `reason`: `'offline'\|'self'\|'rate-limited'\|'invalid'\|'too-many-sessions'` |
 | `signal` / `bye` | 如上 |
@@ -82,6 +87,8 @@ ppdesk/
 | `kicked` | — |
 | `pong` | — |
 | `error` | `message` |
+
+客户端保存最近一次下发的 iceServers，会话发起时（viewer/host `getSession`）取当前值；带 `iceTtl` 时在有效期过半时发 `ice-refresh` 续期（最短 60s 后），重连重新 register 也会拿到新凭证。
 
 任一端 WebSocket 断开 → 服务器对其**未建立**的会话立即给另一端发 `bye`（reason `'peer-offline'`）；**已建立**的会话（WebRTC 点对点，不依赖信令）保留 30 秒宽限期，期间同一 ID 重新注册就继续，否则再发 `bye`。被踢（kicked）时立即发。服务器 30s 一次 ws ping，60s 无响应断开。客户端信令断开时只结束未建立的会话，进行中的远控保留；离线期间没发出去的 `bye` 在重新注册后补发。
 
@@ -122,9 +129,13 @@ host 创建两个通道：
 | H→C | `{t:'displays', list:[{id,name,width,height,primary}], current}` 连接建立后和切换后发送 |
 | H→C | `{t:'clip', text}` 被控端剪贴板变化（host 每 1s 轮询主进程，变化才发）。DataChannel 单条消息上限是 SCTP maxMessageSize（Chromium 256KB），剪贴板按 JSON 序列化后的 UTF-8 字节限制在 200KB，超出不同步并 toast 提示；发送成功后才记为已同步 |
 | H→C | `{t:'toast', msg}` |
+| H→C | `{t:'abr', auto, bitrate, ceiling, loss, rtt}` 弱网自适应码率状态变化时发送：`auto` 为 bitrate < ceiling（档位上限），viewer 统计栏显示「自动降码率」，悬停显示丢包率/RTT |
 | 双向 | `{t:'ping', ts}` / `{t:'pong', ts}` 测延迟，2s 一次 |
 
 `file` 通道：`{t:'file-start', id, name, size}` → 若干 ArrayBuffer → `{t:'file-end', id}`；接收方把分片攒到约 1MB 再写盘，待写入超过 8MB 时回 `{t:'file-pause'}`，降到 2MB 以下回 `{t:'file-resume'}`，发送方据此暂停/继续；接收方存到「下载」目录（重名自动加 (1)），完成后回 `{t:'file-done', id, path}`（在 ctrl 通道回也可以，统一走 file 通道的 JSON 文本消息）。控制端可把文件拖进 viewer 窗口或点工具栏「发送文件」发给被控端。本期只做 控制端 → 被控端。
+
+### 弱网自适应码率（host）
+host 每 2s 读 `getStats` 的视频 `outbound-rtp.packetsSent` 与 `remote-inbound-rtp.packetsLost / roundTripTime`，按两次采样差值算丢包率（发包 < 20 个不判断），在用户所选画质档位的 `maxBitrate` 之下调整编码器 `maxBitrate`：丢包 > 5% 立即降 30%（下限 max(300 Kbps, 档位 10%)）；丢包 < 1% 持续 10s 后每 2s 回升档位上限的 10%，直到上限；1%~5% 保持并重新计时。用户切换画质档位时从新档位上限重新开始；切换显示器保留当前自适应码率。纯逻辑在 `rtc-common.js`（`computeLossRate` / `createAbrState` / `abrStep`），有单元测试。
 
 ## 6. 主进程 ⇄ 渲染进程 API（preload 暴露 `window.ppdesk`，严格按此实现与调用）
 
@@ -156,6 +167,8 @@ AppState = {
   refreshAfterSession: boolean, requireConfirm: boolean, launchAtLogin: boolean, defaultQuality,
   activeSessions: [{connId, role:'host'|'controller', peerId, peerName, startedAt}],
   version: string,
+  serverInsecure: boolean,   // ws:// 连非本机/局域网地址（显示「未加密」）
+  serverSecure: boolean,     // wss://（显示「已加密」）
 }
 Device = { id, name, platform, remark, favorite: boolean, lastConnectedAt: number, online: boolean|null }
 ```
@@ -227,14 +240,16 @@ window.ppdesk = { onSessions(cb), getSessions(): Promise<[...]>, disconnect(conn
 - 「全部设备」页：历史设备卡片网格（平台图标、备注/名称、ID、在线圆点、上次连接时间、收藏星标、更多菜单：改备注/删除）、搜索框。
 - 「收藏设备」页：同上只显示收藏。
 - 「本机」页：本机信息（名称可编辑、ID、系统、版本、服务器状态、权限状态 + 去授权按钮）。
-- 设置弹窗：设备名、信令服务器地址、默认画质、开机启动、关于。
+- 设置弹窗：设备名、信令服务器地址（占位 `wss://ppdesk.example.com`，提示支持 wss:// 加密与 ws:// 明文）、默认画质、开机启动、关于。
+- 服务器加密状态：左下角状态「已连接服务器 · 已加密」（wss://）/「· 未加密」（ws:// 连公网地址）；「本机」页信令服务器一行同样显示「已加密」或「未加密」标签。
 - 配色：主色蓝 `#1f6fff`，正文 `#1d1d1f`，次要 `#86868b`，卡片 `#fafafa` + 1px `#e5e5ea` 边框 + 12px 圆角；字体 `-apple-system, "PingFang SC", "Microsoft YaHei", sans-serif`。所有图标为内联 SVG。
 
 ## 9. viewer 窗口
 - 默认 1280x800，黑底，视频 `object-fit: contain` 居中；坐标换算要考虑 letterbox 黑边（只在视频画面区域内的事件才发送）。
-- 顶部居中可收起的悬浮工具栏：显示器切换、画质（流畅/均衡/高清）、适应窗口/原始大小、全屏、发送 Ctrl+Alt+Del / Win/Cmd 键 等快捷键菜单、剪贴板同步开关（默认开）、发送文件、延迟/码率/分辨率/帧率统计（getStats 每秒）、断开。
+- 顶部居中可收起的悬浮工具栏：显示器切换、画质（流畅/均衡/高清）、适应窗口/原始大小、全屏、发送 Ctrl+Alt+Del / Win/Cmd 键 等快捷键菜单、剪贴板同步开关（默认开）、发送文件、延迟/码率/分辨率/帧率/连接类型统计（getStats 每秒）、断开。
 - 键盘：viewer 获得焦点时捕获所有 keydown/keyup 并 preventDefault（Cmd+Q/Cmd+W 等本地快捷键在 viewer 里也转发）。失焦发 `release-all`。控制端是 mac 时 CapsLock 的每次事件都按「按一下」（kd+ku）发送。远控进行中关闭窗口（标题栏关闭按钮、Windows 的 Alt+F4）会先弹确认框；Win 键、Alt+Tab 会作用在本机，请用快捷键菜单发送。
 - 鼠标移动节流到每帧一次（requestAnimationFrame）；远程画面阶段右键阻止上下文菜单（验证码输入框可右键粘贴）；滚轮转发。
 - 剪贴板：viewer 获得焦点时读本地剪贴板，与上次不同则发 `clip`；收到 host 的 clip 写入本地剪贴板。
+- 统计栏连接类型：取 selected candidate-pair，本地候选 host/srflx/prflx 显示「直连」（绿色），本地 relay 显示「中转 UDP/TCP/TLS」（`relayProtocol`，黄色），本地非 relay 但对端 relay 显示「中转（对方）」；悬停显示双方候选类型和 RTT。host 发来 `abr` 且 auto 时显示「自动降码率」。
 - 连接失败（ICE failed 15s）给出提示「无法建立点对点连接，可能需要配置 TURN 服务器」。
 - 断开后显示原因与「重新连接」按钮。

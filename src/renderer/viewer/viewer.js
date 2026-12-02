@@ -192,6 +192,8 @@
     clearAllTimers();
     releaseAll();
     if (st.sampler) { st.sampler.stop(); st.sampler = null; }
+    renderPath(null);
+    onAbr({ auto: false });
     cancelAnimationFrame(st.rafId);
     st.rafId = 0;
     failPendingTransfers('连接已断开');
@@ -457,6 +459,7 @@
         case 'displays': onDisplays(msg); break;
         case 'clip': onRemoteClip(msg.text); break;
         case 'toast': if (msg.msg) toast(String(msg.msg), 4000); break;
+        case 'abr': if (typeof msg.bitrate === 'number' && typeof msg.ceiling === 'number') onAbr(msg); break;
         case 'ping': sendCtrl({ t: 'pong', ts: msg.ts }); break;
         case 'pong':
           if (typeof msg.ts === 'number') { st.rttApp = Math.max(0, Date.now() - msg.ts); renderRtt(); }
@@ -566,7 +569,33 @@
     $('st-bitrate').textContent = R.formatBitrate(s.bitrate);
     $('st-res').textContent = s.width && s.height ? s.width + '×' + s.height : '--';
     $('st-fps').textContent = (s.fps || 0) + ' fps';
-    $('st-path').textContent = s.relay ? '中继' : 'P2P';
+    renderPath(s.path, s.rtt);
+  }
+
+  /** 连接类型：直连（本地 host/srflx/prflx）或 中转（relay，附到 TURN 的协议 udp/tcp/tls） */
+  function renderPath(path, rtt) {
+    var el = $('st-path');
+    if (!path) { el.textContent = ''; el.className = 'path'; el.removeAttribute('title'); return; }
+    el.textContent = R.pathText(path);
+    el.className = 'path ' + (path.relay ? 'relay' : 'direct');
+    var tip = path.relay ?
+      '经 TURN 服务器中转' + (path.protocol ? '（' + path.protocol.toUpperCase() + '）' : path.via === 'remote' ? '（对方经中转）' : '') :
+      '点对点直连';
+    tip += '\n本地候选：' + (path.localType || '?') + '，对方候选：' + (path.remoteType || '?');
+    if (rtt != null) tip += '\nRTT：' + rtt + ' ms';
+    el.title = tip;
+  }
+
+  /** host 的弱网自适应码率状态：{auto, bitrate, ceiling, loss, rtt} */
+  function onAbr(msg) {
+    var el = $('st-abr');
+    if (!msg.auto) { el.hidden = true; el.removeAttribute('title'); return; }
+    el.hidden = false;
+    var tip = '网络不佳，被控端已自动把码率上限降到 ' + R.formatBitrate(msg.bitrate) + '（当前画质上限 ' + R.formatBitrate(msg.ceiling) + '）';
+    if (typeof msg.loss === 'number') tip += '\n丢包率：' + (msg.loss * 100).toFixed(1) + '%';
+    if (typeof msg.rtt === 'number') tip += '\nRTT：' + msg.rtt + ' ms';
+    tip += '\n网络恢复后会自动回升';
+    el.title = tip;
   }
 
   // ================================================================ 坐标换算与鼠标

@@ -87,6 +87,7 @@ function buildState() {
     serverUrl: effectiveServerUrl(),
     serverUrlLocked: !!process.env.PPDESK_SERVER,
     serverInsecure: isInsecureServer(effectiveServerUrl()),
+    serverSecure: /^wss:\/\//i.test(effectiveServerUrl() || ''),
     serverError: signaling ? signaling.error : null,
     allowRemote: store.get('allowRemote'),
     verifyMode: store.get('verifyMode'),

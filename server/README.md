@@ -28,9 +28,13 @@ npm test             # node --test，测试在 8877 端口起真实服务器（�
 | `PORT` | `7788` | 监听端口（HTTP 与 WebSocket 共用） |
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `DATA_FILE` | `./data/devices.json` | 设备存档（只存 deviceKey 的 sha256；原子写：写 tmp 再 rename） |
-| `ICE_SERVERS` | `[{"urls":"stun:stun.l.google.com:19302"},{"urls":"stun:stun.qq.com:3478"}]` | JSON 数组，注册成功时下发给客户端；非法时回落默认值 |
-| `TURN_URL` / `TURN_USER` / `TURN_PASS` | 空 | 可选，追加一个 TURN 服务器到 iceServers；`TURN_URL` 可逗号分隔多个地址 |
-| `TRUST_PROXY` | 空 | 设为 `1` 时用 `X-Forwarded-For` 第一个地址作客户端 IP（放在 Nginx 等反代后面时用于按 IP 限流） |
+| `ICE_SERVERS` | `[]` | JSON 数组，注册成功时下发给客户端；非法时回落默认值（空）。不再默认 Google STUN（大陆不可达） |
+| `TURN_HOST` | 空 | TURN 域名，自动生成 `stun:H:3478`、`turn:H:3478?transport=udp`、`turn:H:3478?transport=tcp`、`turns:H:443?transport=tcp` |
+| `TURN_PORT` / `TURNS_PORT` | `3478` / `443` | 自动生成地址的端口；`TURNS_PORT=0` 不生成 `turns:` |
+| `TURN_URL` | 空 | 直接指定 TURN 地址（逗号分隔，优先于 TURN_HOST）；自动补同主机同端口的 `stun:` |
+| `TURN_SECRET` / `TURN_TTL` | 空 / `86400` | coturn `use-auth-secret` 方式：注册时为每台设备签发临时凭证（`username=过期时间戳:deviceId`，`credential=base64(HMAC-SHA1(secret, username))`），`registered` 带 `iceTtl`；客户端可发 `ice-refresh` 续期（每分钟 1 次） |
+| `TURN_USER` / `TURN_PASS` | 空 | 静态凭证（兼容旧配置；设了 TURN_SECRET 时忽略） |
+| `TRUST_PROXY` | 空 | 设为 `1` 时，若直连方是回环/内网地址（反代），用 `X-Forwarded-For` 最后一个地址作客户端 IP |
 
 ## 规则摘要
 
@@ -46,8 +50,8 @@ npm test             # node --test，测试在 8877 端口起真实服务器（�
 ```bash
 docker build -t ppdesk-server server/
 docker run -d --name ppdesk-server -p 7788:7788 -v ppdesk-data:/data \
-  -e TURN_URL=turn:turn.example.com:3478 -e TURN_USER=user -e TURN_PASS=pass \
+  -e TURN_HOST=turn.example.com -e TURN_SECRET=与coturn相同的密钥 \
   ppdesk-server
 ```
 
-公网部署建议放在 Nginx/Caddy 后面启用 `wss://`（需要转发 `Upgrade`/`Connection` 头），并设置 `TRUST_PROXY=1`。跨网络（对称 NAT）连接需要自建 TURN（如 coturn）。
+公网部署建议放在 Nginx/Caddy 后面启用 `wss://`（需要转发 `Upgrade`/`Connection` 头），并设置 `TRUST_PROXY=1`。跨网络（对称 NAT）连接需要自建 TURN（如 coturn）。一键部署信令 + Caddy + coturn 见仓库根目录 [deploy/](../deploy/README.md)。

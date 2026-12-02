@@ -16,7 +16,7 @@
 | 验证方式 | 仅临时验证码 / 仅固定密码 / 两者都可；临时验证码 8 位，可设为每次远控结束后自动刷新 |
 | 安全 | 同一次连接最多试 5 次；同一设备 10 分钟内错 10 次锁 10 分钟；不论来自哪个设备，10 分钟内累计错 20 次暂停接受连接 10 分钟；固定密码区分大小写；可开启「需要本机确认」（30 秒不处理自动拒绝）；关闭「允许他人远程协助」立即断开所有被控会话 |
 | 远程控制 | 鼠标（移动/按键/滚轮）、键盘（含 ⌘/Ctrl 跨平台互换）、Ctrl+Alt+Del、Win/Cmd 等快捷键菜单 |
-| 画面 | 多显示器切换、流畅/均衡/高清三档画质、适应窗口/原始大小、全屏，实时显示延迟、码率、分辨率、帧率、P2P/中继 |
+| 画面 | 多显示器切换、流畅/均衡/高清三档画质、适应窗口/原始大小、全屏，实时显示延迟、码率、分辨率、帧率、连接类型（直连 / 中转 UDP·TCP·TLS）；弱网时被控端自动降码率、网络恢复后回升 |
 | 剪贴板 | 双向文本同步（可关闭） |
 | 文件 | 拖进窗口或点「发送文件」，发到对方的「下载」目录，重名时自动加 (1) |
 | 被控端提示 | 屏幕顶部悬浮条显示谁在控制、时长，可随时断开 |
@@ -47,6 +47,7 @@ src/main/       主进程：main.js signaling.js store.js session-manager.js inp
 src/preload/    4 个 preload
 src/renderer/   app（主界面） viewer（控制端窗口） host（被控端隐藏窗口） overlay（悬浮条） common/rtc-common.js
 server/         信令服务器（独立 package）
+deploy/         一键部署：docker compose（信令 + Caddy 自动 HTTPS/wss + coturn）、自检脚本
 test/unit/      纯 Node 单元测试      test/e2e/  Playwright + Electron 端到端测试
 ```
 
@@ -85,15 +86,22 @@ PPDESK_USER_DATA=/tmp/ed-b npx electron .
 
 ## 部署信令服务器
 
-服务器只转发很小的 JSON 消息，1 核 512MB 的云服务器就够用。
+**推荐直接用 [deploy/](deploy/README.md)**：一条 `docker compose up -d` 起信令 + Caddy 自动 HTTPS（wss）+ coturn TURN 中转（UDP 3478 / TCP 3478 / TLS），附带端口清单和自检脚本。跨境场景（例如被控 Mac 在日本、控制端在中国大陆）把服务器放在香港或东京的 CN2 线路上，国内对国际 UDP 限速时客户端会自动回落 TCP/TLS 中转。
+
+信令服务器本身只转发很小的 JSON 消息，1 核 512MB 的云服务器就够用；走中转时画面流量经过 TURN，主要吃带宽。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `PORT` | `7788` | 监听端口 |
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `DATA_FILE` | `./data/devices.json` | 设备存档（只存设备密钥的 sha256） |
-| `ICE_SERVERS` | Google、腾讯的公共 STUN | JSON 数组，原样下发给客户端 |
-| `TURN_URL` / `TURN_USER` / `TURN_PASS` | 空 | 配了就追加一个 TURN 服务器 |
+| `ICE_SERVERS` | 空 | JSON 数组，原样下发给客户端。默认不带任何公共 STUN（Google STUN 在大陆不可达，只会拖慢连接） |
+| `TURN_HOST` | 空 | TURN 域名：自动下发 `stun:域名:3478`、`turn:域名:3478?transport=udp`、`turn:域名:3478?transport=tcp`、`turns:域名:443?transport=tcp` |
+| `TURN_PORT` / `TURNS_PORT` | `3478` / `443` | 上面自动生成地址用的端口；`TURNS_PORT=0` 不下发 `turns:` |
+| `TURN_URL` | 空 | 也可以直接写 TURN 地址（逗号分隔，优先于 `TURN_HOST`），同样会自动补同地址的 `stun:` |
+| `TURN_SECRET` | 空 | 推荐。与 coturn 的 `static-auth-secret` 相同，为每台设备签发临时凭证（`用户名=过期时间戳:设备ID`，`密码=base64(HMAC-SHA1(secret, 用户名))`） |
+| `TURN_TTL` | `86400` | 临时凭证有效期（秒）；客户端在过半时自动续期，重连时也会重新获取 |
+| `TURN_USER` / `TURN_PASS` | 空 | 旧的静态凭证方式，仍然兼容（设了 `TURN_SECRET` 时忽略） |
 | `TRUST_PROXY=1` | 关 | 在反向代理后面时取真实 IP 限流：只在直连方是本机/内网地址（即你的反代）时读 `X-Forwarded-For`，并取**最后一个**地址 |
 | `NEW_ID_PER_IP_PER_HOUR` | `20` | 每个 IP 每小时最多分配多少个新设备 ID |
 | `MAX_CONN_PER_IP` / `MAX_CONNECTIONS` | `200` / `20000` | 单 IP 并发连接数、总连接数上限 |
@@ -110,7 +118,7 @@ cd server
 docker build -t ppdesk-server .
 docker run -d --name ppdesk-server --restart=always \
   -p 7788:7788 -v ppdesk-data:/data \
-  -e TURN_URL=turn:your.domain:3478 -e TURN_USER=ppdesk -e TURN_PASS=强密码 \
+  -e TURN_HOST=your.domain -e TURN_SECRET=与coturn相同的密钥 \
   ppdesk-server
 ```
 
@@ -136,28 +144,20 @@ location / {
 }
 ```
 
-客户端在「菜单 → 设置 → 信令服务器地址」里填 `wss://你的域名`。用了反代时，把服务端的 `HOST` 设成 `127.0.0.1`（或用防火墙只允许反代访问 7788），不要让 7788 直接暴露在公网。
+客户端在「菜单 → 设置 → 信令服务器地址」里填 `wss://你的域名`（左下角和「本机」页会显示「已加密」）。用了反代时，把服务端的 `HOST` 设成 `127.0.0.1`（或用防火墙只允许反代访问 7788），不要让 7788 直接暴露在公网。
 
 客户端连非本机、非局域网的 `ws://` 地址时，「本机」页会标「未加密」。验证码本身不会因此泄露（SPAKE2），但设备名、在线状态等信令内容是明文，公网部署请用 `wss://`。
 
-### 配置 TURN（跨运营商、公司网络必备）
+### 配置 TURN（跨运营商、跨境、公司网络必备）
 
-两端都在对称 NAT 后面时，P2P 打洞会失败，控制端会提示「无法建立点对点连接，可能需要配置 TURN 服务器」。这时需要一台有公网 IP 的 TURN 中继：
+两端都在对称 NAT 后面、或跨境 UDP 被限速时，P2P 直连会失败或很卡，控制端会提示「无法建立点对点连接，可能需要配置 TURN 服务器」。这时需要一台有公网 IP 的 TURN 中转。完整步骤（含 coturn 配置模板、端口清单、证书、验证方法）见 [deploy/README.md](deploy/README.md)，要点：
 
-```bash
-apt install coturn
-# /etc/turnserver.conf
-listening-port=3478
-fingerprint
-lt-cred-mech
-user=ppdesk:强密码
-realm=your.domain
-external-ip=<公网IP>
-min-port=49152
-max-port=65535
-```
+- coturn 开 `use-auth-secret` + `static-auth-secret=<密钥>`，信令服务器设 `TURN_HOST=域名`、`TURN_SECRET=<同一个密钥>`
+- 同时开 UDP/TCP 3478 和 TLS（5349 或 443），UDP 不通时浏览器自动回落 TCP、TLS
+- coturn 用 `denied-peer-ip` 禁止中转到内网地址，并限制单会话码率和分配数，防止被滥用
+- 部署后运行 `node deploy/check.mjs wss://你的域名` 自检（会用临时凭证真实申请一次中转），或用 trickle-ice 页面看是否出现 relay 候选
 
-安全组放行 3478（TCP/UDP）和 49152-65535/UDP，然后给信令服务器设置 `TURN_URL=turn:your.domain:3478`、`TURN_USER`、`TURN_PASS`。走中继时工具栏会显示「中继」。
+走中转时控制端工具栏显示「中转 UDP」「中转 TCP」或「中转 TLS」，点对点时显示「直连」。
 
 ## macOS 权限
 
@@ -179,11 +179,11 @@ max-port=65535
 ## 测试
 
 ```bash
-npm test        # 单元测试（keymap、SPAKE2 认证与 DTLS 指纹绑定、临时码字符集、配置原子写、坐标换算、文件名清理）+ 服务端 43 条用例
+npm test        # 单元测试（keymap、SPAKE2 认证与 DTLS 指纹绑定、临时码字符集、配置原子写、坐标换算、文件名清理）、连接类型判断、弱网自适应码率 + 服务端 51 条用例（含 TURN 临时凭证）
 npm run e2e     # 端到端：信令服务器(8877) + 两个 Electron 实例完整走一遍
 ```
 
-e2e 的流程：A 打开允许远程协助 → B 输入 A 的 ID 连接 → 先输错验证码看到「还可以尝试 4 次」→ 输对码 → 等 `video.videoWidth > 0` → 在画面上移动、点击、双击、滚轮、按键，检查 A 的 `input-log.jsonl` 里坐标在 0..1、双击带连击次数 → 快捷键菜单发组合键 → 剪贴板双向同步 → 发文件到 A 的下载目录（含重名）→ 断开后 A 的临时码已刷新、B 的历史设备里有 A → A 关闭允许后再连显示「对方未开启远程协助」→ 重新允许后点「重新连接」（粘贴整段分享文字自动提取验证码）→ A 在悬浮条上断开 → 再连上后 A 关闭允许，进行中的会话立即结束 → 不能连接本机。全程收集所有窗口的 console error 和主进程 stderr，有报错就算失败。关键步骤截图保存在 `test/screenshots/e2e-*.png`。
+e2e 的流程：A 打开允许远程协助 → B 输入 A 的 ID 连接 → 先输错验证码看到「还可以尝试 4 次」→ 输对码 → 等 `video.videoWidth > 0`，统计栏显示「直连」→ 在画面上移动、点击、双击、滚轮、按键，检查 A 的 `input-log.jsonl` 里坐标在 0..1、双击带连击次数 → 快捷键菜单发组合键 → 剪贴板双向同步 → 发文件到 A 的下载目录（含重名）→ 断开后 A 的临时码已刷新、B 的历史设备里有 A → A 关闭允许后再连显示「对方未开启远程协助」→ 重新允许后点「重新连接」（粘贴整段分享文字自动提取验证码）→ A 在悬浮条上断开 → 再连上后 A 关闭允许，进行中的会话立即结束 → 不能连接本机。全程收集所有窗口的 console error 和主进程 stderr，有报错就算失败。关键步骤截图保存在 `test/screenshots/e2e-*.png`。
 
 e2e 会短暂弹出 Electron 窗口，被控端用 FAKE 模式，不需要真实权限，也不会改动系统剪贴板（测试里对剪贴板打了桩）。
 

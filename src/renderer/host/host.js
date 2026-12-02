@@ -34,7 +34,10 @@
     clipTooBig: null,
     clipBusy: false,
     fake: null,              // 假屏幕动画句柄
-    timers: { connect: null, disconnect: null, ping: null, clip: null },
+    abr: null,               // 弱网自适应码率状态 {ceiling, bitrate, goodSince}
+    abrPrev: null,           // 上次采样 {packetsSent, packetsLost}
+    abrBusy: false,
+    timers: { connect: null, disconnect: null, ping: null, clip: null, abr: null },
     switching: Promise.resolve(),
     hostPlatform: R.detectPlatform()
   };
@@ -143,10 +146,16 @@
 
   // ---------------------------------------------------------------- 画质
 
+  /** level 为用户选的画质档位；自适应码率在档位上限以下调整（切换显示器时保留当前自适应码率） */
   async function applyQuality(level) {
     if (!R.isQuality(level)) return;
     state.quality = level;
     var q = R.QUALITY[level];
+    var wasAuto = !!(state.abr && state.abr.bitrate < state.abr.ceiling);
+    if (!state.abr || state.abr.ceiling !== q.maxBitrate) {
+      state.abr = R.createAbrState(q.maxBitrate);
+      if (wasAuto) sendAbr(null);
+    }
     var track = state.track;
     if (track) {
       try { track.contentHint = level === 'smooth' ? 'motion' : 'detail'; } catch (e) { /* ignore */ }
@@ -160,7 +169,7 @@
     if (!params.encodings || !params.encodings.length) params.encodings = [{}];
     var w = trackWidth(track, state.current);
     var enc = params.encodings[0];
-    enc.maxBitrate = q.maxBitrate;
+    enc.maxBitrate = state.abr.bitrate;
     enc.maxFramerate = q.maxFramerate;
     enc.scaleResolutionDownBy = q.maxWidth && w > q.maxWidth ? w / q.maxWidth : 1;
     params.degradationPreference = level === 'smooth' ? 'maintain-framerate' : 'balanced';
@@ -180,7 +189,68 @@
         return;
       }
     }
-    log('画质', level, 'bitrate', q.maxBitrate, 'fps', q.maxFramerate, 'scale', enc.scaleResolutionDownBy.toFixed(2));
+    log('画质', level, 'bitrate', enc.maxBitrate, 'fps', q.maxFramerate, 'scale', enc.scaleResolutionDownBy.toFixed(2));
+  }
+
+  // ---------------------------------------------------------------- 弱网自适应码率
+
+  async function setMaxBitrate(bps) {
+    var sender = state.sender;
+    if (!sender) return;
+    var params = sender.getParameters();
+    if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+    params.encodings[0].maxBitrate = bps;
+    try {
+      await sender.setParameters(params);
+    } catch (e) {
+      log('调整码率失败', e);
+    }
+  }
+
+  /** 告诉控制端当前自适应码率状态（viewer 统计栏显示「自动降码率」） */
+  function sendAbr(info) {
+    var a = state.abr;
+    if (!a) return;
+    R.sendJson(state.ctrl, {
+      t: 'abr',
+      auto: a.bitrate < a.ceiling,
+      bitrate: a.bitrate,
+      ceiling: a.ceiling,
+      loss: info && info.loss != null ? Math.round(info.loss * 1000) / 1000 : null,
+      rtt: info && info.rtt != null ? info.rtt : null
+    });
+  }
+
+  /** 每 2s：读 outbound-rtp 与 remote-inbound-rtp 算丢包率和 RTT，按规则调整 maxBitrate */
+  async function abrTick() {
+    var pc = state.pc;
+    if (!pc || !state.sender || !state.abr || state.abrBusy || pc.connectionState !== 'connected') return;
+    state.abrBusy = true;
+    try {
+      var report = await pc.getStats();
+      var out = null;
+      var rin = null;
+      report.forEach(function (s) {
+        if (s.type === 'outbound-rtp' && (s.kind === 'video' || s.mediaType === 'video')) out = s;
+        else if (s.type === 'remote-inbound-rtp' && (s.kind === 'video' || s.mediaType === 'video')) rin = s;
+      });
+      if (!out || !rin) return;
+      var cur = { packetsSent: out.packetsSent || 0, packetsLost: rin.packetsLost || 0 };
+      var loss = R.computeLossRate(state.abrPrev, cur);
+      state.abrPrev = cur;
+      var rtt = typeof rin.roundTripTime === 'number' ? Math.round(rin.roundTripTime * 1000) : null;
+      var r = R.abrStep(state.abr, { loss: loss, rtt: rtt }, Date.now());
+      state.abr = r.state;
+      if (r.changed) {
+        await setMaxBitrate(state.abr.bitrate);
+        log('自适应码率', r.action, R.formatBitrate(state.abr.bitrate), '丢包', loss == null ? '-' : (loss * 100).toFixed(1) + '%', 'RTT', rtt);
+        sendAbr({ loss: loss, rtt: rtt });
+      }
+    } catch (e) {
+      /* getStats 失败忽略 */
+    } finally {
+      state.abrBusy = false;
+    }
   }
 
   // ---------------------------------------------------------------- 显示器
@@ -335,7 +405,11 @@
         switchDisplay(msg.id);
         break;
       case 'quality':
-        if (R.isQuality(msg.level)) applyQuality(msg.level);
+        if (R.isQuality(msg.level)) {
+          var wasAuto = !!(state.abr && state.abr.bitrate < state.abr.ceiling);
+          state.abr = null; // 用户重新选档：从新档位上限开始自适应
+          applyQuality(msg.level).then(function () { if (wasAuto) sendAbr(null); });
+        }
         break;
       default:
         break;
@@ -353,6 +427,7 @@
       R.sendJson(state.ctrl, { t: 'ping', ts: Date.now() });
     }, PING_INTERVAL);
     startClipboardPoll();
+    state.timers.abr = setInterval(abrTick, R.ABR.INTERVAL);
   }
 
   function startClipboardPoll() {

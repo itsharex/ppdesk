@@ -1,0 +1,9 @@
+# 自动申请 Let's Encrypt 证书，把 wss:// 反代到信令服务器
+{$DOMAIN}:{$WSS_PORT:443} {
+	# WebSocket 的 Upgrade 头 Caddy 会自动转发；X-Forwarded-For 默认只保留真实客户端 IP
+	reverse_proxy signal:7788
+	log {
+		output stdout
+		level WARN
+	}
+}

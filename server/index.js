@@ -9,6 +9,11 @@ async function main() {
   const { port } = await server.start();
   console.log(`[ppdesk-server] 信令服务器已启动 ws://${config.host}:${port}  健康检查 http://${config.host}:${port}/health`);
   console.log(`[ppdesk-server] 设备存档：${config.dataFile}；iceServers：${JSON.stringify(config.iceServers.map((s) => s.urls))}`);
+  if (config.turn) {
+    console.log(`[ppdesk-server] TURN 临时凭证（TURN_SECRET）：${JSON.stringify(config.turn.urls)}，有效期 ${config.turn.ttl} 秒`);
+  } else if (!config.iceServers.length) {
+    console.log('[ppdesk-server] 未配置 STUN/TURN：只能在同一局域网内直连，跨网络请设置 TURN_HOST + TURN_SECRET');
+  }
 
   let closing = false;
   const shutdown = async (sig) => {

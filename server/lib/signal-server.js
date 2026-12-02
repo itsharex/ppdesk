@@ -4,7 +4,7 @@ const http = require('node:http');
 const { WebSocketServer, WebSocket } = require('ws');
 const { DeviceStore } = require('./device-store');
 const { SlidingWindowLimiter } = require('./rate-limit');
-const { DEFAULT_ICE_SERVERS } = require('./config');
+const { DEFAULT_ICE_SERVERS, iceServersFor } = require('./config');
 
 const MAX_MESSAGE_BYTES = 64 * 1024; // 协议规定单条 ≤ 64KB
 const HARD_MAX_PAYLOAD = 1024 * 1024; // 超过这个直接断开（ws 1009）
@@ -14,6 +14,7 @@ const CONNECT_PER_IP_PER_MIN = 30;
 const NEW_ID_PER_IP_PER_HOUR = 20; // 每 IP 每小时最多分配的新设备 ID
 const PRESENCE_PER_CONN_PER_MIN = 30;
 const MAX_REGISTER_PER_CONN = 3;
+const ICE_REFRESH_MIN_INTERVAL_MS = 60 * 1000; // ice-refresh 每连接每分钟最多 1 次
 const MSG_RATE_PER_SEC = 50; // 每连接消息令牌桶：每秒补充
 const MSG_BURST = 200; // 桶容量
 const MAX_CONN_PER_IP = 200;
@@ -59,12 +60,15 @@ function cleanStr(v, max, def = '') {
 
 /**
  * 创建信令服务器。
- * opts: { port, host, dataFile, iceServers, trustProxy, pingIntervalMs, pingTimeoutMs, log }
+ * opts: { port, host, dataFile, iceServers, turn, trustProxy, pingIntervalMs, pingTimeoutMs, log }
+ *   turn: null | { urls, secret, ttl } —— 设置后注册时按设备签发 TURN 临时凭证（coturn use-auth-secret）
  * 返回 { start(): Promise<{port}>, close(): Promise<void>, stats(), httpServer, wss }
  */
 function createSignalServer(opts = {}) {
   const log = opts.log === false ? noopLog : opts.log || console;
   const iceServers = opts.iceServers || DEFAULT_ICE_SERVERS;
+  const turn = opts.turn && opts.turn.secret ? opts.turn : null;
+  const clock = opts.now || Date.now;
   const pingIntervalMs = opts.pingIntervalMs || 30000;
   const pingTimeoutMs = opts.pingTimeoutMs || 60000;
   const trustProxy = !!opts.trustProxy;
@@ -273,7 +277,23 @@ function createSignalServer(opts = {}) {
     client.version = version;
     online.set(deviceId, client);
     resumeSessionsOf(deviceId);
-    send(client, { type: 'registered', deviceId, deviceKey, iceServers });
+    send(client, { type: 'registered', deviceId, deviceKey, ...iceFor(deviceId) });
+  }
+
+  /** 该设备要下发的 { iceServers, iceTtl? }（TURN_SECRET 方式每次都签发新的临时凭证） */
+  function iceFor(deviceId) {
+    const r = iceServersFor(iceServers, turn, deviceId, clock());
+    return r.iceTtl ? { iceServers: r.iceServers, iceTtl: r.iceTtl } : { iceServers: r.iceServers };
+  }
+
+  /** 客户端在临时凭证过半时请求续期 */
+  function onIceRefresh(client) {
+    const t = clock();
+    if (client.lastIceRefresh && t - client.lastIceRefresh < ICE_REFRESH_MIN_INTERVAL_MS) {
+      return sendError(client, 'ice-refresh 过于频繁');
+    }
+    client.lastIceRefresh = t;
+    send(client, { type: 'ice-servers', ...iceFor(client.deviceId) });
   }
 
   function onConnect(client, msg) {
@@ -380,6 +400,7 @@ function createSignalServer(opts = {}) {
       case 'presence': return onPresence(client, msg);
       case 'session-active': return onSessionActive(client, msg);
       case 'rename': return onRename(client, msg);
+      case 'ice-refresh': return onIceRefresh(client);
       default: return sendError(client, '未知消息类型：' + msg.type.slice(0, 32));
     }
   }

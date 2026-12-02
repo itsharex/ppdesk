@@ -1,0 +1,75 @@
+# PP远程 PPDesk —— coturn 配置模板
+# run.sh 启动时把 __XXX__ 占位符替换成 .env 里的值，生成 /tmp/turnserver.conf 再启动 turnserver。
+# 也可以不用 docker：把占位符手工替换后放到 /etc/turnserver.conf 直接用。
+
+# ---------------- 监听 ----------------
+# 3478 同时监听 UDP 和 TCP（turn:host:3478?transport=udp / ?transport=tcp）
+listening-port=__TURN_PORT__
+# TLS（turns:）端口：默认 5349；想用 443 穿透只放行 443 的网络，见 README「443 二选一」
+tls-listening-port=__TURNS_PORT__
+# 公网 IP（云服务器网卡上只有内网 IP 时必须填，格式 公网IP 或 公网IP/内网IP）
+__EXTERNAL_IP_LINE__
+
+# 中转端口范围（安全组/防火墙要放行这段 UDP）
+min-port=__MIN_PORT__
+max-port=__MAX_PORT__
+
+# ---------------- 认证：TURN REST API 临时凭证 ----------------
+# 与信令服务器的 TURN_SECRET 相同；信令服务器为每台设备签发
+# username=过期时间戳:设备ID、password=base64(HMAC-SHA1(secret, username))
+use-auth-secret
+static-auth-secret=__TURN_SECRET__
+realm=__DOMAIN__
+server-name=__DOMAIN__
+fingerprint
+stale-nonce=600
+
+# ---------------- TLS ----------------
+__CERT_LINES__
+no-tlsv1
+no-tlsv1_1
+cipher-list="ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305"
+
+# ---------------- 带宽 / 会话限制（防止被当成免费代理刷流量）----------------
+# 单个会话最大码率（字节/秒；3000000 ≈ 24 Mbps，够「高清」档 12 Mbps 用）
+max-bps=__MAX_BPS__
+# 服务器总带宽上限（字节/秒，0 = 不限）
+bps-capacity=__BPS_CAPACITY__
+# 每个用户名（即每台设备）同时最多多少个中转分配
+user-quota=__USER_QUOTA__
+# 全服务器同时最多多少个中转分配
+total-quota=__TOTAL_QUOTA__
+
+# ---------------- 防滥用：禁止中转到内网 / 本机 ----------------
+no-multicast-peers
+no-loopback-peers
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.0.0.0-192.0.0.255
+denied-peer-ip=192.0.2.0-192.0.2.255
+denied-peer-ip=192.88.99.0-192.88.99.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+denied-peer-ip=198.18.0.0-198.19.255.255
+denied-peer-ip=198.51.100.0-198.51.100.255
+denied-peer-ip=203.0.113.0-203.0.113.255
+denied-peer-ip=240.0.0.0-255.255.255.255
+denied-peer-ip=::1
+denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
+denied-peer-ip=::ffff:0.0.0.0-::ffff:255.255.255.255
+denied-peer-ip=100::-100::ffff:ffff:ffff:ffff
+denied-peer-ip=2001::-2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=2002::-2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+
+# ---------------- 其它 ----------------
+no-cli
+no-rfc5780
+no-stun-backward-compatibility
+response-origin-only-with-rfc5780
+log-file=stdout
+simple-log

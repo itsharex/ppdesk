@@ -6,7 +6,16 @@ const { EventEmitter } = require('events');
 const PING_INTERVAL = 25000;
 const PONG_TIMEOUT = 60000;
 const MAX_MSG = 64 * 1024;
-const DEFAULT_ICE = [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun.qq.com:3478' }];
+// 默认不用公共 STUN（Google STUN 在中国大陆不可达）；以服务器 registered 下发的为准
+const DEFAULT_ICE = [];
+const MIN_ICE_REFRESH = 60 * 1000;
+
+/** TURN 临时凭证（iceTtl 秒）过半时续期；返回距现在多少毫秒后续期，无需续期返回 null */
+function iceRefreshDelay(iceTtl) {
+  const ttl = Number(iceTtl);
+  if (!Number.isFinite(ttl) || ttl <= 0) return null;
+  return Math.max(MIN_ICE_REFRESH, Math.floor((ttl * 1000) / 2));
+}
 
 /**
  * 事件：
@@ -30,6 +39,8 @@ class Signaling extends EventEmitter {
     this.online = false;
     this.error = null;
     this.iceServers = DEFAULT_ICE;
+    this.iceExpiresAt = 0; // TURN 临时凭证本地过期时间（0 = 静态凭证或没有 TURN）
+    this.iceRefreshTimer = null;
     this.backoff = 1000;
     this.reconnectTimer = null;
     this.pingTimer = null;
@@ -160,13 +171,16 @@ class Signaling extends EventEmitter {
     switch (msg.type) {
       case 'registered': {
         if (typeof msg.deviceId !== 'string' || typeof msg.deviceKey !== 'string') return;
-        if (Array.isArray(msg.iceServers)) this.iceServers = msg.iceServers.slice(0, 16); // 服务器配置为空数组表示仅局域网直连
+        this._setIce(msg); // 服务器配置为空数组表示仅局域网直连
         this.backoff = 1000;
         this.emit('registered', { deviceId: msg.deviceId, deviceKey: msg.deviceKey, iceServers: this.iceServers });
         this._setOnline(true, null);
         return;
       }
       case 'pong':
+        return;
+      case 'ice-servers':
+        this._setIce(msg);
         return;
       case 'kicked':
         this.log('被踢下线：同一 ID 在其他地方上线');
@@ -177,6 +191,22 @@ class Signaling extends EventEmitter {
         return;
       default:
         this.emit('message', msg);
+    }
+  }
+
+  /** 保存服务器下发的 iceServers；带 iceTtl（TURN_SECRET 临时凭证）时在过半时续期 */
+  _setIce(msg) {
+    if (!Array.isArray(msg.iceServers)) return;
+    this.iceServers = msg.iceServers.slice(0, 16);
+    clearTimeout(this.iceRefreshTimer);
+    this.iceRefreshTimer = null;
+    const delay = iceRefreshDelay(msg.iceTtl);
+    this.iceExpiresAt = delay == null ? 0 : Date.now() + Number(msg.iceTtl) * 1000;
+    if (delay != null) {
+      this.iceRefreshTimer = setTimeout(() => {
+        this.iceRefreshTimer = null;
+        if (!this.send({ type: 'ice-refresh' })) this.log('续期 TURN 凭证失败：未连接（重连注册后会自动刷新）');
+      }, delay);
     }
   }
 
@@ -206,6 +236,8 @@ class Signaling extends EventEmitter {
     this.pingTimer = null;
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    clearTimeout(this.iceRefreshTimer);
+    this.iceRefreshTimer = null;
   }
 
   /** @param {boolean} [reconnect] 关闭后是否走重连 */
@@ -230,4 +262,4 @@ class Signaling extends EventEmitter {
   }
 }
 
-module.exports = { Signaling, DEFAULT_ICE };
+module.exports = { Signaling, DEFAULT_ICE, iceRefreshDelay };
