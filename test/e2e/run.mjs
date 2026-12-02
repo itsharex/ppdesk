@@ -643,6 +643,10 @@ async function main() {
   await setCursor(A, { x: mmNow.px, y: mmNow.py });
   await sleep(900);
   assert(!(await viewer.evaluate(() => document.getElementById('remote-cursor').classList.contains('show'))), '本地停下后（对方光标就在本地鼠标处）也不应显示');
+  // 画面里本来带指针：对方指针停下一会儿后不再另画（否则会叠在画面里的 I 形等指针上，看起来两个指针）
+  await setCursor(A, { x: 200, y: 200 });
+  await waitFor(() => viewer.evaluate(() => document.getElementById('remote-cursor').classList.contains('show')), '对方再动时显示对方光标', 5000, 50);
+  await waitFor(() => viewer.evaluate(() => !document.getElementById('remote-cursor').classList.contains('show')), '对方指针停下后隐藏另画的光标', 4000, 50);
   await setCursor(A, null);
 
   stepLog('指针：默认只显示对方画面里的指针（画面上隐藏本机指针）；改成「显示本机指针」后形状跟随对方');

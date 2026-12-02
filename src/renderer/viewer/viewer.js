@@ -19,6 +19,9 @@
   var CURSOR_OWN_MS = 500;
   // 对方光标与本地最后发出的位置相差超过这个比例（0..1 坐标）才算对方自己动了
   var CURSOR_TOLERANCE = 0.003;
+  // 对方画面里本来就带指针时，只在对方指针自己动的时候（及之后这么久）另画一个，静止时画面里那个就够了；
+  // 否则刚连上（本地鼠标还没动）或对方程序把指针挪走后，会在画面里的 I 形等指针上再叠一个箭头，看起来两个指针
+  var REMOTE_CUR_LINGER_MS = 1500;
   // 鼠标移动走「input」通道（不排序、不重传，丢了就丢了，下一次移动会补上；不会像 ctrl 通道那样丢一个包就堵住后面所有消息）。
   // 停下这么久后再经 ctrl 可靠地补发一次最后的位置，免得最后一个移动恰好丢了、对方指针停在半路
   var MOVE_SETTLE_MS = 120;
@@ -79,6 +82,8 @@
     remoteCur: null,         // 对方光标 {x,y}（0..1），不在当前显示器时为 null
     lastSentMove: null,      // 本地最后发出的鼠标位置 {x,y}
     lastMoveAt: 0,
+    remoteCurKnown: false,   // 本次会话是否已收到过对方光标消息（第一条只是告知当前位置，不算移动）
+    remoteCurMovedAt: 0,     // 对方光标位置上一次变化的时刻（含从别的显示器移进当前显示器）
     curCount: 0,             // 收到的光标更新数（视频日志用）
     cursorMode: R.CURSOR_MODE_DEFAULT, // remote：只看画面里对方的指针（隐藏本机指针）| local：显示本机指针（形状跟随对方）
     curInFrame: true,        // 对方画面里是否带指针（被控端 cur-caps 告知；旧版被控端不发，真实抓屏都带）
@@ -232,6 +237,8 @@
     renderPath(null);
     onAbr({ auto: false });
     st.remoteCur = null;
+    st.remoteCurKnown = false;
+    st.remoteCurMovedAt = 0;
     renderRemoteCursor();
     cancelAnimationFrame(st.rafId);
     st.rafId = 0;
@@ -1054,9 +1061,13 @@
       st.remoteShape = msg.s;
       applyPointer();
     }
+    var prev = st.remoteCur;
     if (msg.hide) st.remoteCur = null;
     else if (isFinite(msg.x) && isFinite(msg.y)) st.remoteCur = { x: clamp01(Number(msg.x)), y: clamp01(Number(msg.y)) };
     else return;
+    var c = st.remoteCur;
+    if (st.remoteCurKnown && c && (!prev || Math.abs(c.x - prev.x) > CURSOR_TOLERANCE || Math.abs(c.y - prev.y) > CURSOR_TOLERANCE)) st.remoteCurMovedAt = Date.now();
+    st.remoteCurKnown = true;
     renderRemoteCursor();
   }
 
@@ -1115,6 +1126,12 @@
       // 本地刚动过：先不画，等这段时间过去再看（期间可能没有新的光标消息）
       setTimer('cursorRecheck', renderRemoteCursor, wait + 20);
       return false;
+    }
+    if (st.curInFrame !== false) {
+      // 画面里带指针：对方指针停下一会儿后就不另画（画面里的那个形状也对）
+      var left = st.remoteCurMovedAt + REMOTE_CUR_LINGER_MS - Date.now();
+      if (left <= 0) return false;
+      setTimer('cursorLinger', renderRemoteCursor, left + 20);
     }
     return true;
   }
