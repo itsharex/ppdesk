@@ -118,12 +118,123 @@
     }
   }
 
-  /** 把 {sdp} 字段（字符串或 RTCSessionDescriptionInit）统一成 RTCSessionDescriptionInit */
+  /**
+   * 信令里的 sdp 转成 RTCSessionDescriptionInit。type 一律用调用方给的（offer / answer），
+   * 只接受字符串：以前允许 {type, sdp} 并采用里面的 type，中间人可以把校验过的 SDP 换个类型塞进来。
+   * 主进程交给渲染进程的一定是检查过的字符串（auth.inspectSdp）。
+   */
   function toDescription(type, sdp) {
-    if (sdp && typeof sdp === 'object') {
-      return { type: sdp.type || type, sdp: sdp.sdp };
+    return { type: type, sdp: typeof sdp === 'string' ? sdp : '' };
+  }
+
+  // ---------------------------------------------------------------- DTLS 指纹 / 远端证书核对（纵深防御）
+
+  /** SDP 里的 a=fingerprint，规整成 'sha-256 AA:BB:..'（与主进程 auth.sdpFingerprints 相同），去重排序 */
+  function sdpFingerprintList(sdp) {
+    var set = {};
+    var re = /^a=fingerprint:(\S+) (\S+?)\r?$/gm;
+    var m;
+    var text = typeof sdp === 'string' ? sdp : '';
+    while ((m = re.exec(text))) set[m[1].toLowerCase() + ' ' + m[2].toUpperCase()] = 1;
+    return Object.keys(set).sort();
+  }
+
+  /**
+   * setRemoteDescription 之后：WebRTC 栈实际解析出的指纹（remoteDescription.sdp 是按解析结果重新序列化的）
+   * 必须全部在主进程按 fmac 认证过的集合 fps 里。用来兜住「MAC 提取规则和 WebRTC 解析规则不一致」这一类问题。
+   */
+  function remoteFingerprintsOk(pc, fps) {
+    if (!pc || !pc.remoteDescription || !Array.isArray(fps) || !fps.length) return false;
+    var list = sdpFingerprintList(pc.remoteDescription.sdp);
+    return list.length > 0 && list.every(function (f) { return fps.indexOf(f) >= 0; });
+  }
+
+  /**
+   * 从 getStats 报告里取 DTLS 已连上的 transport 的远端证书：[{algorithm, fingerprint, der}]。
+   * transport 指向的证书统计缺失时放一条空记录（主进程会判为不一致，宁可断开也不放行）。
+   */
+  function remoteCertsFromStats(report) {
+    var out = [];
+    var seen = {};
+    var byId = {};
+    report.forEach(function (s) { if (s && s.id) byId[s.id] = s; });
+    report.forEach(function (s) {
+      if (!s || s.type !== 'transport' || !s.remoteCertificateId) return;
+      if (s.dtlsState && s.dtlsState !== 'connected') return;
+      if (seen[s.remoteCertificateId]) return;
+      seen[s.remoteCertificateId] = 1;
+      var c = byId[s.remoteCertificateId];
+      out.push({
+        algorithm: c && c.fingerprintAlgorithm ? String(c.fingerprintAlgorithm) : '',
+        fingerprint: c && c.fingerprint ? String(c.fingerprint) : '',
+        der: c && typeof c.base64Certificate === 'string' ? c.base64Certificate : ''
+      });
+    });
+    return out;
+  }
+
+  var DTLS_CHECK_TIMEOUT = 5000;
+  var DTLS_CHECK_RETRY = 20;
+
+  /**
+   * 对端可信闸门：连接建立后核对 DTLS 远端证书，通过前对方发来的数据（键鼠 / 文件 / 剪贴板 / 控制消息）
+   * 和本端要做的事（显示画面、发剪贴板等）都先排队，通过后按顺序执行；核对失败则全部丢弃。
+   * opts: { verify(certs) → Promise<boolean>（主进程核对）, onPass(certs, ms), onFail(reason), max }
+   * gate.run(fn) 排队或立即执行；gate.wrap(fn) 包装事件处理函数；gate.check(pc) 发起核对（幂等）。
+   */
+  function createPeerGate(opts) {
+    var max = opts.max || 4000;
+    var g = { passed: false, failed: false, checking: false, queue: [], dropped: 0 };
+    function fail(reason) {
+      g.checking = false;
+      g.failed = true;
+      g.queue = [];
+      if (opts.onFail) opts.onFail(reason);
     }
-    return { type: type, sdp: String(sdp || '') };
+    g.run = function (fn) {
+      if (g.passed) { fn(); return; }
+      if (g.failed) return;
+      if (g.queue.length < max) g.queue.push(fn);
+      else g.dropped++;
+    };
+    g.wrap = function (fn) {
+      return function () {
+        var self = this;
+        var args = arguments;
+        g.run(function () { fn.apply(self, args); });
+      };
+    };
+    g.check = function (pc) {
+      if (g.passed || g.failed || g.checking || !pc) return;
+      g.checking = true;
+      var t0 = Date.now();
+      function attempt() {
+        if (g.failed) return;
+        pc.getStats().then(function (report) {
+          var certs = remoteCertsFromStats(report);
+          if (!certs.length) {
+            // connectionState 已是 connected 时通常第一次就能读到；读不到就稍等重试
+            if (Date.now() - t0 > (opts.timeout || DTLS_CHECK_TIMEOUT)) { fail('no-remote-certificate'); return; }
+            setTimeout(attempt, DTLS_CHECK_RETRY);
+            return;
+          }
+          return Promise.resolve(opts.verify(certs)).then(function (ok) {
+            if (g.failed) return;
+            if (!ok) { fail('certificate-mismatch'); return; }
+            g.checking = false;
+            g.passed = true;
+            var q = g.queue;
+            g.queue = [];
+            if (opts.onPass) opts.onPass(certs, Date.now() - t0);
+            q.forEach(function (fn) {
+              try { fn(); } catch (e) { console.error('[gate]', e); }
+            });
+          });
+        }).catch(function (e) { fail('error: ' + (e && e.message ? e.message : e)); });
+      }
+      attempt();
+    };
+    return g;
   }
 
   /**
@@ -904,6 +1015,10 @@
     sendJson: sendJson,
     parseJson: parseJson,
     toDescription: toDescription,
+    sdpFingerprintList: sdpFingerprintList,
+    remoteFingerprintsOk: remoteFingerprintsOk,
+    remoteCertsFromStats: remoteCertsFromStats,
+    createPeerGate: createPeerGate,
     createIceQueue: createIceQueue,
     waitBufferedLow: waitBufferedLow,
     sendFile: sendFile,

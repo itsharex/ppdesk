@@ -25,6 +25,8 @@ contextBridge.exposeInMainWorld('ppdesk', {
   // 进入远程画面时为 true：本地菜单快捷键（Cmd+Q/W 等）转发给远端；其它阶段为 false，保证能 ⌘V 粘贴验证码
   setCaptureKeys: (v) => ipcRenderer.send('viewer:setCaptureKeys', !!v),
   setTitle: (title) => ipcRenderer.send('viewer:setTitle', String(title)),
+  // 连接建立后核对 DTLS 远端证书（getStats 读出的 [{algorithm, fingerprint, der}]），返回 true 才算对端可信
+  verifyDtls: (certs) => ipcRenderer.invoke('session:verifyDtls', certs),
   readClipboard: () => ipcRenderer.invoke('clip:read'),
   writeClipboard: (text) => ipcRenderer.invoke('clip:write', text),
   setFullScreen: (v) => ipcRenderer.send('viewer:setFullScreen', !!v),

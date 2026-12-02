@@ -57,6 +57,7 @@
     mmSeq: 0,                // 鼠标移动序号（被控端据此丢掉迟到的旧移动）
     unsettledMove: null,     // 最后一次经 input 通道发出、还没经 ctrl 补发的移动
     connected: false,
+    gate: null,              // 对端可信闸门：DTLS 远端证书核对通过前不显示画面、不处理对方消息、不发剪贴板（见 onOffer）
     endedByPeer: false,
     quality: 'balanced',
     scale: 'fit',
@@ -137,7 +138,10 @@
     document.title = t;
   }
 
-  function sendCtrl(obj) { return R.sendJson(st.ctrl, obj); }
+  function sendCtrl(obj) {
+    if (!st.gate || !st.gate.passed) return false; // DTLS 远端证书核对通过前什么都不发给对方
+    return R.sendJson(st.ctrl, obj);
+  }
 
   /** 输入消息统一带 fromPlatform，主进程据此做 Meta/Control 跨平台映射 */
   function sendInput(obj) {
@@ -411,6 +415,18 @@
     vlog('收到 offer，开始建立连接；ICE 服务器', iceServersText(iceServers));
     var pc = new RTCPeerConnection({ iceServers: iceServers });
     st.pc = pc;
+    // 主进程已按 fmac 校验 offer 的 DTLS 指纹；连接建立后再用 getStats 核对 DTLS 实际握手的远端证书（纵深防御），
+    // 通过前画面不显示、对方的 ctrl / file 消息排队、本端不发任何东西（主进程也不让读写剪贴板）
+    st.gate = R.createPeerGate({
+      verify: function (certs) { return ED.verifyDtls(certs); },
+      onPass: function (certs, ms) { vlog('DTLS 远端证书核对通过', since(), '用时 ' + ms + 'ms', certs[0].algorithm); },
+      onFail: function (reason) {
+        if (st.phase === 'ended' || st.pc !== pc) return;
+        console.warn('[viewer] DTLS 远端证书核对失败，可能遭到中间人攻击', reason);
+        end('insecure');
+      }
+    });
+    var gate = st.gate;
     st.iceQueue = R.createIceQueue(pc);
     st.earlyIce.forEach(function (c) { st.iceQueue.add(c); });
     st.earlyIce = [];
@@ -418,9 +434,13 @@
     pc.ontrack = function (e) {
       try { e.receiver.jitterBufferTarget = 0; } catch (err) { /* 旧版本 */ }
       try { e.receiver.playoutDelayHint = 0; } catch (err) { /* ignore */ }
-      var v = $('video');
-      v.srcObject = (e.streams && e.streams[0]) || new MediaStream([e.track]);
-      v.play().catch(function () { /* muted autoplay，忽略 */ });
+      var stream = (e.streams && e.streams[0]) || new MediaStream([e.track]);
+      gate.run(function () {
+        if (st.pc !== pc) return;
+        var v = $('video');
+        v.srcObject = stream;
+        v.play().catch(function () { /* muted autoplay，忽略 */ });
+      });
     };
     pc.ondatachannel = function (e) {
       var ch = e.channel;
@@ -455,6 +475,12 @@
 
     try {
       await pc.setRemoteDescription(R.toDescription('offer', data.sdp));
+      // Chromium 实际解析出的指纹必须都在主进程按 fmac 认证过的集合里
+      if (!R.remoteFingerprintsOk(pc, data.fps)) {
+        console.warn('[viewer] offer 解析出的 DTLS 指纹未经认证，可能遭到中间人攻击');
+        end('insecure');
+        return;
+      }
       await st.iceQueue.flush();
       var answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
@@ -486,6 +512,7 @@
     vlog('connectionState', s, since());
     if (s === 'connected') {
       st.connected = true;
+      if (st.gate) st.gate.check(pc);
       clearTimer('ice');
       clearTimer('disconnect');
       banner('');
@@ -531,7 +558,7 @@
 
   function bindCtrl(ch) {
     st.ctrl = ch;
-    ch.onopen = function () {
+    ch.onopen = st.gate.wrap(function () {
       sendCtrl({ t: 'quality', level: st.quality });
       if (st.clarity !== 'auto') sendCtrl({ t: 'clarity', v: st.clarity });
       setTimer('resOld', function () {
@@ -546,8 +573,8 @@
       videoLogTick(true);
       clearTimer('vlog');
       st.timers.vlog = setInterval(videoLogTick, R.VIDEO_LOG_INTERVAL);
-    };
-    ch.onmessage = function (e) {
+    });
+    ch.onmessage = st.gate.wrap(function (e) {
       var msg = R.parseJson(e.data);
       if (!msg || typeof msg.t !== 'string') return;
       switch (msg.t) {
@@ -565,7 +592,7 @@
           break;
         default: break;
       }
-    };
+    });
     ch.onclose = function () {
       if (st.ctrl !== ch || st.phase === 'ended') return;
       // 稍等片刻，通常 bye 会带着更准确的原因先到
@@ -841,7 +868,7 @@
   var clipTooBig = null; // 上次因过大没同步的内容，避免反复提示
 
   function syncClipboardToPeer() {
-    if (!st.clipSync || !st.ctrl || st.ctrl.readyState !== 'open') return;
+    if (!st.clipSync || !st.gate || !st.gate.passed || !st.ctrl || st.ctrl.readyState !== 'open') return;
     ED.readClipboard().then(function (text) {
       if (typeof text !== 'string' || !text) return;
       if (text === st.lastClip) return;
@@ -1005,7 +1032,7 @@
   function sendMove(p, reliable) {
     var seq = ++st.mmSeq;
     var msg = { t: 'mm', x: p.x, y: p.y, q: seq, fromPlatform: myPlatform };
-    var fast = !reliable && st.pressedButtons.size === 0 && st.input && st.input.readyState === 'open';
+    var fast = !reliable && st.pressedButtons.size === 0 && st.gate && st.gate.passed && st.input && st.input.readyState === 'open';
     if (fast && R.sendJson(st.input, msg)) {
       st.unsettledMove = msg;
       setTimer('moveSettle', settleMoveNow, MOVE_SETTLE_MS);
@@ -1615,8 +1642,8 @@
   function bindFile(ch) {
     st.file = ch;
     ch.binaryType = 'arraybuffer';
-    ch.onopen = function () { pumpFiles(); };
-    ch.onmessage = function (e) {
+    ch.onopen = st.gate.wrap(function () { pumpFiles(); });
+    ch.onmessage = st.gate.wrap(function (e) {
       var msg = R.parseJson(e.data);
       if (!msg) return;
       if (msg.t === 'file-pause' || msg.t === 'file-resume') { R.setFilePaused(ch, msg.t === 'file-pause'); return; }
@@ -1632,7 +1659,7 @@
         tf.error = msg.error || '对方保存失败';
       }
       renderTransfer(tf);
-    };
+    });
     ch.onclose = function () { failPendingTransfers('连接已断开'); };
   }
 

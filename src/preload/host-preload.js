@@ -27,6 +27,8 @@ contextBridge.exposeInMainWorld('ppdesk', {
   resolutionList: (displayId) => ipcRenderer.invoke('host:resList', String(displayId)),
   resolutionSet: (displayId, w, h) => ipcRenderer.invoke('host:resSet', String(displayId), w, h),
   resolutionReset: (displayId) => ipcRenderer.invoke('host:resReset', String(displayId)),
+  // 连接建立后核对 DTLS 远端证书（getStats 读出的 [{algorithm, fingerprint, der}]），返回 true 才算对端可信
+  verifyDtls: (certs) => ipcRenderer.invoke('session:verifyDtls', certs),
   readClipboard: () => ipcRenderer.invoke('clip:read'),
   writeClipboard: (text) => ipcRenderer.invoke('clip:write', text),
   saveFileStart: (id, name, size) => ipcRenderer.invoke('host:fileStart', id, name, size),

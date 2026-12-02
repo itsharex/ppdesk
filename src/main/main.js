@@ -445,6 +445,18 @@ function handle(channel, roles, fn) {
   });
 }
 
+/**
+ * 同 handle，但会话窗口已关闭（会话刚结束、窗口正在销毁）时返回 fallback 而不是抛错：
+ * 渲染进程里定时 / 连接建立时发起的调用很容易和会话结束撞上，抛错只会在 stderr 留一条无意义的报错。
+ */
+function handleSoft(channel, roles, fallback, fn) {
+  ipcMain.handle(channel, async (event, ...args) => {
+    const r = checkSender(event, roles);
+    if (!r) return fallback;
+    return fn(r, event, ...args);
+  });
+}
+
 function on(channel, roles, fn) {
   ipcMain.on(channel, (event, ...args) => {
     const r = checkSender(event, roles);
@@ -663,7 +675,20 @@ function registerIpc() {
     else sm.hostSendSignal(r.sess, data);
   });
 
-  handle('clip:read', ['viewer', 'host'], () => {
+  // 连接建立后渲染进程用 getStats 读出的 DTLS 远端证书，核对是否为对方 SDP 里经 fmac 认证的指纹（见 sm.verifyDtls）
+  handleSoft('session:verifyDtls', ['viewer', 'host'], false, (r, e, certs) => {
+    if (!Array.isArray(certs) || !certs.length || certs.length > 8) return sm.verifyDtls(r.role, r.sess, []);
+    const clean = certs.map((c) => ({
+      algorithm: c && isStr(c.algorithm, 16) ? c.algorithm : '',
+      fingerprint: c && isStr(c.fingerprint, 200) ? c.fingerprint : '',
+      der: c && isStr(c.der, 32 * 1024) ? c.der : '',
+    }));
+    return sm.verifyDtls(r.role, r.sess, clean);
+  });
+
+  // 剪贴板：DTLS 远端证书核对通过前不读（不把本机剪贴板发给未确认的对端）也不写
+  handle('clip:read', ['viewer', 'host'], (r) => {
+    if (!sm.peerVerified(r.sess)) return null;
     // 读剪贴板是同步调用，会卡住整个主进程（信令、认证、其它会话都停）。
     // Windows 远程桌面开着剪贴板重定向时，剪贴板内容由 rdpclip 延迟提供，远程桌面客户端不响应时一次读取能卡几十秒；
     // 读得慢就暂停同步一段时间，避免每秒卡一次。
@@ -686,6 +711,7 @@ function registerIpc() {
 
   handle('clip:write', ['viewer', 'host'], (r, e, text) => {
     assert(isStr(text, MAX_CLIP));
+    if (!sm.peerVerified(r.sess)) return;
     clipboard.writeText(text);
   });
 
@@ -755,8 +781,8 @@ function registerIpc() {
   });
 
   // 本机光标位置（0..1）和形状（shape：'arrow' / 'text' / 'hand' / …，取不到时没有这个字段）
-  handle('host:cursor', ['host'], (r, e, displayId) => {
-    if (!isStr(displayId, 64)) return null;
+  handleSoft('host:cursor', ['host'], null, (r, e, displayId) => {
+    if (!isStr(displayId, 64) || !sm.peerVerified(r.sess)) return null;
     const p = cursorOnDisplay(displayId);
     if (!p) return null;
     const shape = cursorShape.get();

@@ -1,0 +1,2 @@
+# SDP 回归样本要保持原样的 CRLF 字节（测试按真实 WebRTC 输出比对），不做换行转换
+test/fixtures/sdp/*.sdp -text

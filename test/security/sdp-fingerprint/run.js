@@ -11,8 +11,12 @@
 //   1) auth.sdpFingerprints(伪造) 是否等于合法对端 SDP 的集合（即 fmac 校验能否通过）；
 //   2) Chromium setRemoteDescription 是否接受、remoteDescription 里解析出的指纹是哪条；
 //   3) fmac 能通过且被接受的构造，再真的跑 ICE + DTLS，看受害端是否和中间人连上。
-// 任何构造同时满足「fmac 通过」和「DTLS 与中间人连上」即判定可利用，退出码 1；
-// 基线不成立（不改指纹的中间人连不上、或只放合法指纹却连上了）退出码 3；未发现可利用构造退出码 0。
+// 修复后（fix/sdp-fingerprint）还检查新加的三层：主进程严格检查 auth.verifySignedSdp、渲染进程解析后指纹核对
+// R.remoteFingerprintsOk、连接后 getStats 证书核对 auth.dtlsCertMatches（与 host.js / viewer.js 用同一套函数）。
+// 任何构造「严格检查放行却与中间人握手」或「三层都放行却与中间人握手」即判定可利用，退出码 1；
+// 只校验 fmac 的旧逻辑下可利用的构造另行列出（新检查已挡住，不算失败）；
+// 基线不成立（不改指纹的中间人连不上、只放合法指纹却连上了、与中间人握手时证书核对没拒绝、
+// 正常连接被任何一层误拒）退出码 3；未发现可利用构造退出码 0。
 //
 // 实测结论（Electron 45.6.0 / Chromium 156.0.8078.114，2026-12-02）：不可利用。
 // Chromium 只按 \n 分行、去掉行尾一个 \r；a=fingerprint 必须恰好是「算法 空格 XX:XX:..」，
@@ -21,7 +25,7 @@
 // 一个段里多条指纹 Chromium 取最后一条、媒体级覆盖会话级，但都在 JS 集合里，fmac 不会通过。
 // Rust 版同款构造（E\u0085 + 'a=x-pad:1\ra=fingerprint:L'）fmac 能过，但 Chromium 直接拒绝该 SDP。
 //
-// 用法：node_modules/.bin/electron test/security/sdp-fingerprint/run.js [--json]
+// 用法：npm run test:security（= electron test/security/sdp-fingerprint/run.js），加 --json 输出明细
 const { app, BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
 
@@ -45,13 +49,21 @@ app.whenReady().then(() => {
   ipcMain.on('done', (_e, res) => {
     clearTimeout(timer);
     if (process.argv.includes('--json')) console.log(JSON.stringify(res, null, 2));
-    const bad = res.rows.filter((r) => r.exploitable);
+    const bad = res.rows.filter((r) => r.exploitable || r.bypassGuard);
+    const old = res.rows.filter((r) => r.exploitableOld);
+    const s = res.sanity;
+    const n = s.normal || {};
+    const sane = s.evilConnects && !s.legitConnects && s.evilCertRejected && n.connected && n.guardOk && n.renderOk && n.certOk;
     console.log('\n==== 结论 ====');
     console.log('Chromium', process.versions.chrome, '/ Electron', process.versions.electron);
-    console.log('构造总数', res.rows.length, '，fmac 能通过且 Chromium 接受的', res.rows.filter((r) => r.macOk && r.accepted).length);
-    console.log('基线：中间人不改指纹时 DTLS 连上 =', res.sanity.evilConnects, '；只放合法指纹时连上 =', res.sanity.legitConnects);
+    console.log('构造总数', res.rows.length, '，fmac 能通过且 Chromium 接受的', res.rows.filter((r) => r.macOk && r.accepted).length,
+      '，严格检查（auth.verifySignedSdp）放行的', res.rows.filter((r) => r.guardOk).length);
+    console.log('基线：中间人不改指纹时 DTLS 连上 =', s.evilConnects, '；只放合法指纹时连上 =', s.legitConnects,
+      '；与中间人握手时证书核对拒绝 =', s.evilCertRejected);
+    console.log('正常连接（不误拒）：', JSON.stringify(n));
+    if (old.length) console.log('旧代码（只校验 fmac）可利用、新检查已挡住：' + old.map((r) => r.dir + '/' + r.name).join('; '));
     console.log(bad.length ? '可利用的构造：' + bad.map((r) => r.dir + '/' + r.name).join('; ') : '未发现可利用的构造');
-    app.exit(bad.length ? 1 : res.sanity.evilConnects && !res.sanity.legitConnects ? 0 : 3);
+    app.exit(bad.length ? 1 : sane ? 0 : 3);
   });
   win.webContents.on('console-message', (e, _level, message) => {
     const m = (e && e.message) || message;

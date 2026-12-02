@@ -266,6 +266,73 @@ function readConfig(dir) {
   return JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
 }
 
+function readAppLog(dir) {
+  const f = path.join(dir, 'logs', 'ppdesk.log');
+  return fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '';
+}
+
+const SM_FILE = path.join(ROOT, 'src', 'main', 'session-manager.js');
+const AUTH_FILE = path.join(ROOT, 'src', 'main', 'auth.js');
+
+/**
+ * 模拟信令中间人篡改 SDP（Rust 版 3aa1588 的构造）：把合法指纹藏在孤立 \r 后面（只有按 JS 正则提取的 fmac 看得到），
+ * 再加一条末尾带 U+0085 的中间人指纹（只有对值做 Unicode trim 的解析器看得到）。fmac 是篡改前算的，照样能对上。
+ * kind：要篡改哪种消息（被控端发出的 offer / 控制端发出的 answer）。在发送方的主进程里包装 SessionManager._sendSignal。
+ */
+function installSdpTamper(inst, kind) {
+  return inst.app.evaluate((_e, [file, kind]) => {
+    const SM = process.mainModule.require(file).SessionManager;
+    if (!globalThis.__e2eSend0) globalThis.__e2eSend0 = SM.prototype._sendSignal;
+    globalThis.__e2eTampered = 0;
+    SM.prototype._sendSignal = function (connId, data) {
+      if (data && data.kind === kind && typeof data.sdp === 'string') {
+        const m = /\r\na=fingerprint:(\S+ \S+)\r\n/.exec(data.sdp);
+        if (m) {
+          const evil = 'sha-256 ' + Array(32).fill('AB').join(':');
+          const sdp = data.sdp.split(`a=fingerprint:${m[1]}\r\n`).join(`a=fingerprint:${evil}\u0085\r\na=x-pad:1\ra=fingerprint:${m[1]}\r\n`);
+          data = { ...data, sdp };
+          globalThis.__e2eTampered++;
+        }
+      }
+      return globalThis.__e2eSend0.call(this, connId, data);
+    };
+  }, [SM_FILE, kind]);
+}
+
+/**
+ * 模拟「fmac 覆盖的指纹」与「WebRTC 实际握手的证书」不一致（即 SDP 解析差异被利用之后的状态）：
+ * 控制端主进程记下的认证指纹换成一条假的，渲染进程拿到的仍是真的（让 SDP 那层检查放行），
+ * 只剩连接建立后的 getStats 证书核对能发现问题。
+ */
+function installFpMismatch(inst) {
+  return inst.app.evaluate((_e, [smFile, authFile]) => {
+    const SM = process.mainModule.require(smFile).SessionManager;
+    const auth = process.mainModule.require(authFile);
+    if (!globalThis.__e2eVerify0) globalThis.__e2eVerify0 = auth.verifySignedSdp;
+    if (!globalThis.__e2eDeliver0) globalThis.__e2eDeliver0 = SM.prototype._deliverViewer;
+    auth.verifySignedSdp = function (...a) {
+      const r = globalThis.__e2eVerify0.apply(this, a);
+      if (!r.ok || a[1] !== 'offer') return r;
+      globalThis.__e2eRealFps = r.fingerprints;
+      return { ...r, fingerprints: ['sha-256 ' + Array(32).fill('00').join(':')] };
+    };
+    SM.prototype._deliverViewer = function (c, data) {
+      if (data && data.kind === 'offer') data = { ...data, fps: globalThis.__e2eRealFps };
+      return globalThis.__e2eDeliver0.call(this, c, data);
+    };
+  }, [SM_FILE, AUTH_FILE]);
+}
+
+function removeTampers(inst) {
+  return inst.app.evaluate((_e, [smFile, authFile]) => {
+    const SM = process.mainModule.require(smFile).SessionManager;
+    const auth = process.mainModule.require(authFile);
+    if (globalThis.__e2eSend0) SM.prototype._sendSignal = globalThis.__e2eSend0;
+    if (globalThis.__e2eDeliver0) SM.prototype._deliverViewer = globalThis.__e2eDeliver0;
+    if (globalThis.__e2eVerify0) auth.verifySignedSdp = globalThis.__e2eVerify0;
+  }, [SM_FILE, AUTH_FILE]);
+}
+
 const fmt = (id) => id.replace(/^(\d{3})(\d{3})(\d{3})$/, '$1 $2 $3');
 
 async function shot(page, name) {
@@ -844,6 +911,68 @@ async function main() {
   const c3 = viewer3.waitForEvent('close', { timeout: 5000 });
   await viewer3.click('#card-ended [data-action="close"]');
   await c3;
+
+  // ---- SDP / DTLS 指纹安全：模拟信令中间人 ----
+  await A.main.click('.allow-switch .switch');
+  await waitFor(() => readConfig(DIR_A).allowRemote === true, 'A 的 allowRemote=true');
+
+  /** B 从最近连接发起一次连接并输入正确验证码，返回 viewer 页面 */
+  async function connectAgain() {
+    const p = B.app.waitForEvent('window', { timeout: 15000 });
+    await B.main.locator('#recent-list .recent-item', { hasText: fmt(idA) }).first().click();
+    const v = await p;
+    await v.waitForSelector('#code-input', { state: 'visible', timeout: 15000 });
+    await v.fill('#code-input', readConfig(DIR_A).tempCode);
+    await waitFor(() => v.isEnabled('#code-submit'), '提交按钮可用', 5000);
+    await v.click('#code-submit');
+    return v;
+  }
+  async function expectInsecure(v, what, shotName) {
+    await waitFor(async () => /安全风险/.test((await v.textContent('#card-ended')) || ''), `viewer 显示「连接存在安全风险」（${what}）`, 20000);
+    assert(await v.evaluate(() => !document.getElementById('video').srcObject), `${what}：不应显示画面`);
+    await waitFor(() => windowsOf(A, 'host').length === 0, `${what}：A 的 host 窗口关闭`, 10000);
+    if (shotName) await shot(v, shotName);
+    const c = v.waitForEvent('close', { timeout: 5000 });
+    await v.click('#card-ended [data-action="close"]');
+    await c;
+  }
+  const realInputs = () => readInputLog().filter((e) => e.t !== 'release-all').length;
+  const inputsBefore = realInputs();
+
+  stepLog('中间人篡改 offer（合法指纹藏在 \\r 后、加 U+0085 结尾的中间人指纹，fmac 不变）→ 控制端拒绝');
+  await installSdpTamper(A, 'offer');
+  const vOffer = await connectAgain();
+  await expectInsecure(vOffer, '篡改 offer', '20-viewer-insecure');
+  assert((await A.app.evaluate(() => globalThis.__e2eTampered)) === 1, '应篡改了 1 份 offer');
+  assert(/offer 的 SDP \/ DTLS 指纹校验失败.*bad-line/.test(readAppLog(DIR_B)), 'B 的日志应记录 offer 因格式不合规被拒');
+  await removeTampers(A);
+
+  stepLog('中间人篡改 answer（同样的构造）→ 被控端拒绝');
+  await installSdpTamper(B, 'answer');
+  const vAnswer = await connectAgain();
+  await expectInsecure(vAnswer, '篡改 answer');
+  assert((await B.app.evaluate(() => globalThis.__e2eTampered)) === 1, '应篡改了 1 份 answer');
+  assert(/answer 的 SDP \/ DTLS 指纹校验失败.*bad-line/.test(readAppLog(DIR_A)), 'A 的日志应记录 answer 因格式不合规被拒');
+  await removeTampers(B);
+
+  stepLog('认证过的指纹与 DTLS 实际证书不一致（模拟解析差异被利用）→ 连接建立后 getStats 核对发现并断开');
+  await installFpMismatch(B);
+  const vCert = await connectAgain();
+  await expectInsecure(vCert, '证书不一致');
+  assert(/DTLS 远端证书与认证过的指纹不一致/.test(readAppLog(DIR_B)), 'B 的日志应记录 DTLS 证书核对失败');
+  await removeTampers(B);
+  assert(realInputs() === inputsBefore, '被拒绝的会话里 A 不应注入任何键鼠输入');
+
+  stepLog('去掉中间人后正常连接不受影响，两端都核对通过 DTLS 证书');
+  const okLogsA = (readAppLog(DIR_A).match(/DTLS 远端证书核对通过/g) || []).length;
+  const vOk = await connectAgain();
+  await waitFor(() => vOk.evaluate(() => document.getElementById('video').videoWidth > 0), '恢复后收到画面', 30000);
+  await waitFor(() => (readAppLog(DIR_A).match(/DTLS 远端证书核对通过/g) || []).length > okLogsA, 'A 记录 DTLS 证书核对通过', 5000);
+  const cOk = vOk.waitForEvent('close', { timeout: 10000 });
+  await showToolbar(vOk);
+  await vOk.click('#btn-disconnect');
+  await cOk;
+  await waitFor(() => windowsOf(A, 'host').length === 0, 'A 的 host 窗口关闭', 10000);
 
   stepLog('同一 ID 连本机应被拒绝');
   const self = await A.main.evaluate((id) => window.ppdesk.connect(id), idA);
