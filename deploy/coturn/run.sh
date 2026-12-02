@@ -4,6 +4,14 @@ set -eu
 
 : "${DOMAIN:?缺少 DOMAIN}"
 : "${TURN_SECRET:?缺少 TURN_SECRET}"
+# 拒绝 .env.example 里的占位值和过短的密钥（任何人都能用它签发 TURN 凭证，把服务器当免费中转）
+case "$TURN_SECRET" in
+  *请替换*) echo "[coturn] 错误：TURN_SECRET 还是 .env.example 里的占位值，请用 openssl rand -hex 32 生成后填进 .env" >&2; exit 1 ;;
+esac
+if [ "${#TURN_SECRET}" -lt 16 ]; then
+  echo "[coturn] 错误：TURN_SECRET 太短（至少 16 个字符），请用 openssl rand -hex 32 生成" >&2
+  exit 1
+fi
 TURN_PORT="${TURN_PORT:-3478}"
 TURNS_PORT="${TURNS_PORT:-5349}"
 MIN_PORT="${MIN_PORT:-49160}"
