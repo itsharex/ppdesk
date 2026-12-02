@@ -137,6 +137,8 @@ contextBridge.exposeInMainWorld('ppdesk', {
   saveFileAbort: (id) => ipcRenderer.send('host:fileAbort', id),
   sessionReady: () => ipcRenderer.send('host:ready'),
   close: (reason) => ipcRenderer.send('host:close', typeof reason === 'string' ? reason : 'host-closed'),
+  // 收到主进程的 {kind:'bye'}（会话结束、马上销毁本窗口）并关掉连接后调用：主进程不必再等，立即销毁窗口
+  tornDown: () => ipcRenderer.send('session:tornDown'),
   isFakeScreen,
   fakeScreenMode,
 });

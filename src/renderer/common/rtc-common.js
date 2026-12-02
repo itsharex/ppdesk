@@ -39,6 +39,158 @@
     return v === 'auto' || v === 'orig' || v === '1080' || v === '720';
   }
 
+  // ---------------------------------------------------------------- 编码策略（屏幕内容）
+  //
+  // 0.1.8 实测（docs/field-notes.md「快速滚动掉帧」）：VP8 的运动搜索只覆盖约 16 像素/帧，快速滚动网页时几乎整帧重编，
+  // QP 到顶每帧仍要 60KB+，5 Mbps 只能出 7–9fps；AV1（libaom 屏幕内容工具）同样 5 Mbps 能到 30fps，字也更清楚。
+  // 所以发送端优先 AV1，对方不支持时自动协商到 VP8（Rust 版控制端只支持 H.264 / VP8）。
+
+  /** 发送端编码器优先顺序（setCodecPreferences）：靠前的优先，其余保持浏览器默认顺序 */
+  var VIDEO_CODEC_PREFERENCE = ['video/av1', 'video/vp8'];
+  /** AV1 编码太慢（CPU 不够）时退回的编码器 */
+  var VIDEO_CODEC_FALLBACK = 'video/vp8';
+  /**
+   * 三档统一：屏幕内容（detail：WebRTC 按屏幕共享处理，保清晰度、开 AV1 屏幕内容工具）+ 帧率和分辨率都不让 WebRTC 自己降。
+   * 0.1.8 流畅档用 motion + maintain-framerate，WebRTC 会按画质自动降分辨率（1280×720 → 853×480 → 640×360），
+   * 违反「最后才降分辨率」。分辨率改由我们自己按 autoResStep 最后一步降、并提示。
+   */
+  var CONTENT_HINT = 'detail';
+  var DEGRADATION_PREFERENCES = ['maintain-framerate-and-resolution', 'maintain-resolution'];
+
+  function mimeOf(c) { return String((c && c.mimeType) || '').toLowerCase(); }
+
+  /**
+   * 按 prefer 排序编码器列表（RTCRtpSender.getCapabilities('video').codecs）：prefer 里的按其顺序排最前，
+   * 其余（含 rtx / red / ulpfec 等辅助项）保持原顺序跟在后面。不改原数组。
+   */
+  function orderCodecs(codecs, prefer) {
+    if (!Array.isArray(codecs)) return [];
+    prefer = (prefer || VIDEO_CODEC_PREFERENCE).map(function (m) { return String(m).toLowerCase(); });
+    var head = [];
+    prefer.forEach(function (m) {
+      codecs.forEach(function (c) { if (mimeOf(c) === m) head.push(c); });
+    });
+    return head.concat(codecs.filter(function (c) { return prefer.indexOf(mimeOf(c)) < 0; }));
+  }
+
+  /** 'video/AV1' → 'AV1' */
+  function codecName(mime) {
+    var m = /^video\/(.+)$/i.exec(String(mime || ''));
+    return m ? m[1].toUpperCase() : '';
+  }
+
+  /**
+   * 编码 QP 是否已很高（接近各编码器在 WebRTC 里的上限：VP8 约 106–127，VP9 / AV1 约 224，H.264 51）。
+   * 高 QP + 帧率掉 = 码率不够、编码器只能丢帧。
+   */
+  function qpHighThreshold(codec) {
+    var c = String(codec || '').toLowerCase().replace(/^video\//, '');
+    if (c === 'vp8') return 90;
+    if (c === 'vp9' || c === 'av1') return 150;
+    if (c === 'h264') return 40;
+    return null;
+  }
+
+  function qpHigh(codec, qp) {
+    if (!(qp > 0)) return false;
+    var hi = qpHighThreshold(codec);
+    return hi != null && qp >= hi;
+  }
+
+  // 最后手段：编码帧率持续掉到 20 以下（码率 / CPU 已跟不上，编码器在丢帧）时，我们自己逐级降编码分辨率
+  // （在画质档 / 清晰度算出的尺寸上再缩：1080 → 900 → 720），并在控制端提示；画面平静一段时间后逐级恢复。
+  var AUTO_RES = {
+    FACTORS: [1, 1.2, 1.5],  // 额外的 scaleResolutionDownBy 倍数（1080p 源：1080 → 900 → 720）
+    LOW_FPS: 20,             // 编码帧率低于它算「掉帧」
+    BUSY_CAP: 24,            // 同时采集帧率不低于它（画面确实在快速变化，不是静止）
+    DOWN_AFTER: 2,           // 连续几次（每秒一次）掉帧才降一级
+    CALM_CAP: 12,            // 采集帧率低于它算「画面平静」（滚动 / 拖动停了）
+    UP_AFTER: 5,             // 连续平静（或编码很宽裕）几秒恢复一级
+    ROOM_BUDGET: 500,        // 「编码很宽裕」：按恢复后像素数折算，每秒编码耗时仍不超过这么多毫秒
+    HOLD: 15000,             // 降级后至少保持多久才恢复（毫秒）
+    HOLD_MAX: 120000,        // 恢复后很快又降：保持时间翻倍，最多到这里
+    REBOUND: 30000           // 恢复后多久之内再降算「很快又降」
+  };
+
+  function createAutoResState() {
+    return { level: 0, low: 0, calm: 0, changedAt: 0, restoredAt: 0, hold: AUTO_RES.HOLD };
+  }
+
+  function autoResFactor(state) {
+    var lv = state && state.level > 0 ? Math.min(state.level, AUTO_RES.FACTORS.length - 1) : 0;
+    return AUTO_RES.FACTORS[lv];
+  }
+
+  /**
+   * 纯函数：每秒一次采样，决定要不要降 / 恢复编码分辨率。
+   * sample: {cap: 采集 fps, enc: 编码 fps, qp: 平均 QP, codec: 'video/AV1', busy: 编码器忙（编码耗时占满）}
+   * 降级条件：采集 ≥ BUSY_CAP、编码 < LOW_FPS，且 QP 很高或编码器忙（确实是码率 / CPU 跟不上），连续 DOWN_AFTER 次。
+   * 恢复条件：降级后至少 hold 毫秒，且连续 UP_AFTER 次「平静」（采集 < CALM_CAP，滚动 / 拖动停了）
+   * 或「编码很宽裕」（编码跟上采集、QP 低，且按恢复后的像素数折算编码耗时仍够用；需要 sample.encMs）。
+   * 返回 {state, changed, action: 'down'|'up'|'hold'}
+   */
+  function roomy(level, sample) {
+    if (!(level > 0) || sample.encMs == null || !isFinite(sample.encMs) || sample.qp == null) return false;
+    if (!(sample.enc >= sample.cap * 0.9)) return false;
+    var hi = qpHighThreshold(sample.codec);
+    if (hi == null || sample.qp > hi * 2 / 3) return false;
+    var F = AUTO_RES.FACTORS;
+    var lv = Math.min(level, F.length - 1);
+    var ratio = Math.pow(F[lv] / F[lv - 1], 2);
+    return sample.encMs * sample.enc * ratio <= AUTO_RES.ROOM_BUDGET;
+  }
+
+  function autoResStep(state, sample, now) {
+    var s = state || createAutoResState();
+    var next = { level: s.level, low: s.low, calm: s.calm, changedAt: s.changedAt, restoredAt: s.restoredAt, hold: s.hold };
+    if (!sample || !isFinite(sample.cap) || !isFinite(sample.enc)) return { state: next, changed: false, action: 'hold' };
+    var starving = sample.cap >= AUTO_RES.BUSY_CAP && sample.enc < AUTO_RES.LOW_FPS &&
+      (qpHigh(sample.codec, sample.qp) || !!sample.busy);
+    next.low = starving ? next.low + 1 : 0;
+    next.calm = sample.cap < AUTO_RES.CALM_CAP || roomy(s.level, sample) ? next.calm + 1 : 0;
+    var maxLevel = AUTO_RES.FACTORS.length - 1;
+    if (next.low >= AUTO_RES.DOWN_AFTER && next.level < maxLevel) {
+      if (next.level === 0 && next.restoredAt && now - next.restoredAt < AUTO_RES.REBOUND) {
+        next.hold = Math.min(AUTO_RES.HOLD_MAX, next.hold * 2);
+      }
+      next.level++;
+      next.low = 0;
+      next.calm = 0;
+      next.changedAt = now;
+      return { state: next, changed: true, action: 'down' };
+    }
+    if (next.level > 0 && next.calm >= AUTO_RES.UP_AFTER && now - next.changedAt >= next.hold) {
+      next.level--;
+      next.calm = 0;
+      next.changedAt = now;
+      if (next.level === 0) next.restoredAt = now;
+      return { state: next, changed: true, action: 'up' };
+    }
+    // 长时间没再降级：保持时间慢慢回到默认
+    if (next.level === 0 && next.restoredAt && now - next.restoredAt > AUTO_RES.HOLD_MAX) next.hold = AUTO_RES.HOLD;
+    return { state: next, changed: false, action: 'hold' };
+  }
+
+  // AV1 编码太慢时退回 VP8：每帧平均编码耗时超过 SLOW_MS（撑不住 20fps）且画面在变化，连续 AFTER 秒。
+  // 先换编码器、再降分辨率（host 在 AV1 疑似太慢期间不降分辨率）：gwin 实测 1080p 快速滚动 AV1 每帧 110–140ms，
+  // VP8 15–55ms，换 VP8 往往不用降分辨率。
+  var CODEC_FALLBACK = { SLOW_MS: 50, MIN_CAP: 15, AFTER: 3 };
+
+  /**
+   * 纯函数：sample {codec, encMs, cap, enc}；返回 {state: {slow, lastMs}, fallback: 是否该退回}
+   * 编码器慢到一秒一帧都出不来时这一秒没有 encMs：沿用上一次的每帧耗时（不清零），否则永远凑不够连续秒数。
+   */
+  function codecFallbackStep(state, sample) {
+    var slow = state && state.slow ? state.slow : 0;
+    var lastMs = state && state.lastMs != null ? state.lastMs : null;
+    var av1 = String(sample && sample.codec || '').toLowerCase() === 'video/av1';
+    var ms = sample && sample.enc > 0 && sample.encMs != null && isFinite(sample.encMs) ? sample.encMs : lastMs;
+    if (sample && sample.enc > 0 && ms === sample.encMs) lastMs = ms;
+    if (av1 && ms != null && ms > CODEC_FALLBACK.SLOW_MS && sample.cap >= CODEC_FALLBACK.MIN_CAP) slow++;
+    else slow = 0;
+    return { state: { slow: slow, lastMs: lastMs }, fallback: slow >= CODEC_FALLBACK.AFTER };
+  }
+
   /** 源尺寸 w×h 在画质档 level、清晰度 clarity 下的 scaleResolutionDownBy（≥1） */
   function encodeScale(w, h, level, clarity) {
     if (!(w > 0) || !(h > 0)) return 1;
@@ -741,7 +893,9 @@
     var transport = null;
     var pairs = {};
     var sources = {};
+    var codecs = {};
     var srcId = null;
+    var codecId = null;
     report.forEach(function (s) {
       var video = s.kind === 'video' || s.mediaType === 'video';
       if (direction === 'outbound' && s.type === 'outbound-rtp' && video) {
@@ -758,6 +912,9 @@
         o.impl = s.encoderImplementation || '';
         o.keyFrames = s.keyFramesEncoded || 0;
         o.pli = s.pliCount || 0;
+        o.qpSum = s.qpSum || 0;
+        o.encTime = s.totalEncodeTime || 0;
+        codecId = s.codecId || null;
       } else if (direction === 'outbound' && s.type === 'media-source' && video) {
         sources[s.id] = s;
       } else if (direction === 'inbound' && s.type === 'inbound-rtp' && video) {
@@ -774,6 +931,11 @@
         o.lost = s.packetsLost || 0;
         o.jitter = typeof s.jitter === 'number' ? Math.round(s.jitter * 1000) : null;
         o.impl = s.decoderImplementation || '';
+        o.qpSum = s.qpSum || 0;
+        o.decTime = s.totalDecodeTime || 0;
+        codecId = s.codecId || null;
+      } else if (s.type === 'codec') {
+        codecs[s.id] = s;
       } else if (s.type === 'transport') {
         transport = transport || s;
       } else if (s.type === 'candidate-pair') {
@@ -792,7 +954,34 @@
     }
     var pair = transport && transport.selectedCandidatePairId ? pairs[transport.selectedCandidatePairId] : null;
     if (pair && typeof pair.availableOutgoingBitrate === 'number') o.avail = pair.availableOutgoingBitrate;
+    o.codec = codecId && codecs[codecId] && codecs[codecId].mimeType ? String(codecs[codecId].mimeType) : '';
     return o;
+  }
+
+  /**
+   * 两次 pickVideoStats 之间的速率：{dt, cap, enc, qp, encMs, kbPerFrame, codec, capChanged}。
+   * 被控端用（每秒决定要不要降分辨率 / 换编码器），也用于日志。cap 在期间重新抓过屏时为 null。
+   */
+  function videoRates(prev, cur) {
+    var out = { dt: 0, cap: null, enc: 0, qp: null, encMs: null, kbPerFrame: null, codec: (cur && cur.codec) || '', capChanged: false };
+    if (!cur || !cur.has || !prev || !prev.has || !(cur.ts > prev.ts)) return out;
+    var dt = (cur.ts - prev.ts) / 1000;
+    out.dt = dt;
+    var frames = (cur.frames || 0) - (prev.frames || 0);
+    out.enc = frames > 0 ? frames / dt : 0;
+    if (cur.capFrames != null && prev.capFrames != null) {
+      if (prev.capId !== cur.capId) out.capChanged = true;
+      else out.cap = Math.max(0, (cur.capFrames - prev.capFrames) / dt);
+    }
+    if (frames > 0) {
+      var dq = (cur.qpSum || 0) - (prev.qpSum || 0);
+      if (dq > 0) out.qp = dq / frames;
+      var de = (cur.encTime || 0) - (prev.encTime || 0);
+      if (de > 0) out.encMs = de / frames * 1000;
+      var db = (cur.bytes || 0) - (prev.bytes || 0);
+      if (db > 0) out.kbPerFrame = db / frames / 1000;
+    }
+    return out;
   }
 
   function perSec(cur, prev, key, dt) {
@@ -837,6 +1026,11 @@
       var kf = (cur.keyFrames || 0) - (p.keyFrames || 0);
       var pli = (cur.pli || 0) - (p.pli || 0);
       if (kf > 0 || pli > 0) parts.push('关键帧 +' + kf + ' PLI +' + pli);
+      // 排查「卡」：QP 到顶 + 每帧很大 = 码率不够、编码器在丢帧；每帧编码耗时大 = CPU 跟不上
+      var r = videoRates(p, cur);
+      if (r.qp != null) parts.push('QP ' + Math.round(r.qp));
+      if (r.kbPerFrame != null) parts.push('每帧 ' + r.kbPerFrame.toFixed(1) + 'KB');
+      if (r.encMs != null) parts.push('编码耗时 ' + r.encMs.toFixed(1) + 'ms');
     } else {
       parts.push('接收 ' + perSec(cur, p, 'recvFrames', dt).toFixed(1) + 'fps');
       parts.push('解码 ' + perSec(cur, p, 'frames', dt).toFixed(1) + 'fps');
@@ -851,6 +1045,7 @@
       if (cur.jitter != null) parts.push('抖动 ' + cur.jitter + 'ms');
     }
     if (extra && typeof extra.cursor === 'number' && dt) parts.push('光标 ' + (extra.cursor / dt).toFixed(1) + '次/s');
+    if (cur.codec) parts.push(codecName(cur.codec));
     if (cur.impl) parts.push(cur.impl);
     return parts.join(' ');
   }
@@ -996,6 +1191,20 @@
     isCursorShape: isCursorShape,
     VIDEO_LOG_INTERVAL: VIDEO_LOG_INTERVAL,
     pickVideoStats: pickVideoStats,
+    videoRates: videoRates,
+    VIDEO_CODEC_PREFERENCE: VIDEO_CODEC_PREFERENCE,
+    VIDEO_CODEC_FALLBACK: VIDEO_CODEC_FALLBACK,
+    CONTENT_HINT: CONTENT_HINT,
+    DEGRADATION_PREFERENCES: DEGRADATION_PREFERENCES,
+    orderCodecs: orderCodecs,
+    codecName: codecName,
+    qpHigh: qpHigh,
+    AUTO_RES: AUTO_RES,
+    createAutoResState: createAutoResState,
+    autoResFactor: autoResFactor,
+    autoResStep: autoResStep,
+    CODEC_FALLBACK: CODEC_FALLBACK,
+    codecFallbackStep: codecFallbackStep,
     formatVideoLog: formatVideoLog,
     CHUNK_SIZE: CHUNK_SIZE,
     HIGH_WATER: HIGH_WATER,

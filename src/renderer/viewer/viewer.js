@@ -236,6 +236,7 @@
     if (st.sampler) { st.sampler.stop(); st.sampler = null; }
     renderPath(null);
     onAbr({ auto: false });
+    onAutoRes({ level: 0 });
     st.remoteCur = null;
     st.remoteCurKnown = false;
     st.remoteCurMovedAt = 0;
@@ -420,7 +421,8 @@
     if (st.phase === 'ended') return;
     var iceServers = session && Array.isArray(session.iceServers) ? session.iceServers : [];
     vlog('收到 offer，开始建立连接；ICE 服务器', iceServersText(iceServers));
-    var pc = new RTCPeerConnection({ iceServers: iceServers });
+    // max-bundle：只收集一套候选（与被控端一致，TURN 中转分配不翻倍）
+    var pc = new RTCPeerConnection({ iceServers: iceServers, bundlePolicy: 'max-bundle' });
     st.pc = pc;
     // 主进程已按 fmac 校验 offer 的 DTLS 指纹；连接建立后再用 getStats 核对 DTLS 实际握手的远端证书（纵深防御），
     // 通过前画面不显示、对方的 ctrl / file 消息排队、本端不发任何东西（主进程也不让读写剪贴板）
@@ -589,6 +591,7 @@
         case 'clip': onRemoteClip(msg.text); break;
         case 'toast': if (msg.msg) toast(String(msg.msg), 4000); break;
         case 'abr': if (typeof msg.bitrate === 'number' && typeof msg.ceiling === 'number') onAbr(msg); break;
+        case 'res-auto': onAutoRes(msg); break;
         case 'cur': onRemoteCursor(msg); break;
         case 'cur-caps': onCursorCaps(msg); break;
         case 'res-list': onResList(msg); break;
@@ -963,6 +966,29 @@
     if (typeof msg.loss === 'number') tip += '\n丢包率：' + (msg.loss * 100).toFixed(1) + '%';
     if (typeof msg.rtt === 'number') tip += '\nRTT：' + msg.rtt + ' ms';
     tip += '\n网络恢复后会自动回升';
+    el.title = tip;
+  }
+
+  /**
+   * 被控端编码跟不上（画面变化太快、码率或对方 CPU 不够）时临时降了编码分辨率：{level, w, h}。
+   * 先降码率 / 帧率，最后才降分辨率；画面平静后对方自动恢复，这里只负责提示。
+   */
+  function onAutoRes(msg) {
+    var el = $('st-autores');
+    var lv = Number(msg && msg.level) || 0;
+    var w = Math.round(Number(msg && msg.w)) || 0;
+    var h = Math.round(Number(msg && msg.h)) || 0;
+    if (lv <= 0) {
+      if (!el.hidden && st.phase === 'streaming') toast('画面已平静，已恢复清晰度', 2500);
+      el.hidden = true;
+      el.removeAttribute('title');
+      return;
+    }
+    var size = w > 0 && h > 0 ? w + '×' + h : '';
+    var tip = '画面变化太快，网络或对方电脑跟不上，为保持流畅已临时降低清晰度' + (size ? '（当前 ' + size + '）' : '') +
+      '\n滚动 / 拖动停下后会自动恢复';
+    if (el.hidden) toast('画面变化太快，已临时降低清晰度' + (size ? '到 ' + size : '') + '，停下后自动恢复', 4000);
+    el.hidden = false;
     el.title = tip;
   }
 
@@ -1626,7 +1652,9 @@
   });
 
   function disconnect() {
-    releaseAll();
+    // 先在页面里关掉连接（pc.close 会通知 TURN 服务器释放中转分配；直接关窗口不会，分配要 10 分钟后才过期，
+    // 连续重连几次就会因配额用完 486）。teardown 里会先 releaseAll
+    teardown();
     try { ED.close('user'); } catch (e) { /* ignore */ }
   }
 
@@ -1898,6 +1926,9 @@
     });
     syncFullScreen();
   }
+
+  // 关窗口（标题栏关闭 / 断开确认 / 退出程序）、重新连接（reload）时：先在页面里关掉连接，让 TURN 中转分配立即释放
+  window.addEventListener('beforeunload', function () { if (st.pc) teardown(); });
 
   init();
 })();

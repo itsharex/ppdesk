@@ -19,6 +19,8 @@
   // 控制端就看不到光标在动；单独发位置不依赖视频帧率，延迟只有一个 RTT。
   var CURSOR_POLL = 33;
   var CAPTURE_FPS = 60;
+  // 每秒看一次编码情况：编码跟不上时最后一步降分辨率（R.autoResStep）、AV1 太慢时退回 VP8（R.codecFallbackStep）
+  var PERF_INTERVAL = 1000;
 
   var state = {
     session: null,
@@ -46,12 +48,19 @@
     abr: null,               // 弱网自适应码率状态 {ceiling, bitrate, goodSince}
     abrPrev: null,           // 上次采样 {packetsSent, packetsLost}
     abrBusy: false,
+    autoRes: R.createAutoResState(), // 编码跟不上时我们自己降的分辨率级别（见 rtc-common autoResStep）
+    autoResSent: 0,          // 上次告诉控制端的级别
+    codecFb: null,           // AV1 编码太慢的计数（codecFallbackStep）
+    codecFallen: false,      // 已退回 VP8（或无法退回），本会话不再判断
+    perfPrev: null,          // 上次每秒采样（pickVideoStats）
+    perfBusy: false,
+    encSize: null,           // 当前编码尺寸 {w, h}
     cursorSent: undefined,   // 上次发给控制端的光标位置 {x,y}（0..1）/ null（不在当前显示器）
     cursorShapeSent: null,   // 上次发给控制端的指针形状（'arrow' / 'text' / …）
     cursorBusy: false,
     cursorCount: 0,          // 累计发出的光标更新数（视频日志里折算成每秒次数）
     vlog: null,              // 上次视频统计采样 {stats, cursor}
-    timers: { connect: null, disconnect: null, ping: null, clip: null, abr: null, iceLog: null, cursor: null, vlog: null, displays: null, resList: null },
+    timers: { connect: null, disconnect: null, ping: null, clip: null, abr: null, iceLog: null, cursor: null, vlog: null, displays: null, resList: null, perf: null },
     t0: Date.now(),          // 会话开始时间（日志里的关键时间点都相对它）
     iceKey: '',              // 上次记日志的选中候选对
     firstFrameLogged: false,
@@ -272,7 +281,8 @@
     }
     var track = state.track;
     if (track) {
-      try { track.contentHint = level === 'smooth' ? 'motion' : 'detail'; } catch (e) { /* ignore */ }
+      // 三档都按屏幕内容编码（见 rtc-common CONTENT_HINT）：0.1.8 流畅档用 motion，WebRTC 会自己把 720p 降到 480p / 360p
+      try { track.contentHint = R.CONTENT_HINT; } catch (e) { /* ignore */ }
       if (!ED.isFakeScreen && track.applyConstraints) {
         track.applyConstraints({ frameRate: { max: q.maxFramerate } }).catch(function () { /* 部分采集源不支持 */ });
       }
@@ -286,27 +296,147 @@
     var enc = params.encodings[0];
     enc.maxBitrate = state.abr.bitrate;
     enc.maxFramerate = q.maxFramerate;
-    // 编码尺寸：清晰度「自动」跟随画质档的宽度上限，选了原画 / 1080p / 720p 就按它（rtc-common encodeScale）
-    enc.scaleResolutionDownBy = R.encodeScale(size.w, size.h, level, state.clarity);
-    params.degradationPreference = level === 'smooth' ? 'maintain-framerate' : 'balanced';
-    try {
-      await sender.setParameters(params);
-    } catch (e) {
-      // 某些版本不允许改 degradationPreference，去掉重试
+    // 编码尺寸：清晰度「自动」跟随画质档的宽度上限，选了原画 / 1080p / 720p 就按它（rtc-common encodeScale）；
+    // 编码跟不上时再乘上自动降级的倍数（最后手段，见 perfTick）
+    enc.scaleResolutionDownBy = R.encodeScale(size.w, size.h, level, state.clarity) * R.autoResFactor(state.autoRes);
+    // 帧率和分辨率都不让 WebRTC 自己降（旧版本不认 maintain-framerate-and-resolution 时退到 maintain-resolution，再不行就不设）
+    var prefs = R.DEGRADATION_PREFERENCES.concat([null]);
+    var used = null;
+    var lastErr = null;
+    for (var i = 0; i < prefs.length; i++) {
       try {
-        var p2 = sender.getParameters();
+        var p2 = i === 0 ? params : sender.getParameters();
         if (!p2.encodings || !p2.encodings.length) p2.encodings = [{}];
         p2.encodings[0].maxBitrate = enc.maxBitrate;
         p2.encodings[0].maxFramerate = enc.maxFramerate;
         p2.encodings[0].scaleResolutionDownBy = enc.scaleResolutionDownBy;
+        if (prefs[i]) p2.degradationPreference = prefs[i];
         await sender.setParameters(p2);
-      } catch (e2) {
-        log('设置画质失败', e2);
-        return;
+        used = prefs[i] || '默认';
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
       }
     }
+    if (lastErr) {
+      log('设置画质失败', lastErr);
+      return;
+    }
+    state.encSize = { w: Math.round(w / enc.scaleResolutionDownBy), h: Math.round(size.h / enc.scaleResolutionDownBy) };
     log('画质', level, '清晰度', state.clarity, 'bitrate', enc.maxBitrate, 'fps', q.maxFramerate, 'scale', enc.scaleResolutionDownBy.toFixed(2),
-      '编码 ' + Math.round(w / enc.scaleResolutionDownBy) + '×' + Math.round(size.h / enc.scaleResolutionDownBy), why ? '（' + why + '）' : '');
+      '编码 ' + state.encSize.w + '×' + state.encSize.h, '降级策略 ' + used,
+      state.autoRes.level ? '自动降分辨率 ' + state.autoRes.level + ' 级' : '', why ? '（' + why + '）' : '');
+  }
+
+  // ---------------------------------------------------------------- 编码器 / 最后才降分辨率
+
+  /** 发 offer 前：发送端编码器优先 AV1，对方不支持时协商到 VP8（rtc-common VIDEO_CODEC_PREFERENCE） */
+  function preferCodecs(pc, sender) {
+    var tr = null;
+    try { tr = pc.getTransceivers().find(function (t) { return t.sender === sender; }); } catch (e) { /* ignore */ }
+    if (!tr || typeof tr.setCodecPreferences !== 'function') return;
+    // setCodecPreferences 要求列表里的编码器在本端能力里；先用发送能力，不认就用接收能力
+    var sources = [
+      window.RTCRtpSender && RTCRtpSender.getCapabilities ? RTCRtpSender.getCapabilities('video') : null,
+      window.RTCRtpReceiver && RTCRtpReceiver.getCapabilities ? RTCRtpReceiver.getCapabilities('video') : null
+    ];
+    for (var i = 0; i < sources.length; i++) {
+      var caps = sources[i];
+      if (!caps || !Array.isArray(caps.codecs) || !caps.codecs.length) continue;
+      try {
+        var list = R.orderCodecs(caps.codecs);
+        tr.setCodecPreferences(list);
+        var names = [];
+        list.forEach(function (c) { var n = R.codecName(c.mimeType); if (n && !/^(RTX|RED|ULPFEC|FLEXFEC-03)$/.test(n) && names.indexOf(n) < 0) names.push(n); });
+        log('编码器优先顺序', names.join(' > '));
+        return;
+      } catch (e) {
+        log('设置编码器优先顺序失败', e);
+      }
+    }
+  }
+
+  /** 告诉控制端当前是否因编码跟不上临时降了分辨率（控制端统计栏提示）。旧版控制端不认识，忽略 */
+  function sendAutoRes(force) {
+    var lv = state.autoRes.level;
+    if (!force && lv === state.autoResSent) return;
+    var sz = state.encSize || {};
+    if (R.sendJson(state.ctrl, { t: 'res-auto', level: lv, w: lv ? sz.w || 0 : 0, h: lv ? sz.h || 0 : 0 })) state.autoResSent = lv;
+  }
+
+  /** 控制端换画质档 / 清晰度：用户的选择优先，自动降级从头开始 */
+  function resetAutoRes() {
+    state.autoRes = R.createAutoResState();
+    state.perfPrev = null;
+  }
+
+  /** AV1 编码太慢（CPU 不够）：不重新协商，直接用 setParameters 把编码器换成 VP8 */
+  async function fallbackCodec(r, ms) {
+    state.codecFallen = true;
+    var sender = state.sender;
+    if (!sender) return;
+    var params = sender.getParameters();
+    var want = String(R.VIDEO_CODEC_FALLBACK).toLowerCase();
+    var c = (params.codecs || []).find(function (x) { return String(x.mimeType || '').toLowerCase() === want; });
+    if (!c || !params.encodings || !params.encodings.length) {
+      log('AV1 编码太慢，但对方没有协商 ' + R.codecName(want) + '，不退回');
+      return;
+    }
+    var codec = { mimeType: c.mimeType, clockRate: c.clockRate };
+    if (c.sdpFmtpLine) codec.sdpFmtpLine = c.sdpFmtpLine;
+    params.encodings[0].codec = codec;
+    try {
+      await sender.setParameters(params);
+      log('AV1 每帧编码 ' + Math.round(ms != null ? ms : r.encMs) + 'ms、只有 ' + r.enc.toFixed(1) + 'fps（采集 ' + r.cap.toFixed(1) + 'fps），CPU 跟不上，改用 ' + R.codecName(want));
+      state.perfPrev = null;
+      state.autoRes = R.createAutoResState();
+      await applyQuality(state.quality, '改用 ' + R.codecName(want));
+      sendAutoRes();
+    } catch (e) {
+      log('切换编码器失败', e);
+    }
+  }
+
+  /**
+   * 每秒：采集帧率、编码帧率、QP、编码耗时 →
+   * 1) AV1 每帧编码太慢（CPU 不够）退回 VP8；
+   * 2) 编码帧率持续掉到 20 以下且 QP 到顶 / 编码器满负荷时，逐级降编码分辨率并提示；画面平静或编码很宽裕后逐级恢复。
+   * 码率不够时先降码率 / 帧率（编码器自己做），分辨率是最后才降的。
+   */
+  async function perfTick() {
+    var pc = state.pc;
+    if (!pc || !state.sender || state.perfBusy || pc.connectionState !== 'connected') return;
+    state.perfBusy = true;
+    try {
+      var cur = R.pickVideoStats(await pc.getStats(), 'outbound');
+      var prev = state.perfPrev;
+      state.perfPrev = cur;
+      if (!prev) return;
+      var r = R.videoRates(prev, cur);
+      if (r.cap == null || !r.dt) return; // 期间重新抓屏
+      var busy = r.encMs != null && r.enc > 0 && r.encMs * r.enc >= 700; // 编码耗时占了七成以上的时间
+      if (!state.codecFallen) {
+        var f = R.codecFallbackStep(state.codecFb, r);
+        state.codecFb = f.state;
+        if (f.fallback) { await fallbackCodec(r, f.state.lastMs); return; }
+        if (f.state.slow > 0) return; // AV1 可能太慢：先看要不要换 VP8，这期间不降分辨率
+      }
+      var step = R.autoResStep(state.autoRes, { cap: r.cap, enc: r.enc, qp: r.qp, codec: r.codec, busy: busy, encMs: r.encMs }, Date.now());
+      state.autoRes = step.state;
+      if (step.changed) {
+        log(step.action === 'down' ? '编码跟不上，降低分辨率' : '编码跟得上了，恢复分辨率',
+          '级别 ' + step.state.level, '采集 ' + r.cap.toFixed(1) + 'fps', '编码 ' + r.enc.toFixed(1) + 'fps',
+          'QP ' + (r.qp == null ? '-' : Math.round(r.qp)), '编码耗时 ' + (r.encMs == null ? '-' : r.encMs.toFixed(1) + 'ms'), R.codecName(r.codec));
+        state.perfPrev = null; // 改尺寸后重新计
+        await applyQuality(state.quality, step.action === 'down' ? '编码跟不上，自动降分辨率' : '自动恢复分辨率');
+        sendAutoRes();
+      }
+    } catch (e) {
+      /* getStats 失败忽略 */
+    } finally {
+      state.perfBusy = false;
+    }
   }
 
   // ---------------------------------------------------------------- 弱网自适应码率
@@ -540,7 +670,8 @@
   function setClarity(v) {
     if (!R.isClarity(v) || v === state.clarity) return;
     state.clarity = v;
-    applyQuality(state.quality, '控制端选择清晰度');
+    resetAutoRes();
+    applyQuality(state.quality, '控制端选择清晰度').then(function () { sendAutoRes(); });
   }
 
   function watchTrack(track) {
@@ -661,7 +792,8 @@
         if (R.isQuality(msg.level)) {
           var wasAuto = !!(state.abr && state.abr.bitrate < state.abr.ceiling);
           state.abr = null; // 用户重新选档：从新档位上限开始自适应
-          applyQuality(msg.level, '控制端选择').then(function () { if (wasAuto) sendAbr(null); });
+          resetAutoRes();
+          applyQuality(msg.level, '控制端选择').then(function () { if (wasAuto) sendAbr(null); sendAutoRes(); });
         }
         break;
       default:
@@ -687,6 +819,8 @@
     }, PING_INTERVAL);
     startClipboardPoll();
     state.timers.abr = setInterval(abrTick, R.ABR.INTERVAL);
+    state.timers.perf = setInterval(perfTick, PERF_INTERVAL);
+    if (state.autoRes.level) sendAutoRes(true);
     state.timers.cursor = setInterval(pollCursor, CURSOR_POLL);
     videoLogTick(true);
     state.timers.vlog = setInterval(videoLogTick, R.VIDEO_LOG_INTERVAL);
@@ -1048,7 +1182,11 @@
           close(data.reason || 'peer-closed');
           break;
         case 'bye':
+          // 主进程结束会话、马上要销毁本窗口：先关掉连接（pc.close 会给 TURN 服务器发释放请求，
+          // 直接销毁窗口则中转分配要等 10 分钟才过期，连续重连几次就会 486 配额用完），关完告诉主进程
+          state.closing = true;
           cleanup();
+          if (typeof ED.tornDown === 'function') { try { ED.tornDown(); } catch (e) { /* ignore */ } }
           break;
         default:
           break;
@@ -1094,7 +1232,11 @@
     log('抓屏已开始', since(), state.current.width + '×' + state.current.height, '缩放', state.current.scaleFactor || 1,
       '采集轨道', (ts.width || '?') + '×' + (ts.height || '?') + '@' + (ts.frameRate || '?') + 'fps');
 
-    var pc = new RTCPeerConnection({ iceServers: Array.isArray(state.session.iceServers) ? state.session.iceServers : [] });
+    // max-bundle：视频和数据通道共用一条传输，只收集一套候选（balanced 时每段各一套：中转分配翻倍，TURN 配额很快用完）
+    var pc = new RTCPeerConnection({
+      iceServers: Array.isArray(state.session.iceServers) ? state.session.iceServers : [],
+      bundlePolicy: 'max-bundle'
+    });
     state.pc = pc;
     state.iceQueue = R.createIceQueue(pc);
     var gathered = [];
@@ -1118,6 +1260,7 @@
     pc.oniceconnectionstatechange = function () { log('iceConnectionState', pc.iceConnectionState, since()); };
 
     state.sender = pc.addTrack(state.track, stream);
+    preferCodecs(pc, state.sender);
     setupGate();
     setupChannels(pc);
 

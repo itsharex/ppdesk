@@ -36,6 +36,8 @@ const AUTH_TIMEOUT_MS = 2 * 60 * 1000; // 待验证会话最长保留时间（�
 const CONNECT_TIMEOUT_MS = 30 * 1000;
 const PRESENCE_INTERVAL_MS = 30 * 1000;
 const MAX_QUEUE = 500;
+// 被控会话结束时等 host 页面关掉 RTCPeerConnection（释放 TURN 中转分配）的最长时间，超时直接销毁窗口
+const HOST_TEARDOWN_MS = 500;
 const MAX_SIGNAL_BYTES = 60 * 1024;
 const MAX_OPEN_FILES = 8;
 // DTLS 核对通过后等输入直连 port 交付完再回复 host 页面的最长时间（子进程通常在页面加载时已预先启动好，1~2ms 就交付完）
@@ -138,6 +140,7 @@ class SessionManager extends EventEmitter {
     this.globalFailures = []; // ts（所有控制端）
     this.globalLockUntil = 0;
     this.pendingByes = []; // 信令离线时没发出去的 bye，重新上线后补发
+    this.hostTeardowns = new Map(); // host webContents id -> {finish, timer}（见 _destroyHostWindow）
     this.presence = Object.create(null); // id -> boolean
     this.presenceWaiters = [];
     this.overlay = null;
@@ -992,8 +995,10 @@ class SessionManager extends EventEmitter {
     }
     for (const id of Array.from(h.files.keys())) this.hostSaveFileAbort(h, id);
     if (h.win && !h.win.isDestroyed()) {
-      this.wcRoles.delete(h.win.webContents.id);
-      h.win.destroy();
+      const win = h.win;
+      // 先注销角色：之后 host 页面的任何 IPC（输入、文件、剪贴板……）都认不出、不执行
+      this.wcRoles.delete(win.webContents.id);
+      this._destroyHostWindow(win, h.subscribed && h.pageLoaded);
     }
     h.win = null;
     this.hosts.delete(h.connId);
@@ -1001,6 +1006,40 @@ class SessionManager extends EventEmitter {
     this._updateOverlay();
     this._changed();
     this.log('被控会话结束', h.connId, reason);
+  }
+
+  /**
+   * 销毁被控会话窗口。直接 destroy 时页面里的 RTCPeerConnection 来不及 close，TURN 中转分配不会释放、
+   * 要等 coturn 10 分钟后过期（每台设备配额只有几个，连续重连几次就 486）。所以页面在线时先发 {kind:'bye'}，
+   * 页面 pc.close() 后回 session:tornDown 再销毁；最多等 HOST_TEARDOWN_MS。
+   */
+  _destroyHostWindow(win, pageAlive) {
+    if (!win || win.isDestroyed()) return;
+    const wc = win.webContents;
+    if (!pageAlive || wc.isDestroyed() || wc.isCrashed()) {
+      win.destroy();
+      return;
+    }
+    const wcId = wc.id;
+    const finish = () => {
+      const p = this.hostTeardowns.get(wcId);
+      if (!p) return;
+      this.hostTeardowns.delete(wcId);
+      clearTimeout(p.timer);
+      if (!win.isDestroyed()) win.destroy();
+    };
+    this.hostTeardowns.set(wcId, { finish, timer: setTimeout(finish, HOST_TEARDOWN_MS) });
+    try {
+      wc.send('session:signal', { kind: 'bye' });
+    } catch (_) {
+      finish();
+    }
+  }
+
+  /** host 页面已关掉连接（session:tornDown） */
+  hostTornDown(wc) {
+    const p = wc ? this.hostTeardowns.get(wc.id) : null;
+    if (p) p.finish();
   }
 
   // ---- host IPC ----

@@ -43,7 +43,7 @@ services:
       MAX_PORT: ${MAX_PORT:-49999}
       MAX_BPS: ${MAX_BPS:-3000000}
       BPS_CAPACITY: ${BPS_CAPACITY:-0}
-      USER_QUOTA: ${USER_QUOTA:-12}
+      USER_QUOTA: ${USER_QUOTA:-24}
       TOTAL_QUOTA: ${TOTAL_QUOTA:-300}
     volumes:
       - ./coturn/turnserver.conf.template:/etc/coturn/turnserver.conf.template:ro

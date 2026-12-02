@@ -21,6 +21,8 @@
 //                     （--no-deploy 跳过），以独立 userData / 设备 ID 启动，测完停掉；安装版不受影响
 //   --viewer-data <dir> 控制端 userData 目录，默认固定的 <tmp>/ppdesk-lat-viewer（沿用同一个设备 ID；
 //                     每次用新目录会注册新设备，连跑几次就被服务器「新设备注册过于频繁」拒绝）
+//   --root <dir>      用另一份代码（例如主工作区 / 旧版本的检出）当控制端、部署到开发版被控端，做新旧对比；默认本仓库。
+//                     gwin 上的开发版目录可用环境变量 PPDESK_GWIN_DEV 换（见 gwin.mjs）
 //   --viewer-args "…" 控制端（本机开发版）额外的 Chromium 命令行参数，例如对比时关掉默认的 WebRTC 低延迟设置：
 //                     --viewer-args "--force-fieldtrials=PPDeskBaseline/On/"
 import { _electron as electron } from 'playwright';
@@ -56,12 +58,14 @@ function parseArgs(argv) {
     else if (a === '--no-deploy') o.deploy = false;
     else if (a === '--viewer-data') o.viewerData = next();
     else if (a === '--viewer-args') o.viewerArgs = next().split(' ').filter(Boolean);
+    else if (a === '--root') o.root = path.resolve(next());
     else { console.error('未知参数', a); process.exit(2); }
   }
   return o;
 }
 
 const opt = parseArgs(process.argv.slice(2));
+const APP_ROOT = opt.root || ROOT;
 const t0 = Date.now();
 const log = (...a) => console.log(`[${((Date.now() - t0) / 1000).toFixed(1)}s]`, ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -92,7 +96,7 @@ async function main() {
   if (opt.ssh) {
     if (opt.devHost) {
       gwin.useDevHost();
-      if (opt.deploy) log('部署开发版被控端', (await gwin.deployDevHost(opt.ssh, ROOT)).trim());
+      if (opt.deploy) log('部署开发版被控端', (await gwin.deployDevHost(opt.ssh, APP_ROOT)).trim());
       log('启动开发版被控端', (await gwin.startDevHost(opt.ssh, opt.hostCdp ? '--remote-debugging-port=9222 --inspect=9229' : '')).trim());
     }
     await waitIdle();
@@ -115,12 +119,12 @@ async function main() {
   const env = { ...process.env, PPDESK_SERVER: opt.server, PPDESK_USER_DATA: userData };
   delete env.ELECTRON_RUN_AS_NODE;
   const app = await electron.launch({
-    args: [ROOT, '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', '--disable-background-timer-throttling', ...(opt.viewerArgs || [])],
-    cwd: ROOT,
+    args: [APP_ROOT, '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', '--disable-background-timer-throttling', ...(opt.viewerArgs || [])],
+    cwd: APP_ROOT,
     env,
     timeout: 60000,
   });
-  const result = { label: opt.label, devHost: !!opt.devHost, viewerArgs: opt.viewerArgs || [], startedAt: new Date().toISOString(), id, server: opt.server, host: opt.ssh || null, runs: [] };
+  const result = { label: opt.label, root: APP_ROOT, devHost: !!opt.devHost, viewerArgs: opt.viewerArgs || [], startedAt: new Date().toISOString(), id, server: opt.server, host: opt.ssh || null, runs: [] };
   let probeLog = '';
   try {
     const main = await app.firstWindow();

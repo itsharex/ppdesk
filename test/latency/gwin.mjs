@@ -7,7 +7,10 @@ const PRELUDE = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPrefe
 // 被控端用的是安装版（默认）还是 gwin 上的开发版（useDevHost()：%USERPROFILE%\\ppdev\\rt-dev，独立 userData 和设备 ID，
 // 与安装版同时运行、互不影响；用来在真机上测改过的被控端代码）
 const INSTALLED_DIR = '$env:APPDATA\\PP远程';
-export const DEV_ROOT = '$env:USERPROFILE\\ppdev';
+// 开发版目录名 = exe 名（默认 ppdev：%USERPROFILE%\\ppdev\\rt-dev\\ppdev.exe）。几个任务要各用一份时设 PPDESK_GWIN_DEV=xxx
+// （%USERPROFILE%\\xxx\\rt-dev\\xxx.exe、userData 在 xxx\\ud），进程名、计划任务名也随之不同，互不影响
+const DEV_NAME = /^[A-Za-z0-9_-]{1,32}$/.test(process.env.PPDESK_GWIN_DEV || '') ? process.env.PPDESK_GWIN_DEV : 'ppdev';
+export const DEV_ROOT = '$env:USERPROFILE\\' + DEV_NAME;
 const DEV_DIR = DEV_ROOT + '\\ud';
 let APPDATA_DIR = INSTALLED_DIR;
 let devHost = false;
@@ -175,30 +178,32 @@ export async function deployDevHost(host, root) {
     `tar xzf "${DEV_ROOT}\\src.tgz" -C $app; if ($LASTEXITCODE) { throw 'tar 失败' }; 'deployed'`);
 }
 
+function devTask() { return DEV_NAME === 'ppdev' ? 'pp-lat-dev' : 'pp-lat-' + DEV_NAME; }
+
 /** 停掉开发版被控端（不碰安装版） */
 export function stopDevHost(host) {
-  return ps(host, `Get-Process ppdev -ErrorAction SilentlyContinue | Stop-Process -Force; ` +
-    `Unregister-ScheduledTask -TaskName 'pp-lat-dev' -Confirm:$false -ErrorAction SilentlyContinue; 'stopped'`);
+  return ps(host, `Get-Process ${DEV_NAME} -ErrorAction SilentlyContinue | Stop-Process -Force; ` +
+    `Unregister-ScheduledTask -TaskName '${devTask()}' -Confirm:$false -ErrorAction SilentlyContinue; 'stopped'`);
 }
 
 /** 在桌面会话里（重新）启动开发版被控端；args 例如 '--remote-debugging-port=9222 --inspect=9229' */
 export async function startDevHost(host, args = '', { user = 'ppadmin' } = {}) {
   const script = `
 $root = "${DEV_ROOT}"; $ud = "${DEV_DIR}"; $log = "$ud\\logs\\ppdesk.log"
-Get-Process ppdev -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process ${DEV_NAME} -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 1000
 $before = 0; if (Test-Path $log) { $before = @(Get-Content $log -Encoding UTF8).Count }
-$cmd = "@echo off\`r\`nset PPDESK_USER_DATA=$ud\`r\`nstart \`"\`" \`"$root\\rt-dev\\ppdev.exe\`" ${args}\`r\`n"
+$cmd = "@echo off\`r\`nset PPDESK_USER_DATA=$ud\`r\`nstart \`"\`" \`"$root\\rt-dev\\${DEV_NAME}.exe\`" ${args}\`r\`n"
 [IO.File]::WriteAllText("$root\\start-dev.cmd", $cmd, (New-Object Text.UTF8Encoding $false))
 $a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c \`"$root\\start-dev.cmd\`""
 $p = New-ScheduledTaskPrincipal -UserId '${user}' -LogonType Interactive
-Register-ScheduledTask -TaskName 'pp-lat-dev' -Action $a -Principal $p -Force | Out-Null
-Start-ScheduledTask -TaskName 'pp-lat-dev'
+Register-ScheduledTask -TaskName '${devTask()}' -Action $a -Principal $p -Force | Out-Null
+Start-ScheduledTask -TaskName '${devTask()}'
 for ($i = 0; $i -lt 60; $i++) {
   Start-Sleep -Milliseconds 500
   if (Test-Path $log) { $t = Get-Content $log -Encoding UTF8 | Select-Object -Skip $before; if (($t -join "\`n") -match '已注册，设备 ID') { break } }
 }
-Get-Process ppdev -ErrorAction SilentlyContinue | select -First 1 | % { 'PID ' + $_.Id }
+Get-Process ${DEV_NAME} -ErrorAction SilentlyContinue | select -First 1 | % { 'PID ' + $_.Id }
 Get-Content $log -Encoding UTF8 -Tail 3
 `;
   return ps(host, script, 90000);

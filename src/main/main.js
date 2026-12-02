@@ -803,6 +803,14 @@ function registerIpc() {
     sm.hostClose(r.sess, isStr(reason, 64) ? reason : 'host-closed');
   });
 
+  // 被控会话结束时，主进程先让 host 页面关掉连接（释放 TURN 中转分配）再销毁窗口；页面关完发这个，不必等超时。
+  // 这时会话已结束、角色已注销（checkSender 认不出），只按发送方 webContents 找正在等它的窗口，别的什么也不做
+  ipcMain.on('session:tornDown', (event) => {
+    const frame = event.senderFrame;
+    if (!frame || frame !== event.sender.mainFrame || !isOwnPage(frame.url, ROLE_DIR.host)) return;
+    if (sm) sm.hostTornDown(event.sender);
+  });
+
   // ===== overlay =====
   handle('overlay:getSessions', ['overlay'], () => sm.getOverlaySessions());
 

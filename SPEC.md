@@ -108,7 +108,7 @@ ppdesk/
 5. 若开启 requireConfirm → 被控端弹系统对话框「设备 XXX 请求远程控制本机，是否允许？」（30 秒超时拒绝，reason `'rejected'`）。确认返回后再检查一次「允许远程协助」。
 6. 成功 → `{kind:'auth-result', ok:true, via: type, confirm: HMAC(K,'host-confirm')}`，并向服务器发 `session-active`。控制端主进程校验 confirm，不通过 → bye（reason `'insecure'`）。被控端主进程创建 host 窗口，host 窗口创建 RTCPeerConnection、加视频轨、建 DataChannel，发 `{kind:'offer', sdp}`；**被控端主进程附加 `fmac = HMAC(K, 'fp|offer|' + SDP 中排序后的 DTLS 指纹)`**，控制端主进程校验通过才交给 viewer；控制端回 `{kind:'answer', sdp}`，同样由控制端主进程附加 `fmac`（role `answer`），被控端主进程校验。任一方校验失败 → bye（reason `'insecure'`）。**纵深防御**（防「fmac 提取指纹的规则」与「WebRTC 解析 SDP 的规则」不一致被利用）：① 收到的 offer/answer 先过 `auth.inspectSdp` 严格检查——只允许可打印 ASCII、每行以 `\n` 或 `\r\n` 结尾（孤立 `\r`、U+2028/2029/0085 等一律拒绝）、指纹行必须严格是 `a=fingerprint:<sha-*> <XX:..>`，严格解析出的指纹集合必须与 fmac 覆盖的集合完全一致，`sdp` 只接受字符串；每个会话只认第一份 offer/answer；② 渲染进程 `setRemoteDescription` 后，Chromium 实际解析出的指纹（`remoteDescription.sdp`）必须都在主进程随信令给出的认证集合 `fps` 里；③ `connectionState=connected` 后渲染进程用 getStats 读 DTLS 远端证书（transport.remoteCertificateId），经 `session:verifyDtls` 交主进程核对（`auth.dtlsCertMatches`）。核对通过前：双方渲染进程对方发来的 ctrl / input / file 消息排队不处理、控制端不显示画面也不发任何消息，主进程拒绝注入键鼠、写文件、改分辨率、读写剪贴板、读光标、显示悬浮条；任一层失败 → bye（reason `'insecure'`）。核对在 connected 后 1~2ms 完成，首帧耗时不变；被控端视频不在编码层拦（静止画面会等不到首帧），核对实际总是先于首帧（首帧在 connected 后约 50ms 以上）。双方 `{kind:'ice', candidate}`（candidate 为 `RTCIceCandidate.toJSON()`）。
 7. 渲染进程只能发：viewer `answer/ice/hangup`，host `offer/ice/hangup`；`challenge/auth/auth-result` 只由主进程生成。认证通过前，控制端主进程只把 challenge/auth-result 交给 viewer。
-8. 任一方结束发服务器 `bye`。控制端在验证阶段放弃时发 `{kind:'hangup'}`，被控端立即释放待验证名额。关闭「允许他人远程协助」会立即结束所有被控会话（进行中的 reason `'host-disabled'`）。会话结束后若 `refreshAfterSession` 则被控端刷新临时码。
+8. 任一方结束发服务器 `bye`。控制端在验证阶段放弃时发 `{kind:'hangup'}`，被控端立即释放待验证名额。**结束时先在页面里 `pc.close()` 再关窗口**（直接销毁窗口时 TURN 中转分配不会释放，要等 coturn 10 分钟后过期，配额小时连续重连就 486）：控制端「断开」先 teardown 再关窗口，窗口关闭 / 重新加载时 `beforeunload` 里 teardown；被控端主进程 `_endHost` 先给 host 页面发本地事件 `{kind:'bye'}`，页面关掉连接后回 `session:tornDown`（`ppdesk.tornDown()`），主进程收到或最多等 500ms 再销毁窗口（期间页面角色已注销，其它 IPC 一律不执行）。关闭「允许他人远程协助」会立即结束所有被控会话（进行中的 reason `'host-disabled'`）。会话结束后若 `refreshAfterSession` 则被控端刷新临时码。
 
 ## 5. DataChannel
 
@@ -138,6 +138,7 @@ host 创建三个通道：
 | H→C | `{t:'toast', msg}` |
 | H→C | `{t:'abr', auto, bitrate, ceiling, loss, rtt}` 弱网自适应码率状态变化时发送：`auto` 为 bitrate < ceiling（档位上限），viewer 统计栏显示「自动降码率」，悬停显示丢包率/RTT |
 | H→C | `{t:'cur', x, y, s?}` / `{t:'cur', hide:true}` 被控端本机光标在当前显示器上的位置（0..1），host 每 33ms 查一次主进程（`screen.getCursorScreenPoint`），位置或形状变化才发；不在当前显示器上发 hide。`s` 为指针形状，只在变化时带：`arrow` / `text` / `hand` / `wait` / `progress` / `crosshair` / `move` / `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` / `not-allowed` / `help` / `none`（目前只有 Windows host 能取到：常驻 PowerShell 子进程调 GetCursorInfo，见 `src/main/cursor-shape.js`）。对方自己移动鼠标时由控制端画出来（见第 9 节） |
+| H→C | `{t:'res-auto', level, w, h}` 编码跟不上时被控端临时降了编码分辨率（level 1/2，w×h 为当前编码尺寸）/ 恢复（level 0）时发送，viewer 统计栏显示「临时降清晰度」并 toast 一次；旧版控制端忽略（见下文「编码与最后才降分辨率」） |
 | H→C | `{t:'cur-caps', inFrame}` ctrl 打开时发：抓屏画面里是否带系统指针。Electron 的抓屏一定带（Chromium 把指针画进画面，关不掉），只有假屏幕 desktop 模式为 false；旧版 host 不发，控制端按 true 处理 |
 | 双向 | `{t:'ping', ts}` / `{t:'pong', ts}` 测延迟，2s 一次 |
 
@@ -145,6 +146,14 @@ host 创建三个通道：
 
 ### 弱网自适应码率（host）
 host 每 2s 读 `getStats` 的视频 `outbound-rtp.packetsSent` 与 `remote-inbound-rtp.packetsLost / roundTripTime`，按两次采样差值算丢包率（发包 < 20 个不判断），在用户所选画质档位的 `maxBitrate` 之下调整编码器 `maxBitrate`：丢包 > 5% 立即降 30%（下限 max(300 Kbps, 档位 10%)）；丢包 < 1% 持续 10s 后每 2s 回升档位上限的 10%，直到上限；1%~5% 保持并重新计时。用户切换画质档位时从新档位上限重新开始；切换显示器保留当前自适应码率。纯逻辑在 `rtc-common.js`（`computeLossRate` / `createAbrState` / `abrStep`），有单元测试。
+
+### 编码与最后才降分辨率（host，0.1.9）
+- 编码器：host 在 offer 前对视频 transceiver `setCodecPreferences`，顺序 AV1 > VP8 > 其余（`rtc-common` `VIDEO_CODEC_PREFERENCE` / `orderCodecs`）。对方不支持 AV1（如 Rust 版控制端只有 H.264 / VP8）时自动协商到 VP8。gwin 实测（4 核无 GPU，1080p，均衡档 5 Mbps）：中速滚动 VP8 只有约 6fps（滚动内容预测不好，QP 到顶每帧仍 40–60KB，被码率卡住），AV1 约 34fps、码率 1.5 Mbps；但快速滚动时 AV1 每帧编码 110–140ms，CPU 不够，要退回 VP8 再降分辨率。
+- AV1 太慢退回 VP8：每秒读 `outbound-rtp`，AV1 每帧平均编码耗时 > 50ms（撑不住 20fps；一秒一帧都出不来时沿用上次的耗时）且画面在变（采集 ≥ 15fps）连续 3 秒，用 `setParameters` 把 `encodings[0].codec` 换成已协商的 VP8（不重新协商），本会话不再判断（`codecFallbackStep`）。
+- 三档都 `contentHint='detail'`（屏幕内容）、`degradationPreference='maintain-framerate-and-resolution'`（不认时退到 `maintain-resolution`）：码率不够时由编码器降画质 / 丢帧，WebRTC 不再自己降分辨率（0.1.8 流畅档 motion + maintain-framerate 会把 720p 降到 480p / 360p）。
+- 最后手段（`autoResStep`，每秒一次）：采集 ≥ 24fps、编码 < 20fps，且 QP 很高（VP8 ≥ 90、VP9 / AV1 ≥ 150、H.264 ≥ 40）或编码耗时占满七成以上，连续 2 秒 → 在画质档 / 清晰度算出的缩放上再乘 1.2（1080→900），仍不够再乘 1.5（→720），发 `res-auto` 给控制端提示（AV1 疑似太慢、正在判断要不要换 VP8 的几秒内不降，先换编码器）；降级后至少保持 15 秒，且连续 5 秒「平静」（采集 < 12fps）或「编码很宽裕」（编码跟上采集、QP 不到上面阈值的 2/3、按恢复后像素数折算每秒编码耗时 ≤ 500ms）才逐级恢复；恢复后 30 秒内又降，保持时间翻倍（最多 120 秒）。控制端换画质档或清晰度时清零。
+- 日志：host 每 10 秒的 `[视频]` 行带 QP、每帧大小、每帧编码耗时、编码器名称（`videoRates`），排查「卡」时可直接看出是码率不够（QP 到顶、每帧大）还是 CPU 不够（编码耗时大）。
+- 两端 `RTCPeerConnection` 都用 `bundlePolicy:'max-bundle'`：只收集一套候选，TURN 中转分配每端每会话 3 个（udp/tcp/tls），0.1.8 的 balanced 是 6 个。
 
 ### 分辨率（控制端工具栏「分辨率」菜单）
 - **A. 对方屏幕分辨率**（改被控端系统设置）：被控端列出当前显示器支持的分辨率（`src/main/resolution.js` `filterModes`：按宽×高去重、面积降序，只留与当前刷新率相差 ≤1.5Hz、色深相同、宽 ≥1024 的档，当前值总保留；标「当前」「推荐」——mac 用系统 default 标志，Windows 取面积最大的一档）。「匹配本地窗口」（`rtc-common` `pickMatch`）：不超过本地窗口 CSS 尺寸（放不下时用本地屏幕尺寸）、宽高比最接近（比例相差 1% 内取面积大的）的一档。
