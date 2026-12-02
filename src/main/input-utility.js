@@ -198,6 +198,11 @@ function createInputUtility(o) {
     return true;
   }
 
+  /** 预先启动子进程（不交付 port）；失败照常计数，下次 attach 时按规则重试或回退主进程注入 */
+  function warm() {
+    ensure().catch(() => {});
+  }
+
   function detach(connId, why) {
     if (!attached.has(connId)) return;
     attached.delete(connId);
@@ -228,7 +233,7 @@ function createInputUtility(o) {
 
   if (enabled) log('已启用（' + (process.env.PPDESK_INPUT_UTILITY ? `PPDESK_INPUT_UTILITY=${process.env.PPDESK_INPUT_UTILITY}` : '平台默认') + '）');
 
-  return { enabled, attach, detach, displaysChanged, stop, isAttached: (connId) => attached.has(connId) };
+  return { enabled, warm, attach, detach, displaysChanged, stop, isAttached: (connId) => attached.has(connId) };
 }
 
 /** 显示器表：给子进程做坐标换算 / 光标位置。Windows 上附带每个显示器的物理像素矩形（dipToScreenRect） */

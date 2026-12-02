@@ -38,6 +38,8 @@ const PRESENCE_INTERVAL_MS = 30 * 1000;
 const MAX_QUEUE = 500;
 const MAX_SIGNAL_BYTES = 60 * 1024;
 const MAX_OPEN_FILES = 8;
+// DTLS 核对通过后等输入直连 port 交付完再回复 host 页面的最长时间（子进程通常在页面加载时已预先启动好，1~2ms 就交付完）
+const ATTACH_WAIT_MS = 2000;
 const MAX_FILE_SIZE = 100 * 1024 * 1024 * 1024;
 
 // 渲染进程不能伪造的 signal 类型（由主进程生成）
@@ -302,6 +304,8 @@ class SessionManager extends EventEmitter {
       ys: null, // 被控端 SPAKE2 份额
       pakeKeys: null, // 提交验证码后按验证方式算出的候选会话密钥
       key: null, // 认证通过后确定的会话密钥（用于校验 DTLS 指纹）
+      peerFps: null, // 对方 offer 里经 fmac 认证的 DTLS 指纹（只认第一份 offer）
+      dtlsOk: false, // 连接建立后渲染进程已用 getStats 核对过 DTLS 远端证书
       startedAt: 0,
       win: null,
       queue: [],
@@ -321,6 +325,8 @@ class SessionManager extends EventEmitter {
     c.ys = null;
     c.pakeKeys = null;
     c.key = null;
+    c.peerFps = null;
+    c.dtlsOk = false;
     c.startedAt = 0;
     clearTimeout(c.timer);
     c.timer = setTimeout(() => {
@@ -502,13 +508,17 @@ class SessionManager extends EventEmitter {
       }
       case 'offer': {
         if (c.state !== 'active' || !c.key) return;
-        if (!auth.verifyFingerprintMac(c.key, 'offer', data.sdp, data.fmac)) {
-          this.log('offer 的 DTLS 指纹校验失败，可能遭到中间人攻击', c.connId);
+        if (c.peerFps) return; // 被控端每个会话只发一次 offer，之后的（重放等）一律忽略
+        // 严格检查 SDP 格式 + 校验 fmac（见 auth.inspectSdp 的说明）；交给渲染进程的是检查过的同一个字符串
+        const r = auth.verifySignedSdp(c.key, 'offer', data.sdp, data.fmac);
+        if (!r.ok) {
+          this.log('offer 的 SDP / DTLS 指纹校验失败，可能遭到中间人攻击', c.connId, r.reason);
           this._sendBye(c.connId, 'insecure');
           this._endController(c, 'insecure', true);
           return;
         }
-        this._deliverViewer(c, { kind: 'offer', sdp: data.sdp });
+        c.peerFps = r.fingerprints;
+        this._deliverViewer(c, { kind: 'offer', sdp: r.sdp, fps: r.fingerprints });
         return;
       }
       default:
@@ -553,9 +563,16 @@ class SessionManager extends EventEmitter {
     if (!this._validOutgoing(data, VIEWER_KINDS)) return;
     if (data.kind === 'answer') {
       if (c.state !== 'active' || !c.key) return;
-      const fmac = auth.fingerprintMac(c.key, 'answer', data.sdp);
-      if (!fmac) return;
-      data = { kind: 'answer', sdp: data.sdp, fmac };
+      // 自己的 answer 也过一遍严格检查：对方新版本同样会检查，不合规的发出去也会被拒
+      const r = auth.inspectSdp(auth.sdpText(data.sdp, 'answer'));
+      const fmac = r.ok ? auth.fingerprintMac(c.key, 'answer', r.sdp) : null;
+      if (!fmac) {
+        this.log('本端 answer 的 SDP 不合规或缺少 DTLS 指纹，已中止', c.connId, r.reason || '');
+        this._sendBye(c.connId, 'insecure');
+        this._endController(c, 'insecure', true);
+        return;
+      }
+      data = { kind: 'answer', sdp: r.sdp, fmac };
     } else if (data.kind !== 'hangup' && c.state !== 'active') {
       return;
     }
@@ -662,6 +679,9 @@ class SessionManager extends EventEmitter {
       nonce: null,
       pake: null, // SPAKE2 本地秘密（每个 challenge 一份）
       key: null, // 认证通过后的会话密钥（用于校验 DTLS 指纹）
+      peerFps: null, // 对方 answer 里经 fmac 认证的 DTLS 指纹（只认第一份 answer）
+      dtlsOk: false, // 连接建立后渲染进程已用 getStats 核对过 DTLS 远端证书；之前不注入键鼠（两条通路：主进程不注入、不交付子进程直连 port）、不读光标、不收文件、不碰剪贴板、不改分辨率
+      pageLoaded: false, // host 页面已加载完成（交付输入直连 port 的条件之一）
       attempts: 0,
       startedAt: 0,
       ready: false,
@@ -902,13 +922,17 @@ class SessionManager extends EventEmitter {
     require('./filelog').attachWebContents(wc, 'host');
     wc.on('did-start-loading', () => {
       h.subscribed = false;
+      h.pageLoaded = false;
+      // 页面（重新）加载：旧页面的连接随之消失，新页面的连接没核对过 DTLS 远端证书之前一律不放行
+      h.dtlsOk = false;
     });
-    // 页面（重新）加载完成：交付直连输入注入子进程的 MessagePort（Windows 默认启用，见 input-utility.js）。
-    // 只交给本会话自己的 host 页面，且会话必须仍是已认证的 active 状态。
+    // 页面加载完成：只预先启动输入注入子进程（Windows 默认启用，见 input-utility.js），不交付直连 port。
+    // port 一旦交出，输入就不再经过主进程（hostInput 的 dtlsOk 闸门管不到），所以等 DTLS 远端证书核对通过后
+    // 才交付（见 verifyDtls → _attachHostInput）；此前 host 页面只能走 IPC → hostInput，被 dtlsOk 闸门挡住。
     wc.on('did-finish-load', () => {
-      const valid = () => h.state === 'active' && h.win === win && !win.isDestroyed() && isHostPage(wc.getURL());
-      if (!valid()) return;
-      input.attachHost(h.connId, wc, h.peerPlatform, valid);
+      h.pageLoaded = true;
+      if (h.state === 'active' && isHostPage(wc.getURL())) input.warmUp();
+      this._attachHostInput(h);
     });
     wc.on('render-process-gone', () => this._endHost(h, 'host-crashed', true));
     win.on('closed', () => {
@@ -940,12 +964,15 @@ class SessionManager extends EventEmitter {
     if (h.state !== 'active') return;
     if (RESERVED_KINDS.has(data.kind)) return;
     if (data.kind === 'answer') {
-      if (!h.key || !auth.verifyFingerprintMac(h.key, 'answer', data.sdp, data.fmac)) {
-        this.log('answer 的 DTLS 指纹校验失败，可能遭到中间人攻击', h.connId);
+      if (h.peerFps) return; // 每个会话只认第一份 answer
+      const r = h.key ? auth.verifySignedSdp(h.key, 'answer', data.sdp, data.fmac) : { ok: false, reason: 'no-key' };
+      if (!r.ok) {
+        this.log('answer 的 SDP / DTLS 指纹校验失败，可能遭到中间人攻击', h.connId, r.reason);
         this._endHost(h, 'insecure', true);
         return;
       }
-      data = { kind: 'answer', sdp: data.sdp };
+      h.peerFps = r.fingerprints;
+      data = { kind: 'answer', sdp: r.sdp, fps: r.fingerprints };
     } else if (data.kind === 'offer') {
       return; // 被控端不接受 offer
     }
@@ -1001,19 +1028,20 @@ class SessionManager extends EventEmitter {
     if (!this._validOutgoing(data, HOST_KINDS)) return;
     if (data.kind === 'offer') {
       // 用会话密钥给本端 DTLS 指纹做 MAC，控制端校验后才会接受这个 offer
-      const fmac = h.key ? auth.fingerprintMac(h.key, 'offer', data.sdp) : null;
+      const r = auth.inspectSdp(auth.sdpText(data.sdp, 'offer'));
+      const fmac = h.key && r.ok ? auth.fingerprintMac(h.key, 'offer', r.sdp) : null;
       if (!fmac) {
-        this.log('offer 缺少 DTLS 指纹，已拒绝发送', h.connId);
+        this.log('本端 offer 的 SDP 不合规或缺少 DTLS 指纹，已拒绝发送', h.connId, r.reason || '');
         this._endHost(h, 'insecure', true);
         return;
       }
-      data = { kind: 'offer', sdp: data.sdp, fmac };
+      data = { kind: 'offer', sdp: r.sdp, fmac };
     }
     this._sendSignal(h.connId, data);
   }
 
   hostInput(h, evt) {
-    if (h.state !== 'active') return;
+    if (h.state !== 'active' || !h.dtlsOk) return;
     input.handle(evt, {
       connId: h.connId,
       displayId: evt.displayId,
@@ -1024,7 +1052,7 @@ class SessionManager extends EventEmitter {
   }
 
   hostSessionReady(h) {
-    if (h.state !== 'active') return;
+    if (h.state !== 'active' || !h.dtlsOk) return;
     const first = !h.ready;
     h.ready = true;
     this._updateOverlay();
@@ -1054,7 +1082,7 @@ class SessionManager extends EventEmitter {
   }
 
   hostResSet(h, displayId, w, hh) {
-    if (h.state !== 'active' || !this.resolution) return { ok: false, w, h: hh, reason: 'unsupported' };
+    if (h.state !== 'active' || !h.dtlsOk || !this.resolution) return { ok: false, w, h: hh, reason: 'unsupported' };
     return this.resolution.set(h.connId, displayId, w, hh).then((r) => {
       // 改的过程中会话结束了（排队等 PowerShell 期间对方断开）：立即恢复
       if (h.state !== 'active') this.resolution.release(h.connId, '会话已结束').catch(() => {});
@@ -1066,7 +1094,7 @@ class SessionManager extends EventEmitter {
   }
 
   hostResReset(h, displayId) {
-    if (h.state !== 'active' || !this.resolution) return { ok: false, reason: 'unsupported' };
+    if (h.state !== 'active' || !h.dtlsOk || !this.resolution) return { ok: false, reason: 'unsupported' };
     return this.resolution.reset(displayId).catch((e) => ({ ok: false, reason: 'failed', msg: String(e.message || '').slice(0, 200) }));
   }
 
@@ -1082,8 +1110,62 @@ class SessionManager extends EventEmitter {
     this._endHost(h, reason || 'host-closed', true);
   }
 
+  // ---- DTLS 远端证书核对（host / viewer 共用） ----
+
+  /**
+   * 连接建立后渲染进程用 getStats 读出 DTLS 实际握手的远端证书，交给这里核对：
+   * 必须是对方 offer/answer 里经 fmac 认证过的指纹。通过前主进程不注入键鼠、不写文件、不读写剪贴板；
+   * 不一致说明 DTLS 对端不是认证过的那一方（SDP 解析差异等被利用），立即以 insecure 结束会话。
+   * 被控端核对通过时还要交付输入直连 port（见 _attachHostInput），返回 Promise。
+   * @param {'host'|'viewer'} role
+   * @returns {boolean|Promise<boolean>}
+   */
+  verifyDtls(role, sess, certs) {
+    if (!sess || sess.state !== 'active' || !sess.peerFps) return false;
+    if (auth.dtlsCertMatches(sess.peerFps, certs)) {
+      if (!sess.dtlsOk) this.log('DTLS 远端证书核对通过', sess.connId);
+      sess.dtlsOk = true;
+      if (role !== 'host') return true;
+      // 被控端：现在才交付输入直连 port。等交付完（最多 ATTACH_WAIT_MS）再回 true，
+      // 让 host 页面放行排队消息时 port 已经到位，第一批输入就走子进程；超时也照常放行（先走主进程通路，port 到了再切）
+      const attached = this._attachHostInput(sess).catch(() => false);
+      return Promise.race([attached, new Promise((r) => setTimeout(r, ATTACH_WAIT_MS))]).then(() => this.peerVerified(sess));
+    }
+    const got = (Array.isArray(certs) ? certs : []).map((c) => (c && `${c.algorithm} ${c.fingerprint}`) || '?').join(',');
+    this.log('DTLS 远端证书与认证过的指纹不一致，可能遭到中间人攻击', sess.connId, '认证', sess.peerFps.join(','), '实际', got);
+    sess.dtlsOk = false;
+    if (role === 'host') {
+      this._endHost(sess, 'insecure', true);
+    } else {
+      this._sendBye(sess.connId, 'insecure');
+      input.endSession(sess.connId);
+      this._endController(sess, 'insecure', true);
+    }
+    return false;
+  }
+
+  /**
+   * 给被控会话的 host 页面交付直连输入注入子进程的 MessagePort。
+   * 条件（异步启动子进程后再确认一次）：会话仍 active、DTLS 远端证书已核对通过、本会话自己的 host 页面已加载完成。
+   * 核对通过前 port 根本不存在，子进程通路的键鼠注入、光标位置 / 形状读取都无从谈起。
+   * @returns {Promise<boolean>} 是否交付
+   */
+  _attachHostInput(h) {
+    const win = h.win;
+    if (!win || win.isDestroyed()) return Promise.resolve(false);
+    const wc = win.webContents;
+    const valid = () => h.state === 'active' && h.dtlsOk && h.pageLoaded && h.win === win && !win.isDestroyed() && isHostPage(wc.getURL());
+    if (!valid()) return Promise.resolve(false);
+    return input.attachHost(h.connId, wc, h.peerPlatform, valid);
+  }
+
+  /** 剪贴板等本机资源：会话已认证且 DTLS 证书核对通过才允许渲染进程使用 */
+  peerVerified(sess) {
+    return !!(sess && sess.state === 'active' && sess.dtlsOk);
+  }
+
   async hostSaveFileStart(h, id, name, size) {
-    if (h.state !== 'active') return { ok: false };
+    if (h.state !== 'active' || !h.dtlsOk) return { ok: false };
     if (h.files.has(id) || h.files.size >= MAX_OPEN_FILES) return { ok: false };
     if (size < 0 || size > MAX_FILE_SIZE) return { ok: false };
     const dir = devflags.DOWNLOAD_DIR ? path.resolve(devflags.DOWNLOAD_DIR) : app.getPath('downloads');

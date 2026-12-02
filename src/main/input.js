@@ -3,7 +3,8 @@
 //
 // 两条通路：
 //   1. 子进程通路（Windows 默认）：host 页面经 MessagePort 直接发给 input-worker.js（utilityProcess）注入，不经主进程 UI 线程。
-//      见 input-utility.js。会话的 host 页面加载完成后由 session-manager 调 attachHost 交付 port。
+//      见 input-utility.js。会话的 host 页面加载完成时只预先启动子进程（warmUp），
+//      DTLS 远端证书核对通过后 session-manager 才调 attachHost 交付 port（核对通过前 port 不存在，子进程通路无从注入）。
 //   2. 主进程通路（mac 默认、子进程不可用时回退）：host 页面 → IPC host:input → handle() 在主进程注入。
 // PPDESK_FAKE_INPUT=1 时两条通路都不注入，写 <userData>/input-log.jsonl（子进程写的行多一个 via:'utility'）。
 const { app, screen, systemPreferences } = require('electron');
@@ -41,9 +42,16 @@ function getUtility() {
   return utility;
 }
 
+/** 预先启动注入子进程（不交付任何 port）：等 DTLS 核对通过再交付时不用现等子进程启动 */
+function warmUp() {
+  const u = getUtility();
+  if (u.enabled) u.warm();
+}
+
 /**
- * 被控会话的 host 页面加载完成：交付直连注入子进程的 MessagePort（子进程通路启用且可用时）。
- * 只能对已通过验证码认证、正在被控（state === 'active'）的会话调用；isStillValid 在异步启动子进程后再确认一次。
+ * 交付直连注入子进程的 MessagePort（子进程通路启用且可用时）。
+ * 只能对已通过验证码认证、正在被控（state === 'active'）且 DTLS 远端证书已核对通过的会话调用；
+ * isStillValid 在异步启动子进程后再确认一次。
  */
 function attachHost(connId, wc, peerPlatform, isStillValid) {
   const u = getUtility();
@@ -79,6 +87,7 @@ module.exports = {
   releaseAll,
   endSession,
   attachHost,
+  warmUp,
   displaysChanged,
   mapPoint: local.mapPoint,
   sanitizeInput: core.sanitizeInput,

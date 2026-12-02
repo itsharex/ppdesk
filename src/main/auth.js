@@ -227,6 +227,113 @@ function verifyFingerprintMac(key, role, sdp, mac) {
   return !!expected && safeEqualHex(mac, expected);
 }
 
+// ---------------------------------------------------------------- SDP 严格检查（纵深防御）
+//
+// fmac 只保护「sdpFingerprints 提取出的指纹集合」，真正决定 DTLS 跟谁握手的是 WebRTC 栈自己的 SDP 解析器。
+// 两边对「哪些行是 a=fingerprint」理解不一致时，信令中间人就能做出「MAC 看到合法指纹、WebRTC 用中间人指纹」的 SDP：
+//   sdpFingerprints 的 JS 正则把 \r、U+2028、U+2029 都当行界，\s 又不含 U+0085；
+//   中间人把合法指纹藏在 'a=x-pad:1\ra=fingerprint:<合法>' 里（只有 JS 看得到），
+//   再加一条 'a=fingerprint:<中间人>\u0085'（只有不认 \r 为行界、对值做 Unicode trim 的解析器看得到）
+//   → fmac 照样通过，DTLS 却与中间人握手（Rust 版 webrtc-rs 实际中招，见 feat/rust 3aa1588）。
+// Electron 45 / Chromium 156 实测不受影响（解析器只按 \n 分行、指纹行必须严格合规，见 test/security/sdp-fingerprint），
+// 但安全性不应押在别人解析器的细节上。所以收到的 SDP 先过这里：
+//   - 只允许可打印 ASCII（0x20–0x7E），每行以 \n 或 \r\n 结束；孤立 \r、U+2028/2029/0085、NUL、Tab、
+//     任何非 ASCII 字符都直接拒绝——这样「行」的划分在任何解析器里都只有一种理解；
+//   - 每行必须是「小写字母=」开头；第一行必须是 v=0；
+//   - 属性名里带 fingerprint（不分大小写）的行必须严格是 'a=fingerprint:<sha-*> <XX:XX:..>'，长度与算法相符；
+//   - 至少一条指纹，并且严格解析出的集合必须与 sdpFingerprints（fmac 覆盖的集合）完全相同。
+// 检查通过后把同一个字符串原样交给渲染进程 setRemoteDescription。
+
+const MAX_SDP_LENGTH = 64 * 1024;
+// RFC 8122 的哈希算法及摘要字节数（Chromium 也只认这些；md2/md5 不接受）
+const FP_ALGS = { 'sha-1': 20, 'sha-224': 28, 'sha-256': 32, 'sha-384': 48, 'sha-512': 64 };
+const FP_LINE = /^a=fingerprint:([A-Za-z0-9-]+) ((?:[0-9A-Fa-f]{2}:)*[0-9A-Fa-f]{2})$/;
+const SDP_LINE = /^[a-z]=[\x20-\x7e]*$/;
+
+function normFp(alg, hex) {
+  return alg.toLowerCase() + ' ' + hex.toUpperCase();
+}
+
+/**
+ * 信令里的 sdp 字段转成字符串：只接受字符串，或 {type, sdp}（type 必须与期望一致）。
+ * 不认识的形式返回 null（以前 toDescription 会采用对象里的 type，中间人能把 offer 改成别的类型）。
+ */
+function sdpText(v, expectedType) {
+  if (typeof v === 'string') return v;
+  if (v && typeof v === 'object' && typeof v.sdp === 'string' && (v.type === undefined || v.type === expectedType)) return v.sdp;
+  return null;
+}
+
+/**
+ * 严格检查 SDP。返回 { ok: true, sdp, fingerprints: ['sha-256 AA:..', ...]（排序去重）}
+ * 或 { ok: false, reason }。reason 只用于日志。
+ */
+function inspectSdp(sdp) {
+  if (typeof sdp !== 'string' || !sdp) return { ok: false, reason: 'not-string' };
+  if (sdp.length > MAX_SDP_LENGTH) return { ok: false, reason: 'too-long' };
+  if (!sdp.endsWith('\n')) return { ok: false, reason: 'no-final-newline' };
+  const lines = sdp.slice(0, -1).split('\n');
+  const fps = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+    if (line.endsWith('\r')) line = line.slice(0, -1);
+    // 这里已经去掉唯一允许的 \r；剩下的任何控制字符 / 非 ASCII（含 \r、U+2028/2029/0085）都会被 SDP_LINE 拒绝
+    if (!SDP_LINE.test(line)) return { ok: false, reason: `bad-line:${i + 1}` };
+    if (i === 0 && line !== 'v=0') return { ok: false, reason: 'no-version' };
+    if (line[0] !== 'a') continue;
+    const colon = line.indexOf(':');
+    const name = colon < 0 ? line.slice(2) : line.slice(2, colon);
+    if (!/fingerprint/i.test(name)) continue;
+    const m = FP_LINE.exec(line);
+    if (!m) return { ok: false, reason: `bad-fingerprint:${i + 1}` };
+    const alg = m[1].toLowerCase();
+    if (!FP_ALGS[alg] || m[2].length !== FP_ALGS[alg] * 3 - 1) return { ok: false, reason: `bad-fingerprint:${i + 1}` };
+    fps.add(normFp(alg, m[2]));
+  }
+  if (!fps.size) return { ok: false, reason: 'no-fingerprint' };
+  const list = Array.from(fps).sort();
+  // 严格解析与 fmac 用的提取必须完全一致（上面的规则保证了这一点，这里再兜底核对一次）
+  if (list.join(',') !== sdpFingerprints(sdp)) return { ok: false, reason: 'fingerprint-mismatch' };
+  return { ok: true, sdp, fingerprints: list };
+}
+
+/**
+ * 收到对方的 offer/answer：严格检查 + 校验 fmac。
+ * 返回 { ok: true, sdp（字符串）, fingerprints } 或 { ok: false, reason }。
+ */
+function verifySignedSdp(key, role, sdpField, mac) {
+  const text = sdpText(sdpField, role);
+  if (text === null) return { ok: false, reason: 'bad-sdp-field' };
+  const r = inspectSdp(text);
+  if (!r.ok) return r;
+  if (!verifyFingerprintMac(key, role, text, mac)) return { ok: false, reason: 'bad-fmac' };
+  return r;
+}
+
+/**
+ * 连接建立后核对 DTLS 实际用的远端证书：certs 为渲染进程从 getStats 读出的
+ * [{ algorithm: 'sha-256', fingerprint: 'AA:BB:..', der?: base64 }]（每个有远端证书的 transport 一个）。
+ * 每张证书都必须对得上 fmac 认证过的某条指纹：算法相同时直接比较 getStats 给的指纹；
+ * 算法不同（对端用 sha-384 等）时用 DER 按 SDP 里的算法重新计算再比较。
+ */
+function dtlsCertMatches(fingerprints, certs) {
+  if (!Array.isArray(fingerprints) || !fingerprints.length || !Array.isArray(certs) || !certs.length) return false;
+  const set = new Set(fingerprints);
+  return certs.every((c) => {
+    if (!c || typeof c.algorithm !== 'string' || typeof c.fingerprint !== 'string') return false;
+    if (set.has(normFp(c.algorithm, c.fingerprint))) return true;
+    if (typeof c.der !== 'string' || !c.der) return false;
+    const der = Buffer.from(c.der, 'base64');
+    if (!der.length) return false;
+    return fingerprints.some((fp) => {
+      const [alg, hex] = fp.split(' ');
+      if (!FP_ALGS[alg]) return false;
+      const d = crypto.createHash(alg.replace('-', '')).update(der).digest('hex').toUpperCase();
+      return d.match(/../g).join(':') === hex;
+    });
+  });
+}
+
 module.exports = {
   VERIFY_TYPES,
   sha256hex,
@@ -241,5 +348,9 @@ module.exports = {
   sdpFingerprints,
   fingerprintMac,
   verifyFingerprintMac,
+  sdpText,
+  inspectSdp,
+  verifySignedSdp,
+  dtlsCertMatches,
   _internals: { P, Q, G, M, N, modPow },
 };

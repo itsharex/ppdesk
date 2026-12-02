@@ -56,7 +56,8 @@
     iceKey: '',              // 上次记日志的选中候选对
     firstFrameLogged: false,
     switching: Promise.resolve(),
-    hostPlatform: R.detectPlatform()
+    hostPlatform: R.detectPlatform(),
+    gate: null               // 对端可信闸门：DTLS 远端证书核对通过前不处理控制端的任何数据（见 setupGate）
   };
 
   var logEl = document.getElementById('log');
@@ -899,6 +900,32 @@
     });
   }
 
+  // ---------------------------------------------------------------- 对端可信闸门（DTLS 远端证书核对）
+
+  /**
+   * 主进程已按 fmac 校验过 answer 里的 DTLS 指纹，但「哪条指纹真正被 WebRTC 用来握手」取决于 Chromium 的解析器。
+   * 纵深防御：连接建立（connectionState=connected，此时 DTLS 已握手完成）后立即用 getStats 读远端证书，
+   * 交主进程核对它是 fmac 认证过的指纹。通过前控制端发来的 ctrl / input / file 消息全部排队不处理
+   * （主进程也拒绝注入键鼠、写文件、读写剪贴板、读光标），核对失败立即以 insecure 结束会话（关闭连接）。
+   *
+   * 视频不在编码层拦（encodings[0].active=false 到核对通过再打开）：实测静止画面时抓屏不出新帧，
+   * 打开编码层后可能永远等不到首帧（假屏幕 desktop 模式稳定复现）。核对在 connected 后 1~2ms 完成，
+   * 而首帧在 connected 后约 50~100ms 才编码发出，核对实际总是先于首帧；控制端也要核对通过才显示画面。
+   */
+  function setupGate() {
+    state.gate = R.createPeerGate({
+      verify: function (certs) { return ED.verifyDtls(certs); },
+      onPass: function (certs, ms) {
+        log('DTLS 远端证书核对通过', since(), '用时 ' + ms + 'ms', certs[0].algorithm);
+      },
+      onFail: function (reason) {
+        if (state.closing) return;
+        log('DTLS 远端证书核对失败，可能遭到中间人攻击', reason);
+        close('insecure');
+      }
+    });
+  }
+
   // ---------------------------------------------------------------- 连接
 
   function setupChannels(pc) {
@@ -907,22 +934,23 @@
     // 鼠标移动专用：不排序、不重传。ctrl 是可靠有序的，弱网丢一个包会把后面的移动全堵住（实测 ping p90 比 p50 多 200~400ms）；
     // 移动丢了无所谓，下一次移动就是新位置。旧版控制端不认识这个通道，照旧全走 ctrl
     var input = pc.createDataChannel('input', { ordered: false, maxRetransmits: 0 });
-    input.onmessage = function (ev) {
+    input.onmessage = state.gate.wrap(function (ev) {
       var msg = R.parseJson(ev.data);
       if (msg && msg.t === 'mm') handleInput(msg);
-    };
+    });
     state.input = input;
     file.binaryType = 'arraybuffer';
     ctrl.binaryType = 'arraybuffer';
-    ctrl.onopen = onCtrlOpen;
-    ctrl.onmessage = onCtrlMessage;
+    // 通道打开、收到消息都要等 DTLS 远端证书核对通过（见 setupGate）
+    ctrl.onopen = state.gate.wrap(onCtrlOpen);
+    ctrl.onmessage = state.gate.wrap(onCtrlMessage);
     ctrl.onclose = function () {
       log('ctrl 通道关闭');
       if (state.current) ED.input({ t: 'release-all', displayId: state.current.id });
       if (state.ready) close('peer-closed');
     };
     file.onopen = function () { log('file 通道已打开'); };
-    file.onmessage = onFileMessage;
+    file.onmessage = state.gate.wrap(onFileMessage);
     file.onclose = function () { abortCurrentFile(); };
     state.ctrl = ctrl;
     state.file = file;
@@ -973,6 +1001,7 @@
     if (s === 'connected') {
       if (!state.connected) log('连接建立', since());
       state.connected = true;
+      if (state.gate) state.gate.check(pc);
       clearTimeout(state.timers.connect);
       clearTimeout(state.timers.disconnect);
       state.timers.disconnect = null;
@@ -997,6 +1026,12 @@
         case 'answer':
           if (!state.pc || state.pc.signalingState !== 'have-local-offer') return;
           await state.pc.setRemoteDescription(R.toDescription('answer', data.sdp));
+          // Chromium 实际解析出的指纹必须都在主进程按 fmac 认证过的集合里
+          if (!R.remoteFingerprintsOk(state.pc, data.fps)) {
+            log('answer 解析出的 DTLS 指纹未经认证，可能遭到中间人攻击');
+            close('insecure');
+            return;
+          }
           await state.iceQueue.flush();
           log('已设置 answer', since());
           break;
@@ -1083,6 +1118,7 @@
     pc.oniceconnectionstatechange = function () { log('iceConnectionState', pc.iceConnectionState, since()); };
 
     state.sender = pc.addTrack(state.track, stream);
+    setupGate();
     setupChannels(pc);
 
     var offer = await pc.createOffer();
