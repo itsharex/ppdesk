@@ -1,6 +1,6 @@
 /*
  * PP远程 PPDesk — 被控端会话（隐藏窗口）
- * 职责：抓屏 → RTCPeerConnection（视频轨 + ctrl/file 通道）→ 把控制端输入交给主进程注入，
+ * 职责：抓屏 → RTCPeerConnection（视频轨 + ctrl/file 通道）→ 把控制端输入交给注入子进程（直连 MessagePort）或主进程注入，
  * 处理画质、显示器切换、剪贴板双向同步、文件接收、心跳。
  */
 (function () {
@@ -669,7 +669,7 @@
   }
 
   function onCtrlOpen() {
-    log('ctrl 通道已打开');
+    log('ctrl 通道已打开，输入通路', ED.inputVia ? ED.inputVia() : 'main');
     if (state.fake && state.fake.refresh) state.fake.refresh();
     sendCursorCaps();
     sendDisplays();

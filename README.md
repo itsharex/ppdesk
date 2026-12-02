@@ -82,6 +82,7 @@ PPDESK_USER_DATA=/tmp/ed-b npx electron .
 | `PPDESK_AUTO_ACCEPT=1` | 开启「需要本机确认」时自动同意（测试用） |
 | `PPDESK_SHOW_HOST=1` | 显示被控端的 host 窗口（调试） |
 | `PPDESK_DOWNLOAD_DIR` | 接收文件的保存目录（默认系统「下载」目录） |
+| `PPDESK_INPUT_UTILITY` | 输入注入放到独立子进程（utilityProcess）：`1` 强制启用、`0` 强制关闭；不设时 Windows 启用、mac 关闭。安装包里也有效 |
 
 `FAKE_*`、`AUTO_ACCEPT`、`SHOW_HOST`、`DOWNLOAD_DIR` 这几个测试开关只在开发运行（`npm start` / `npx electron .`）时生效，打包后的安装包会忽略。`PPDESK_SERVER` 在安装包里仍然有效，主界面「本机」页和设置里会标明「由环境变量锁定」。
 

@@ -21,6 +21,9 @@ const DL_A = path.join(TMP, 'downloadsA');
 const DL_B = path.join(TMP, 'downloadsB');
 fs.mkdirSync(SHOTS, { recursive: true });
 const Rtc = createRequire(import.meta.url)('../../src/renderer/common/rtc-common.js');
+// 输入通路：Windows 默认、或 PPDESK_INPUT_UTILITY=1 时经注入子进程（utilityProcess，input-log 每行带 via:'utility'），
+// 否则在主进程注入（input-log 行没有 via，格式与以前一致）。mac 上用 PPDESK_INPUT_UTILITY=1 把子进程通路也跑一遍。
+const EXPECT_VIA = process.env.PPDESK_INPUT_UTILITY === '1' || (process.platform === 'win32' && process.env.PPDESK_INPUT_UTILITY !== '0') ? 'utility' : 'main';
 
 const errors = [];
 const cleanups = [];
@@ -529,6 +532,14 @@ async function main() {
   }
   const kdA = evts.find((e) => e.t === 'kd' && e.code === 'KeyA');
   assert(kdA.mapped === 'A', 'KeyA 应映射为 nut-js Key.A');
+  {
+    const hostPage = windowsOf(A, 'host')[0];
+    const via = await hostPage.evaluate(() => window.ppdesk.inputVia());
+    assert(via === EXPECT_VIA, `host 页面输入通路应为 ${EXPECT_VIA}，实际 ${via}`);
+    const wrong = evts.filter((e) => (EXPECT_VIA === 'utility' ? e.via !== 'utility' : 'via' in e));
+    assert(!wrong.length, `输入事件应全部经 ${EXPECT_VIA} 注入：` + JSON.stringify(wrong.slice(0, 3)));
+    log(`输入通路：${via}`);
+  }
   log(`输入事件 ${evts.length} 条，最后一次移动 x=${lastMm.x.toFixed(3)} y=${lastMm.y.toFixed(3)} → (${lastMm.px},${lastMm.py})`);
 
   stepLog('对方自己移动鼠标：控制端按被控端发来的坐标画出对方光标，本地一动鼠标就隐藏');
@@ -745,7 +756,13 @@ async function main() {
   await shot(viewer, '07-viewer-file-sent');
   log('文件已保存到', savedPath);
 
-  stepLog('B 点击断开');
+  stepLog('B 点击断开（断开前被控端还按着左键和 Shift：会话结束要全部抬起）');
+  await windowsOf(A, 'host')[0].evaluate(() => {
+    window.ppdesk.input({ t: 'md', b: 0, displayId: 'fake-1' });
+    window.ppdesk.input({ t: 'kd', code: 'ShiftLeft', key: 'Shift', displayId: 'fake-1' });
+  });
+  await waitFor(() => readInputLog().some((e) => e.t === 'kd' && e.code === 'ShiftLeft' && e.ts > Date.now() - 5000), '按下左键和 Shift 已注入', 5000);
+  const heldFrom = readInputLog().length;
   const tempBefore = readConfig(DIR_A).tempCode;
   const closed = viewer.waitForEvent('close', { timeout: 10000 });
   await showToolbar(viewer);
@@ -761,6 +778,11 @@ async function main() {
   log(`A 临时码 ${tempBefore} → ${tempAfter}`);
   const lastRelease = readInputLog().filter((e) => e.t === 'release-all').pop();
   assert(lastRelease, '会话结束应 release-all');
+  {
+    const rel = readInputLog().slice(heldFrom).find((e) => e.t === 'release-all' && e.buttons.length);
+    assert(rel && rel.buttons.includes(0) && rel.keys.includes('LeftShift'), '会话结束时应抬起仍按着的左键和 Shift：' + JSON.stringify(readInputLog().slice(heldFrom)));
+    assert(EXPECT_VIA === 'utility' ? rel.via === 'utility' : !('via' in rel), `抬起应由 ${EXPECT_VIA} 执行`);
+  }
   await waitFor(async () => (await powerBlocks(A)).length === 0, '会话结束后 A 恢复系统睡眠', 5000);
   await waitFor(() => {
     const last = readResLog().pop();

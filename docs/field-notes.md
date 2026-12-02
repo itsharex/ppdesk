@@ -71,10 +71,20 @@
   3. Agent / MCP：让 AI 通过 MCP 观察和操作远程电脑、人可随时接管，和 prompt2app 的 AI 定位契合。
 - **候选功能（参考 CrossDesk，待排期）**：局域网 IP 直连（不经服务器，IP + 端口 + 密码）、可信设备（密码之外校验设备密钥）、浏览器当控制端、桌面墙（多设备预览 / 群控 / 批量发文件）、手机控制端（已在计划内）。
 
-## 被控端最小化后卡死（0.1.7，2026-12-02 用户实测复现）
+## 被控端远程点最小化后卡死（0.1.7，2026-12-02 用户实测复现）
 
-- 现象：被控端把 PP远程 主窗口最小化，控制端画面掉到约 1 fps、操作没反应。被控端日志里 host 页面的每 10 秒统计、码率调整全部停写，光标同步 0 次/s。
-- 原因：抓屏/发送在一个隐藏窗口（show:false）里，`backgroundThrottling:false` 只管该页的定时器节流；主窗口最小化后 Chromium 认为程序整体在后台，渲染进程降优先级、被遮挡窗口被冻结。
-- 修复：主进程加 `disable-renderer-backgrounding`、`disable-background-timer-throttling`、`disable-backgrounding-occluded-windows`。在 gwin 上用安装版带这三个参数启动验证过：最小化后统计、ABR、光标同步照常。
-- e2e 抓不到：Playwright 启动 Electron 默认带这几个开关。真机回归用 `pp-min` 计划任务（ShowWindow(hWnd, 6)）在会话中最小化主窗口。
-- Rust 版提醒：如果被控端有任何逻辑（信令、数据通道、定时器）放在 WebView2 / WKWebView 里，窗口隐藏或最小化时一样会被挂起（WebView2 `IsVisible=false` 会触发 TrySuspend 类行为）；关键路径要放在 Rust 侧。
+- 现象：控制端远程点被控端（Windows）上 PP远程 主窗口右上角的「最小化」，整个被控端卡死：控制端画面约 1 fps、操作没反应、光标同步 0 次/s，几分钟后控制端提示「网络连接已中断」；服务器上被控端也会显示「对方不在线」。
+- 真正原因（看 gwin 的 `%APPDATA%\PP远程\logs\ppdesk.log` 得出）：卡住的是**主进程 UI 线程**，不是 host 页面。host 页面每 10 秒的 [视频] 统计都带着渲染进程时间戳照常生成（4:05:46、4:05:56……），但这些日志要经主进程写文件，16:05:37–16:09:44 一条没写，主进程恢复后一次性补写。
+  - 输入注入原来在主进程做（host 页面 → IPC → `input.js`，nut-js / libnut，Windows 上是 SendInput）。
+  - 注入的「按下」落在主进程**自己拥有的窗口**的非客户区（标题栏按钮）时，Windows 的 DefWindowProc 在该线程里进入模态跟踪循环，一直等到鼠标抬起；这期间 Electron 主进程的 JS / IPC 都不处理，「抬起」永远注入不了——自己等自己。
+  - 同类情形：拖 PP 窗口标题栏、拖边框调大小、点最大化/关闭、点系统菜单等。主进程里的光标轮询（`screen.getCursorScreenPoint`）、信令心跳也一起停，所以控制端光标 0 次/s、服务器判离线。
+- 修复（fix/input-utility）：输入注入移到 Electron `utilityProcess`（`src/main/input-worker.js`），主进程用 `MessageChannelMain` 给每个已认证会话的 host 页面和注入子进程之间建一条直连 MessagePort，输入事件 renderer → 子进程直接走，不经主进程 UI 线程；主进程卡在模态循环里时「抬起」照常注入，模态循环随即结束。Windows 上光标位置也改由子进程取。
+  - 开关：Windows 默认启用；mac 默认仍在主进程注入（辅助功能权限归属未经真机验证），`PPDESK_INPUT_UTILITY=1` 强制启用、`=0` 强制关闭。
+  - 子进程启动失败 / nut-js 加载失败 / 崩溃：自动回退主进程注入（日志 `[input-utility]`），下次会话重启子进程。
+  - 本机验证：`node test/e2e/input-block.mjs` 在主进程里 busy-wait 3 秒模拟 UI 线程卡住，期间控制端的移动、按下、抬起、按键都由子进程注入（`--control` 对照组走主进程注入，阻塞期间一条都注入不了）。
+- 之前的误判：f59649d 以为是 Chromium 把渲染进程当后台降级，给主进程加了 `disable-renderer-backgrounding`、`disable-background-timer-throttling`、`disable-backgrounding-occluded-windows`。当时用计划任务 `ShowWindow(hWnd, 6)` 直接最小化没复现卡死——那条路径根本不经过模态循环，所以验证不成立。三个开关保留作加固（隐藏窗口被遮挡/后台时不降级），但不是这次卡死的原因。真机回归要**从控制端远程点**被控端 PP 窗口的最小化按钮、拖它的标题栏。
+- e2e 抓不到：Playwright 启动 Electron 默认带上面几个开关，而且 e2e 用假输入，不会真的点到自己的窗口。
+- Rust 版提醒：
+  - **输入注入不能放在拥有窗口的 UI 线程。** Tauri 的主线程跑事件循环、拥有所有窗口；在它上面（或任何拥有窗口的线程上）SendInput，远程点到自己窗口的标题栏 / 拖边框时会同样自锁。注入放独立线程（不创建窗口）或独立进程。
+  - 光标轮询、信令心跳、数据通道处理也不要依赖 UI 线程，否则模态循环期间控制端看不到光标、服务器判离线。
+  - 被控端的逻辑（信令、数据通道、定时器）如果放在 WebView2 / WKWebView 里，窗口隐藏或最小化时一样可能被挂起（WebView2 `IsVisible=false` 会触发 TrySuspend 类行为）；关键路径要放在 Rust 侧。

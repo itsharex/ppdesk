@@ -7,6 +7,89 @@ const isFakeScreen = process.argv.includes('--ppdesk-fake-screen');
 const modeArg = process.argv.find((a) => a.startsWith('--ppdesk-fake-screen-mode='));
 const fakeScreenMode = isFakeScreen && modeArg ? modeArg.slice('--ppdesk-fake-screen-mode='.length) : 'anim';
 
+// ---- 输入直连通道 ----
+// 主进程在页面加载完成后可能交付一个 MessagePort（Windows 默认），另一端是输入注入子进程（utilityProcess）：
+// 有它时输入事件、光标查询直接发给子进程，不经主进程 UI 线程（主进程卡在 Windows 模态循环里时输入照常注入）；
+// 没有或子进程退出（主进程发 host:inputPortLost）时走原来的 IPC，由主进程注入。
+let inputPort = null;
+let portCursor = false;
+let cursorSeq = 0;
+const cursorWaits = new Map(); // id -> {resolve, reject, timer}
+const signalCallbacks = new Set();
+
+function dropInputPort() {
+  const p = inputPort;
+  inputPort = null;
+  portCursor = false;
+  for (const w of cursorWaits.values()) {
+    clearTimeout(w.timer);
+    w.reject(new Error('输入通道已关闭'));
+  }
+  cursorWaits.clear();
+  if (p) {
+    try { p.close(); } catch (_) { /* ignore */ }
+  }
+}
+
+ipcRenderer.on('host:inputPort', (e, info) => {
+  const p = e.ports && e.ports[0];
+  if (!p) return;
+  dropInputPort();
+  inputPort = p;
+  portCursor = !!(info && info.cursor);
+  p.onmessage = (ev) => {
+    const m = ev.data;
+    if (!m || typeof m !== 'object') return;
+    if (m.k === 'toast' && typeof m.msg === 'string') {
+      // 子进程注入失败等提示：与主进程发来的 {kind:'toast'} 一样交给页面转发给控制端
+      for (const cb of signalCallbacks) {
+        try { cb({ kind: 'toast', msg: m.msg }); } catch (_) { /* ignore */ }
+      }
+    } else if (m.k === 'cur') {
+      const w = cursorWaits.get(m.id);
+      if (!w) return;
+      cursorWaits.delete(m.id);
+      clearTimeout(w.timer);
+      if (m.err) w.reject(new Error('读取光标失败'));
+      else w.resolve(m.p && Number.isFinite(m.p.x) && Number.isFinite(m.p.y) ? { x: m.p.x, y: m.p.y } : null);
+    }
+  };
+  p.start();
+});
+ipcRenderer.on('host:inputPortLost', () => dropInputPort());
+
+function sendInput(evt) {
+  if (inputPort) {
+    try {
+      inputPort.postMessage({ k: 'in', e: evt });
+      return;
+    } catch (_) {
+      dropInputPort();
+    }
+  }
+  ipcRenderer.send('host:input', evt);
+}
+
+function getCursor(displayId) {
+  if (inputPort && portCursor) {
+    return new Promise((resolve, reject) => {
+      const id = ++cursorSeq;
+      const timer = setTimeout(() => {
+        if (cursorWaits.delete(id)) reject(new Error('读取光标超时'));
+      }, 1000);
+      cursorWaits.set(id, { resolve, reject, timer });
+      try {
+        inputPort.postMessage({ k: 'cur', id, d: String(displayId) });
+      } catch (e) {
+        cursorWaits.delete(id);
+        clearTimeout(timer);
+        reject(e);
+      }
+    });
+  }
+  return ipcRenderer.invoke('host:cursor', displayId);
+}
+
 contextBridge.exposeInMainWorld('ppdesk', {
   getSession: () => ipcRenderer.invoke('host:getSession'),
   getDisplays: () => ipcRenderer.invoke('host:getDisplays'),
@@ -16,12 +99,18 @@ contextBridge.exposeInMainWorld('ppdesk', {
     if (typeof cb !== 'function') return () => {};
     const listener = (_e, data) => cb(data);
     ipcRenderer.on('session:signal', listener);
+    signalCallbacks.add(cb);
     ipcRenderer.send('session:subscribe');
-    return () => ipcRenderer.removeListener('session:signal', listener);
+    return () => {
+      ipcRenderer.removeListener('session:signal', listener);
+      signalCallbacks.delete(cb);
+    };
   },
-  input: (evt) => ipcRenderer.send('host:input', evt),
+  input: sendInput,
   // 本机光标在该显示器上的位置 {x, y}（0..1），不在该显示器上时为 null
-  getCursor: (displayId) => ipcRenderer.invoke('host:cursor', displayId),
+  getCursor,
+  // 输入当前走哪条通路：'utility'（直连注入子进程）/ 'main'（主进程）。测试与日志用
+  inputVia: () => (inputPort ? 'utility' : 'main'),
   // 分辨率：列出支持的分辨率 {supported, reason?, modes:[{w,h,current,native}], current, original}；
   // 修改 / 恢复原分辨率 {ok, w, h, reason?, msg?}。会话结束时主进程自动恢复。
   resolutionList: (displayId) => ipcRenderer.invoke('host:resList', String(displayId)),

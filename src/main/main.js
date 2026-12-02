@@ -26,9 +26,10 @@ app.enableSandbox();
 // Windows 防火墙、代理软件、macOS「本地网络」权限任一拦了组播都会解析失败、只能走中转。
 // 只有通过验证码认证后才交换候选地址，直接用真实局域网地址更稳（也便于日志判断双方是否在同一网段）。
 app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
-// 被控时抓屏/发画面的窗口是隐藏的；用户把主窗口最小化后，Chromium 认为整个程序都在后台，
-// 会给渲染进程降优先级、冻结被遮挡窗口，host 页面的定时器和数据通道处理都停住（实测：统计日志、光标同步全停，
-// 控制端只剩每秒约 1 帧、操作没反应，看起来就是「卡死」）。窗口自身的 backgroundThrottling:false 管不到这几层。
+// 加固：被控时抓屏/发画面的窗口是隐藏的，主窗口最小化或被遮挡时，Chromium 可能把渲染进程当成后台降优先级、
+// 冻结被遮挡窗口、节流定时器；窗口自身的 backgroundThrottling:false 管不到这几层，这里一并关掉。
+// 注意：0.1.7「远程点最小化后被控端卡死」的真正原因不是这个，而是主进程 UI 线程卡在 Windows 模态循环里、
+// 注入不了鼠标抬起（已把输入注入移到 utilityProcess，见 input-utility.js、docs/field-notes.md）。
 // e2e 测不出来：Playwright 启动 Electron 时默认就带了这几个开关。
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
@@ -475,49 +476,8 @@ function toBuffer(data) {
   return null;
 }
 
-/** 校验并规整 host 传来的输入事件 */
-function sanitizeInput(evt) {
-  if (!evt || typeof evt !== 'object' || typeof evt.t !== 'string') return null;
-  const out = { t: evt.t };
-  if (evt.displayId !== undefined && evt.displayId !== null) {
-    if (isStr(evt.displayId, 64)) out.displayId = evt.displayId;
-    else if (isNum(evt.displayId)) out.displayId = String(evt.displayId);
-  }
-  if (isStr(evt.fromPlatform, 16)) out.fromPlatform = evt.fromPlatform;
-  switch (evt.t) {
-    case 'mm':
-      if (!isNum(evt.x) || !isNum(evt.y)) return null;
-      out.x = Math.min(Math.max(evt.x, 0), 1);
-      out.y = Math.min(Math.max(evt.y, 0), 1);
-      return out;
-    case 'md':
-    case 'mu':
-      if (evt.b !== 0 && evt.b !== 1 && evt.b !== 2) return null;
-      out.b = evt.b;
-      if (evt.t === 'md' && (evt.n === 2 || evt.n === 3)) out.n = evt.n;
-      return out;
-    case 'wh':
-      if (!isNum(evt.dx) || !isNum(evt.dy)) return null;
-      out.dx = Math.max(-10000, Math.min(10000, evt.dx));
-      out.dy = Math.max(-10000, Math.min(10000, evt.dy));
-      return out;
-    case 'kd':
-    case 'ku':
-      if (!isStr(evt.code, 64) || !evt.code) return null;
-      out.code = evt.code;
-      out.key = isStr(evt.key, 64) ? evt.key : '';
-      return out;
-    case 'combo':
-      if (!Array.isArray(evt.keys) || !evt.keys.length || evt.keys.length > 8) return null;
-      if (!evt.keys.every((k) => isStr(k, 64) && k)) return null;
-      out.keys = evt.keys.slice();
-      return out;
-    case 'release-all':
-      return out;
-    default:
-      return null;
-  }
-}
+// 输入事件校验与注入子进程共用一份（input-core.js），两条注入通路都在注入前校验
+const { sanitizeInput } = require('./input-core');
 
 // ---------- IPC 注册 ----------
 function registerIpc() {

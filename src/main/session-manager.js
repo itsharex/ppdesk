@@ -5,6 +5,7 @@ const { EventEmitter } = require('events');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { fileURLToPath } = require('url');
 const { app, BrowserWindow, dialog, screen, powerSaveBlocker } = require('electron');
 const input = require('./input');
 const auth = require('./auth');
@@ -69,6 +70,21 @@ function isPlainObject(v) {
 }
 function strOr(v, max, def = '') {
   return typeof v === 'string' ? v.slice(0, max) : def;
+}
+/** 是否本应用自己的 host 页面（file:// .../renderer/host/host.html），交付输入通道前校验 */
+function isHostPage(url) {
+  if (typeof url !== 'string' || !url.startsWith('file:')) return false;
+  try {
+    let p = path.resolve(fileURLToPath(url));
+    let want = path.resolve(RENDERER_DIR, 'host', 'host.html');
+    if (process.platform === 'win32') {
+      p = p.toLowerCase();
+      want = want.toLowerCase();
+    }
+    return p === want;
+  } catch (_) {
+    return false;
+  }
 }
 function validPeerPlatform(p) {
   return p === 'mac' || p === 'win' || p === 'linux' ? p : '';
@@ -887,6 +903,13 @@ class SessionManager extends EventEmitter {
     wc.on('did-start-loading', () => {
       h.subscribed = false;
     });
+    // 页面（重新）加载完成：交付直连输入注入子进程的 MessagePort（Windows 默认启用，见 input-utility.js）。
+    // 只交给本会话自己的 host 页面，且会话必须仍是已认证的 active 状态。
+    wc.on('did-finish-load', () => {
+      const valid = () => h.state === 'active' && h.win === win && !win.isDestroyed() && isHostPage(wc.getURL());
+      if (!valid()) return;
+      input.attachHost(h.connId, wc, h.peerPlatform, valid);
+    });
     wc.on('render-process-gone', () => this._endHost(h, 'host-crashed', true));
     win.on('closed', () => {
       this.wcRoles.delete(wcId);
@@ -995,7 +1018,7 @@ class SessionManager extends EventEmitter {
       connId: h.connId,
       displayId: evt.displayId,
       // 快捷键菜单的组合键按对方（被控端）系统编写，viewer 以 fromPlatform 标明，优先采用以免再做 Meta/Control 互换
-      fromPlatform: evt.t === 'combo' ? evt.fromPlatform || h.peerPlatform : h.peerPlatform || evt.fromPlatform,
+      fromPlatform: input.pickFromPlatform(evt, h.peerPlatform),
       toast: (msg) => this._deliverHost(h, { kind: 'toast', msg }),
     });
   }
@@ -1049,6 +1072,7 @@ class SessionManager extends EventEmitter {
 
   /** 显示器分辨率 / 缩放 / 增减变化：通知所有被控会话（host 去抖后检查尺寸，变了才重新抓屏） */
   notifyDisplaysChanged(why) {
+    input.displaysChanged();
     for (const h of this.hosts.values()) {
       if (h.state === 'active' && h.win) this._deliverHost(h, { kind: 'displays-changed', why: String(why || '') });
     }
