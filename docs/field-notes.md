@@ -1,0 +1,46 @@
+# 实测踩坑记录（Electron 版 0.1.2–0.1.7，2026-12-02）
+
+给 Rust 版（feat/rust）和以后的改动参考：这些问题都是在真机上碰到的，单元测试和 e2e 没有发现。
+
+## 测试环境
+
+| 机器 | 怎么连 | 说明 |
+|---|---|---|
+| gwin（谷歌云香港，Windows Server 2022，4 核 16GB） | `ssh gwin`（经 p2a-runner 跳转；用户 ppadmin） | 自动登录桌面会话 1，屏幕 1920×1080，装着最新安装版。不测时关机省钱。 |
+| win188（公司局域网，Windows） | `ssh win188`（只在公司网络可达） | 用户日常用微软远程桌面登录它，别对它 tscon/tsdiscon/logoff。 |
+| mvn（腾讯云，Windows Server 2008 R2 = Win7 内核，2GB） | `ssh mvn` | Electron 23+ 和 WebView2 都不支持，不作为支持目标。 |
+| Mac（用户本机） | — | 用户一直在用 /Applications/PP远程.app，测试不能杀它；测试窗口会弹到用户屏幕上，尽量不抢焦点。 |
+
+- 本机端口 8877–8879 几个任务共用，用前 `lsof` 看，只停自己的进程。
+- 测试用的被控端要连本地测试服务器，不要注册到正式服务器（名字和用户的 Mac 一样，容易认错）。
+
+## 画面与延迟
+
+1. **只动鼠标时 0–1 fps**：抓屏画面里不带光标（或光标不算内容变化）时，只移动鼠标屏幕内容不变，编码器不出帧，控制端看到画面卡住。Electron 版的补救：被控端每 33ms 经 ctrl 发光标位置（`{t:'cur'}`），控制端自己画。
+2. **鼠标「慢半拍」**：画面里有被控端的光标、控制端本地指针也显示，两个光标一快一慢（画面里的晚 100ms+）。远程桌面产品的通行做法：画面里不画光标，控制端显示本地指针并同步远端光标形状。Rust 版抓屏时就关掉光标（SCK `showsCursor=false`；DXGI 本来就不含光标，指针形状用 GetFramePointerShape 单独取），把光标形状发给控制端。
+3. **谷歌云 Windows 默认 1024×768**：画面很糊不是编码问题，是对方屏幕本身小。分辨率菜单（改对方系统分辨率）要能处理这种情况。
+4. **RDP 会话**：用户用远程桌面登录被控机时，分辨率等于 RDP 窗口大小（例如 1152×713）；RDP 断开后会话没有桌面可抓，需要 `tscon <会话id> /dest:console` 把会话切回控制台；DXGI DuplicateOutput 在 RDP 里会失败。
+5. **接收端**：jitterBufferTarget=0；Electron 版均衡 30fps、高清 60fps。
+
+## 网络
+
+1. **macOS「本地网络」权限**：安装版没有 `NSLocalNetworkUsageDescription` 时局域网连接被系统直接拒（EHOSTUNREACH，几毫秒内返回），只能走中转。终端拉起的开发版继承终端的权限，所以开发时测不出来。Tauri 版 Info.plist 一样要加；被拒过的只能用户去「系统设置 › 隐私与安全性 › 本地网络」打开（Electron 版启动时探测到被拒会弹窗引导）。
+2. **ad-hoc 签名**：TCC 授权（屏幕录制、辅助功能、本地网络）绑在签名上，每次更新都会丢，设置里开关却还显示开着。需要稳定签名。
+3. **Clash TUN（用户 Mac 上开着）**：域名被解析成 198.18.x 假地址，WebRTC 流量被代理成 TCP，RTT 从几十 ms 变成 200ms+、丢包 7–13%，码率被自适应一路降到几百 Kbps，看起来就是「糊、卡」。用户的 Clash Verge 已加规则 `PROCESS-NAME,PP远程` / `PP远程 Helper` / `PP远程 Helper (Renderer)` → DIRECT。**Rust 版的进程名不同；WKWebView 的 WebRTC 流量走 `com.apple.WebKit.Networking` 进程**，PROCESS-NAME 规则对不上，要提前考虑（例如媒体走 Rust 端、或者检测到代理时提示）。
+4. **mDNS**：Electron 版关掉了 WebRTC 的 `.local` 地址隐藏；WKWebView / WebView2 会把本机 IP 隐藏成 `.local`，Rust 端必须能解析（webrtc-rs MulticastDnsMode::QueryOnly），否则局域网直连失败。
+5. 选中的候选对要写日志（类型、协议、网段），同网段却走中转时给用户提示原因。
+
+## Windows 安装与运行
+
+1. 安装方式混用（按用户 / 所有用户）会导致卸载失败；0.1.6 起 NSIS 一键安装、按用户、默认目录 `%LOCALAPPDATA%\Programs\ppdesk`。
+2. 安装/卸载前要静默结束正在运行的程序（taskkill /F /T），否则卡在「请关闭」。
+3. `/S` 静默升级后不会自动重新启动程序，自动更新要自己拉起。
+4. 防火墙放行规则：按用户安装没有管理员权限，netsh 会失败，要静默忽略。
+5. 读剪贴板可能卡住几十秒（RDP 剪贴板重定向），不要在主线程同步读，超时就暂停同步。
+6. 被控期间要阻止系统睡眠/熄屏，否则测试机中途睡眠断网。
+7. 普通权限进程无法操作 UAC 窗口和管理员程序；提示只对每个控制端说一次，别每次连接都弹。
+8. PowerShell 脚本含中文要 UTF-8 BOM；老系统（2008 R2）只有 PowerShell 2.0，没有 Get-CimInstance。
+
+## 协议兼容
+
+- webrtc-rs 生成的 SDP 若 `a=msid:` 没有 stream id，Chromium 报「Failed to parse SessionDescription. a=msid: Missing stream ID in msid attribute」，连接直接失败（M2 测试时在用户屏幕上弹出过）。
