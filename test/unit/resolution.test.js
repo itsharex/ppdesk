@@ -204,3 +204,72 @@ test('恢复失败保留记录，下次再试', async () => {
   assert.equal(fs.existsSync(file), false);
   assert.deepEqual(prov.cur, { w: 2560, h: 1440, hz: 60 });
 });
+
+test('安全：控制端只能改到列表里的档（原始模式里有、但被过滤掉的 800×600 / 低色深 / 异常刷新率一律拒绝）', async () => {
+  const file = tmpFile();
+  const prov = fakeProvider();
+  prov.query = async () => ({
+    current: Object.assign({ bpp: 32 }, prov.cur),
+    modes: [
+      { w: 2560, h: 1440, hz: 60, bpp: 32 }, { w: 1920, h: 1080, hz: 60, bpp: 32 },
+      { w: 800, h: 600, hz: 60, bpp: 32 }, { w: 1680, h: 1050, hz: 60, bpp: 16 }, { w: 1600, h: 900, hz: 24, bpp: 32 },
+      { w: 1280, h: 720, hz: 60, bpp: 8 }, { w: 1280, h: 720, hz: 60, bpp: 32 },
+    ],
+  });
+  const m = Res.createResolutionManager({ provider: prov, store: Res.createRestoreStore(file) });
+  assert.equal(sizes((await m.list('d1')).modes), '2560x1440*N 1920x1080 1280x720');
+  for (const [w, h] of [[800, 600], [1680, 1050], [1600, 900]]) {
+    assert.equal((await m.set('s1', 'd1', w, h)).reason, 'bad-mode', w + 'x' + h);
+  }
+  assert.deepEqual(prov.calls, []);
+  assert.equal(fs.existsSync(file), false);
+  // 同宽×高有低色深变体时只会选列表条件内的（32 位）
+  let applied = null;
+  const apply0 = prov.apply;
+  prov.apply = async (dev, mode, o) => { applied = mode; return apply0(dev, mode, o); };
+  assert.equal((await m.set('s1', 'd1', 1280, 720)).ok, true);
+  assert.equal(applied.bpp, 32);
+});
+
+test('稳健：反复读列表时同一显示器最多一个在跑 + 一个在排队，不会让恢复排在一长串读取后面', async () => {
+  const prov = fakeProvider();
+  let queries = 0;
+  const q0 = prov.query;
+  prov.query = async (d) => { queries++; await new Promise((r) => setTimeout(r, 20)); return q0(d); };
+  const m = Res.createResolutionManager({ provider: prov, store: Res.createRestoreStore(tmpFile()) });
+  const ps = [];
+  for (let i = 0; i < 50; i++) ps.push(m.list('d1'));
+  const all = await Promise.all(ps);
+  assert.ok(all.every((r) => r.supported));
+  assert.ok(queries <= 2, '实际读取 ' + queries + ' 次');
+});
+
+test('稳健：恢复记录损坏（mode 缺失）时删掉该项，不会一直卡在待恢复', async () => {
+  const file = tmpFile();
+  const store = Res.createRestoreStore(file);
+  store.put('DEV1', { device: 'DEV1', platform: 'mock' });
+  const prov = fakeProvider();
+  const m = Res.createResolutionManager({ provider: prov, store });
+  await m.restoreAll('启动');
+  assert.deepEqual(prov.calls, []);
+  assert.equal(m.pending(), false);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('稳健：修改「失败」（如 PowerShell 超时被杀）但系统其实已切换时，保留恢复记录，会话结束照常恢复', async () => {
+  const file = tmpFile();
+  const prov = fakeProvider();
+  prov.apply = async (dev, m, o) => {
+    prov.calls.push((o && o.restore ? 'restore ' : 'set ') + m.w + 'x' + m.h);
+    prov.cur = { w: m.w, h: m.h, hz: 60 };
+    if (!(o && o.restore)) throw new Error('超时');
+    return { ok: true };
+  };
+  const m = Res.createResolutionManager({ provider: prov, store: Res.createRestoreStore(file) });
+  const r = await m.set('s1', 'd1', 1920, 1080);
+  assert.equal(r.ok, false);
+  assert.equal(fs.existsSync(file), true, '已切换就不能删恢复记录');
+  await m.release('s1');
+  assert.deepEqual(prov.calls, ['set 1920x1080', 'restore 2560x1440']);
+  assert.equal(fs.existsSync(file), false);
+});

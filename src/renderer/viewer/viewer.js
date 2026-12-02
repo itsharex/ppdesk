@@ -613,8 +613,11 @@
       st.res.data = {
         supported: !!msg.supported,
         reason: typeof msg.reason === 'string' ? msg.reason : '',
-        msg: typeof msg.msg === 'string' ? msg.msg : '',
-        modes: Array.isArray(msg.modes) ? msg.modes.filter(function (m) { return m && m.w > 0 && m.h > 0; }) : [],
+        msg: typeof msg.msg === 'string' ? msg.msg.slice(0, 200) : '',
+        // 对方发来的数据只取整数宽高、最多 80 档（与被控端发送上限一致），防止异常数据拖垮菜单
+        modes: Array.isArray(msg.modes) ? msg.modes.slice(0, 80).filter(function (m) {
+          return m && Number.isInteger(m.w) && Number.isInteger(m.h) && m.w > 0 && m.h > 0 && m.w <= 16384 && m.h <= 16384;
+        }).map(function (m) { return { w: m.w, h: m.h, cur: !!m.cur, rec: !!m.rec }; }) : [],
         current: msg.current && msg.current.w > 0 ? msg.current : null,
         original: msg.original && msg.original.w > 0 ? msg.original : null
       };

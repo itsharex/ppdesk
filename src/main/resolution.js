@@ -28,6 +28,20 @@ function hidpi(m) {
 }
 
 /**
+ * 一个原始模式能不能出现在菜单里 / 被控制端选中：当前宽×高总可以；
+ * 其它的要求宽 ≥1024、刷新率与当前相近、色深与当前相同。
+ * filterModes（列表）和 set（修改）共用，保证控制端只能改到列表里的档。
+ */
+function eligible(m, cur) {
+  if (!isMode(m)) return false;
+  if (cur && m.w === cur.w && m.h === cur.h) return true;
+  if (m.w < MIN_WIDTH) return false;
+  if (cur && !hzClose(m.hz, cur.hz)) return false;
+  if (cur && cur.bpp && m.bpp && m.bpp !== cur.bpp) return false;
+  return true;
+}
+
+/**
  * 原始模式列表 → 菜单里显示的分辨率档：按宽×高去重、按面积降序；
  * 只留与当前刷新率相近、色深相同、宽 ≥1024 的档（当前值总是保留）。
  * raw: [{w, h, hz?, bpp?, pw?, ph?, native?}]（native：系统推荐/原始分辨率）
@@ -41,11 +55,7 @@ function filterModes(raw, current) {
     if (!isMode(m)) continue;
     if (m.native) anyNative = true;
     const isCur = !!cur && m.w === cur.w && m.h === cur.h;
-    if (!isCur) {
-      if (m.w < MIN_WIDTH) continue;
-      if (cur && !hzClose(m.hz, cur.hz)) continue;
-      if (cur && cur.bpp && m.bpp && m.bpp !== cur.bpp) continue;
-    }
+    if (!eligible(m, cur)) continue;
     const key = m.w + 'x' + m.h;
     const e = map.get(key) || { w: m.w, h: m.h, current: false, native: false };
     if (isCur) e.current = true;
@@ -225,6 +235,7 @@ function createResolutionManager(opts) {
   const log = typeof opts.log === 'function' ? opts.log : () => {};
   const onChanged = typeof opts.onChanged === 'function' ? opts.onChanged : () => {};
   const owners = new Map(); // device -> Set(owner)
+  const listing = new Map(); // displayId -> { started, promise }：同一显示器最多一个在跑 + 一个在排队的 list
   let chain = Promise.resolve();
   let busy = 0;
 
@@ -250,6 +261,12 @@ function createResolutionManager(opts) {
     const entry = store.get(device);
     owners.delete(device);
     if (!entry) return { ok: true };
+    if (!isMode(entry.mode)) {
+      // 记录损坏（被改坏 / 写了一半）：没法恢复，删掉，免得每次启动、退出都卡在这一项上
+      store.remove(device);
+      log('[分辨率] 恢复记录无效，已删除', device, why);
+      return { ok: false, reason: 'failed', msg: '恢复记录无效' };
+    }
     let q = null;
     try { q = await provider.query(device); } catch (e) { log('[分辨率] 读取当前分辨率失败', device, e.message); }
     if (q && sameMode(q.current, entry.mode)) {
@@ -258,7 +275,7 @@ function createResolutionManager(opts) {
       return { ok: true };
     }
     // 显示器已拔掉 / 重启后找不到（provider 返回 gone）：修改只在本次登录有效，已无需恢复
-    const r =await provider.apply(device, entry.mode, { restore: true }).catch((e) => ({ ok: false, msg: e.message }));
+    const r = await provider.apply(device, entry.mode, { restore: true }).catch((e) => ({ ok: false, msg: e.message }));
     if (r.ok || r.gone) {
       store.remove(device);
       log('[分辨率] 已恢复原分辨率', device, entry.mode.w + '×' + entry.mode.h, why);
@@ -269,27 +286,42 @@ function createResolutionManager(opts) {
     return { ok: false, reason: 'failed', msg: r.msg || '' };
   }
 
+  async function listOnce(displayId) {
+    const no = await check();
+    if (no) return no;
+    const device = await provider.resolveDevice(displayId);
+    if (!device) return { supported: false, reason: 'no-device' };
+    const q = await provider.query(device);
+    if (!q || !isMode(q.current)) return { supported: false, reason: 'no-device' };
+    const saved = store.get(device);
+    return {
+      supported: true,
+      modes: filterModes(q.modes, q.current),
+      current: { w: q.current.w, h: q.current.h },
+      original: saved && isMode(saved.mode) && !sameMode(saved.mode, q.current) ? { w: saved.mode.w, h: saved.mode.h } : null,
+    };
+  }
+
   return {
     /** 列出某显示器支持的分辨率：{supported, reason?, modes, current:{w,h}, original:{w,h}|null} */
     list(displayId) {
-      return run(async () => {
-        const no = await check();
-        if (no) return no;
-        const device = await provider.resolveDevice(displayId);
-        if (!device) return { supported: false, reason: 'no-device' };
-        const q = await provider.query(device);
-        if (!q || !isMode(q.current)) return { supported: false, reason: 'no-device' };
-        const saved = store.get(device);
-        return {
-          supported: true,
-          modes: filterModes(q.modes, q.current),
-          current: { w: q.current.w, h: q.current.h },
-          original: saved && !sameMode(saved.mode, q.current) ? { w: saved.mode.w, h: saved.mode.h } : null,
-        };
+      // 控制端可以反复发 res-get：还在排队没开始的同一显示器 list 直接复用，
+      // 避免 PowerShell 调用无限排队、把会话结束时的恢复拖到很久以后
+      const key = String(displayId);
+      const queued = listing.get(key);
+      if (queued && !queued.started) return queued.promise;
+      const entry = { started: false, promise: null };
+      listing.set(key, entry);
+      entry.promise = run(() => {
+        entry.started = true;
+        return listOnce(displayId);
+      }).finally(() => {
+        if (listing.get(key) === entry) listing.delete(key);
       });
+      return entry.promise;
     },
 
-    /** 把某显示器改成 w×h：{ok, w, h, reason?, msg?} */
+    /** 把某显示器改成 w×h（必须是 list 列出的档）：{ok, w, h, reason?, msg?} */
     set(owner, displayId, w, h) {
       return run(async () => {
         const no = await check();
@@ -297,7 +329,10 @@ function createResolutionManager(opts) {
         const device = await provider.resolveDevice(displayId);
         if (!device) return { ok: false, w, h, reason: 'no-device' };
         const q = await provider.query(device);
-        const target = pickVariant(q && q.modes, w, h, q && q.current);
+        if (!q || !isMode(q.current)) return { ok: false, w, h, reason: 'no-device' };
+        // 只在菜单列出的档（与 filterModes 同样的条件）里挑，控制端不能借此设成 800×600、低色深、异常刷新率等
+        const raw = (Array.isArray(q.modes) ? q.modes : []).filter((m) => eligible(m, q.current));
+        const target = pickVariant(raw, w, h, q.current);
         if (!target) return { ok: false, w, h, reason: 'bad-mode' };
         if (sameMode(target, q.current)) {
           if (store.get(device)) addOwner(device, owner);
@@ -310,7 +345,18 @@ function createResolutionManager(opts) {
         }
         const r = await provider.apply(device, target, {}).catch((e) => ({ ok: false, msg: e.message }));
         if (!r.ok) {
-          if (fresh) store.remove(device);
+          if (fresh) {
+            // 失败也可能已经改了（PowerShell 超时被杀时系统可能刚切换完）：再读一次，确认还是原分辨率才删恢复记录，
+            // 读不到或已变化就保留记录并记到本会话名下，会话结束时照常恢复（恢复前会先比对，没变就只删记录）
+            let now = null;
+            try { now = await provider.query(device); } catch (_) { /* 读不到当作不确定 */ }
+            if (now && sameMode(now.current, q.current)) {
+              store.remove(device);
+            } else {
+              addOwner(device, owner);
+              onChanged();
+            }
+          }
           log('[分辨率] 修改失败', device, w + '×' + h, r.code != null ? r.code : '', r.msg || '');
           return { ok: false, w, h, reason: 'failed', code: r.code, msg: r.msg || '' };
         }
