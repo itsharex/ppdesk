@@ -1,12 +1,12 @@
 /*
- * 易连远程 EasyDesk — 被控端会话（隐藏窗口）
+ * PP远程 PPDesk — 被控端会话（隐藏窗口）
  * 职责：抓屏 → RTCPeerConnection（视频轨 + ctrl/file 通道）→ 把控制端输入交给主进程注入，
  * 处理画质、显示器切换、剪贴板双向同步、文件接收、心跳。
  */
 (function () {
   'use strict';
 
-  var ED = window.easydesk;
+  var ED = window.ppdesk;
   var R = window.EDRtc;
 
   var INPUT_TYPES = { mm: 1, md: 1, mu: 1, wh: 1, kd: 1, ku: 1, combo: 1, 'release-all': 1 };
@@ -57,7 +57,7 @@
 
   // ---------------------------------------------------------------- 抓屏
 
-  /** EASYDESK_FAKE_SCREEN：用 canvas 画动画（时间戳 + 移动方块），captureStream(30) */
+  /** PPDESK_FAKE_SCREEN：用 canvas 画动画（时间戳 + 移动方块），captureStream(30) */
   function createFakeStream(display) {
     var canvas = document.getElementById('fake-canvas') || document.createElement('canvas');
     var w = (display && display.width) || 1280;
@@ -94,7 +94,7 @@
       ctx.fillText(new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '.' + String(Date.now() % 1000).padStart(3, '0'), 40, 40);
       ctx.font = Math.round(h / 28) + 'px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
       ctx.fillStyle = 'rgba(255,255,255,0.75)';
-      ctx.fillText('易连远程 · 测试画面 · ' + name + ' · ' + w + '×' + h, 40, 40 + h / 10);
+      ctx.fillText('PP远程 · 测试画面 · ' + name + ' · ' + w + '×' + h, 40, 40 + h / 10);
       // 四角标记
       ctx.fillStyle = '#ffcc00';
       var m = 12;
@@ -580,7 +580,7 @@
   }
 
   async function start() {
-    if (!ED) { log('缺少 window.easydesk'); return; }
+    if (!ED) { log('缺少 window.ppdesk'); return; }
     ED.onSignal(onSignal);
 
     var session = await ED.getSession();

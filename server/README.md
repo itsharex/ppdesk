@@ -1,4 +1,4 @@
-# 易连远程 EasyDesk 信令服务器
+# PP远程 PPDesk 信令服务器
 
 Node 22 + [ws](https://github.com/websockets/ws)。负责设备注册（分配 9 位设备 ID）、在线状态、会话建立与 WebRTC 信令转发。服务器**不接触验证码**，验证在被控端用挑战-应答完成；音视频和输入走 WebRTC 点对点，不经过服务器。
 
@@ -44,10 +44,10 @@ npm test             # node --test，测试在 8877 端口起真实服务器（�
 ## Docker
 
 ```bash
-docker build -t easydesk-server server/
-docker run -d --name easydesk-server -p 7788:7788 -v easydesk-data:/data \
+docker build -t ppdesk-server server/
+docker run -d --name ppdesk-server -p 7788:7788 -v ppdesk-data:/data \
   -e TURN_URL=turn:turn.example.com:3478 -e TURN_USER=user -e TURN_PASS=pass \
-  easydesk-server
+  ppdesk-server
 ```
 
 公网部署建议放在 Nginx/Caddy 后面启用 `wss://`（需要转发 `Upgrade`/`Connection` 头），并设置 `TRUST_PROXY=1`。跨网络（对称 NAT）连接需要自建 TURN（如 coturn）。

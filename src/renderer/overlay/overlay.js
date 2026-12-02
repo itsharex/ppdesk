@@ -1,12 +1,12 @@
 /*
- * 易连远程 EasyDesk — 被控端悬浮条
+ * PP远程 PPDesk — 被控端悬浮条
  * 单会话：「设备 123 456 789（名字）正在远程控制本机 · 00:12:34 [断开]」
  * 多会话：显示数量，可用 ‹ › 切换查看每个会话，支持单个断开与全部断开。
  */
 (function () {
   'use strict';
 
-  var ED = window.easydesk;
+  var ED = window.ppdesk;
   var R = window.EDRtc;
   var $ = function (id) { return document.getElementById(id); };
 

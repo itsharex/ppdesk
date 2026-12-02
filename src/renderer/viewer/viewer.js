@@ -1,11 +1,11 @@
 /*
- * 易连远程 EasyDesk — 控制端会话窗口
+ * PP远程 PPDesk — 控制端会话窗口
  * 连接中 → 验证码 → 等待画面 → 远程画面（工具栏/输入转发/剪贴板/文件）→ 断开
  */
 (function () {
   'use strict';
 
-  var ED = window.easydesk;
+  var ED = window.ppdesk;
   var R = window.EDRtc;
   var $ = function (id) { return document.getElementById(id); };
 
@@ -105,7 +105,7 @@
   }
 
   function updateTitle(prefix) {
-    var t = (prefix ? prefix + ' - ' : '') + peerLabel() + ' - 易连远程';
+    var t = (prefix ? prefix + ' - ' : '') + peerLabel() + ' - PP远程';
     try { ED.setTitle(t); } catch (e) { /* ignore */ }
     document.title = t;
   }
@@ -123,7 +123,7 @@
   function reasonInfo(reason, extra) {
     var r = String(reason || '');
     var map = {
-      offline: ['对方设备不在线', '请确认对方已打开易连远程，并且设备 ID 输入正确。'],
+      offline: ['对方设备不在线', '请确认对方已打开PP远程，并且设备 ID 输入正确。'],
       self: ['不能远程控制本机', '请输入远控伙伴的设备 ID。', 'noretry'],
       'rate-limited': ['连接请求过于频繁', '请稍等一分钟后再试。'],
       invalid: ['设备 ID 无效', '请检查伙伴的 9 位设备 ID。', 'noretry'],
@@ -1198,7 +1198,7 @@
     refreshSubmit();
 
     if (!ED) {
-      end('session-missing', { fromPeer: true, detail: '窗口缺少 easydesk 接口。' });
+      end('session-missing', { fromPeer: true, detail: '窗口缺少 ppdesk 接口。' });
       return;
     }
     // 先订阅信令，避免 challenge 在 getSession 返回前到达而丢失

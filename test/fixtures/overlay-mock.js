@@ -6,7 +6,7 @@
     list.push({ connId: 'c' + i, peerId: String(835948575 + i * 111), peerName: i ? '财务-电脑' + i : 'Scott 的 MacBook', startedAt: Date.now() - (754000 - i * 60000) });
   }
   var cb = null;
-  window.easydesk = {
+  window.ppdesk = {
     onSessions: function (f) { cb = f; return function () {}; },
     getSessions: function () { return Promise.resolve(list); },
     disconnect: function (id) {

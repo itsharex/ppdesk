@@ -1,4 +1,4 @@
-# 易连远程 EasyDesk — 设计规格（所有实现必须遵守本文件）
+# PP远程 PPDesk — 设计规格（所有实现必须遵守本文件）
 
 类似「UU远程」的跨平台远程桌面工具，支持 macOS 与 Windows。原创名称与界面，不使用网易/UU 的名字、Logo、素材。
 
@@ -18,7 +18,7 @@
 ## 2. 目录结构（谁负责哪些文件）
 
 ```
-easydesk/
+ppdesk/
   package.json              # Electron 应用（已建好，别删依赖）
   SPEC.md
   README.md                 # 集成阶段写
@@ -39,21 +39,21 @@ easydesk/
   test/                     # 【集成 agent】e2e
 ```
 
-渲染进程全部 `contextIsolation: true, nodeIntegration: false, sandbox: true`，只能通过 preload 暴露的 `window.easydesk` 访问能力。CSP：`default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; style-src 'self' 'unsafe-inline'`.
+渲染进程全部 `contextIsolation: true, nodeIntegration: false, sandbox: true`，只能通过 preload 暴露的 `window.ppdesk` 访问能力。CSP：`default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; style-src 'self' 'unsafe-inline'`.
 
 ## 3. 环境变量（测试与部署用）
 
 | 变量 | 作用 |
 |---|---|
-| `EASYDESK_SERVER` | 信令地址，默认 `ws://127.0.0.1:7788`（设置里也能改，环境变量优先） |
-| `EASYDESK_USER_DATA` | 覆盖 userData 目录；设置后**不加单实例锁**，用于同机跑两个实例 |
-| `EASYDESK_FAKE_SCREEN=1` | host 不抓真实屏幕，改用 1280x720 canvas 动画流（显示时间戳和移动方块），displays 返回一个假显示器 `{id:'fake-1',name:'Fake Display',width:1280,height:720,primary:true}` |
-| `EASYDESK_FAKE_INPUT=1` | 输入不调用 nut-js，改为逐行追加 JSON 到 `<userData>/input-log.jsonl` |
-| `EASYDESK_AUTO_ACCEPT=1` | 测试用：requireConfirm 时自动同意 |
-| `EASYDESK_SHOW_HOST=1` | host 窗口可见（调试） |
-| `EASYDESK_DOWNLOAD_DIR` | 覆盖接收文件的保存目录（默认系统「下载」目录），e2e 测试用 |
+| `PPDESK_SERVER` | 信令地址，默认 `ws://127.0.0.1:7788`（设置里也能改，环境变量优先） |
+| `PPDESK_USER_DATA` | 覆盖 userData 目录；设置后**不加单实例锁**，用于同机跑两个实例 |
+| `PPDESK_FAKE_SCREEN=1` | host 不抓真实屏幕，改用 1280x720 canvas 动画流（显示时间戳和移动方块），displays 返回一个假显示器 `{id:'fake-1',name:'Fake Display',width:1280,height:720,primary:true}` |
+| `PPDESK_FAKE_INPUT=1` | 输入不调用 nut-js，改为逐行追加 JSON 到 `<userData>/input-log.jsonl` |
+| `PPDESK_AUTO_ACCEPT=1` | 测试用：requireConfirm 时自动同意 |
+| `PPDESK_SHOW_HOST=1` | host 窗口可见（调试） |
+| `PPDESK_DOWNLOAD_DIR` | 覆盖接收文件的保存目录（默认系统「下载」目录），e2e 测试用 |
 
-`EASYDESK_FAKE_SCREEN`、`EASYDESK_FAKE_INPUT`、`EASYDESK_AUTO_ACCEPT`、`EASYDESK_SHOW_HOST`、`EASYDESK_DOWNLOAD_DIR` 只在开发构建（`app.isPackaged === false`）生效，正式安装包里忽略。`EASYDESK_SERVER` 生效时界面会标明「由环境变量锁定」。
+`PPDESK_FAKE_SCREEN`、`PPDESK_FAKE_INPUT`、`PPDESK_AUTO_ACCEPT`、`PPDESK_SHOW_HOST`、`PPDESK_DOWNLOAD_DIR` 只在开发构建（`app.isPackaged === false`）生效，正式安装包里忽略。`PPDESK_SERVER` 生效时界面会标明「由环境变量锁定」。
 
 服务端：`PORT`（默认 7788）、`HOST`（默认 0.0.0.0）、`DATA_FILE`（默认 `./data/devices.json`）、`TRUST_PROXY=1`（只在直连方是回环/私网地址时读 `X-Forwarded-For` 的**最后一个**地址）、`NEW_ID_PER_IP_PER_HOUR`（默认 20）、`MAX_CONN_PER_IP`（默认 200）、`MAX_CONNECTIONS`（默认 20000）、`DEVICE_TTL_DAYS`（默认 180，超过这么久没上线的设备记录被清理）、`ICE_SERVERS`（JSON 数组，默认 `[{"urls":"stun:stun.l.google.com:19302"},{"urls":"stun:stun.qq.com:3478"}]`）、`TURN_URL`/`TURN_USER`/`TURN_PASS`（可选，追加到 iceServers）。
 
@@ -89,7 +89,7 @@ easydesk/
 
 ### 端到端 signal.data（经服务器转发，服务器不解析）
 
-认证用 SPAKE2（`src/main/auth.js`，乘法群 RFC 3526 group 14，M/N 由固定标签哈希到 q 阶子群）。口令标量 `w = SHA-512('EasyDesk-pw|' + type + '|' + 规整后的码) mod q`；临时码（type `temp`）去空白并转大写，固定密码（type `fixed`）**区分大小写**。会话密钥 `K = SHA-256('EasyDesk-SPAKE2-v1'|type|nonce|被控端ID|控制端ID|X|Y|Z|w)`。所有计算都在主进程，渲染进程拿不到 K。
+认证用 SPAKE2（`src/main/auth.js`，乘法群 RFC 3526 group 14，M/N 由固定标签哈希到 q 阶子群）。口令标量 `w = SHA-512('PPDesk-pw|' + type + '|' + 规整后的码) mod q`；临时码（type `temp`）去空白并转大写，固定密码（type `fixed`）**区分大小写**。会话密钥 `K = SHA-256('PPDesk-SPAKE2-v1'|type|nonce|被控端ID|控制端ID|X|Y|Z|w)`。所有计算都在主进程，渲染进程拿不到 K。
 
 被控端收到 `incoming` 后：
 1. 若「允许他人远程协助」关闭 → 发 `{kind:'auth-result', ok:false, reason:'disabled'}` 并 bye。被控端处于锁定中 → reason `'locked'`；进行中会话已满 3 个 → `'busy'`。同一控制端 ID 最多 2 个待验证会话（再来新的就结束最早的）；待验证会话总数满 10 个时淘汰最早的、还没提交过验证码的会话。待验证会话 2 分钟超时。
@@ -126,11 +126,11 @@ host 创建两个通道：
 
 `file` 通道：`{t:'file-start', id, name, size}` → 若干 ArrayBuffer → `{t:'file-end', id}`；接收方把分片攒到约 1MB 再写盘，待写入超过 8MB 时回 `{t:'file-pause'}`，降到 2MB 以下回 `{t:'file-resume'}`，发送方据此暂停/继续；接收方存到「下载」目录（重名自动加 (1)），完成后回 `{t:'file-done', id, path}`（在 ctrl 通道回也可以，统一走 file 通道的 JSON 文本消息）。控制端可把文件拖进 viewer 窗口或点工具栏「发送文件」发给被控端。本期只做 控制端 → 被控端。
 
-## 6. 主进程 ⇄ 渲染进程 API（preload 暴露 `window.easydesk`，严格按此实现与调用）
+## 6. 主进程 ⇄ 渲染进程 API（preload 暴露 `window.ppdesk`，严格按此实现与调用）
 
 ### app-preload.js（主窗口）
 ```js
-window.easydesk = {
+window.ppdesk = {
   platform,                                   // 'mac' | 'win' | 'linux'
   getState(): Promise<AppState>,
   onState(cb: (AppState) => void): () => void, // 返回取消订阅函数；任何状态变化都推送完整 AppState
@@ -163,7 +163,7 @@ Device = { id, name, platform, remark, favorite: boolean, lastConnectedAt: numbe
 
 ### viewer-preload.js（控制端会话窗口，每个会话一个窗口，URL 带 `?connId=..&peerId=..`）
 ```js
-window.easydesk = {
+window.ppdesk = {
   platform,
   getSession(): Promise<{connId, peerId, peerName, iceServers, defaultQuality}>,
   submitCode(code): void,                      // 由主进程计算 proof 并发 auth（主进程保存最近 challenge 的 nonce）
@@ -184,7 +184,7 @@ viewer 打开后先显示「正在连接 123 456 789…」，主进程发 `conne
 
 ### host-preload.js（被控端隐藏窗口，每个会话一个，URL 带 `?connId=..`）
 ```js
-window.easydesk = {
+window.ppdesk = {
   getSession(): Promise<{connId, peerId, peerName, iceServers, quality}>,
   getDisplays(): Promise<[{id, name, width, height, primary, sourceId}]>, // sourceId 给 getUserMedia chromeMediaSourceId 用；FAKE_SCREEN 时 sourceId:'fake'
   sendSignal(data): void, onSignal(cb): () => void,
@@ -200,7 +200,7 @@ window.easydesk = {
 
 ### overlay-preload.js（被控端悬浮条，屏幕顶部居中、置顶、可拖动，显示「设备 123 456 789（名字）正在远程控制本机 · 00:12:34  [断开]」，多个会话时显示数量）
 ```js
-window.easydesk = { onSessions(cb), getSessions(): Promise<[...]>, disconnect(connId|'all'): void }
+window.ppdesk = { onSessions(cb), getSessions(): Promise<[...]>, disconnect(connId|'all'): void }
 ```
 
 ## 7. 主进程职责
@@ -222,7 +222,7 @@ window.easydesk = { onSessions(cb), getSessions(): Promise<[...]>, disconnect(co
 - 右侧顶部标题栏：当前页标题（如「远程协助」），右上角胶囊形按钮组：会话（有活动会话时角标）、通知（占位，显示最近连接记录）、账号（点开显示“本机设备信息 / 无需登录”）、菜单（设置、关于、检查权限、退出）。
 - 「开始协助」页：
   - 卡片「本设备」+ 右侧「允许他人远程协助」开关。关闭时卡片内容变灰（opacity .5）但仍可见。
-  - 「本设备 ID」大号数字 `835 948 575`（3-3-3 分组）；「验证方式：仅使用临时验证码 ⌃⌄」下拉（仅临时验证码 / 仅固定密码 / 临时验证码和固定密码）；验证码大号显示，眼睛按钮切换显示/隐藏（隐藏时 `••••••••`），齿轮按钮打开设置（刷新验证码、设置固定密码、每次远控结束刷新开关、需要本机确认开关），「复制并分享」按钮复制文本「我的易连远程设备 ID：835 948 575，验证码：LR7BWUPQ」并提示“已复制”；下方小字「每次远控结束刷新」。离线时 ID 显示「连接服务器中…」。
+  - 「本设备 ID」大号数字 `835 948 575`（3-3-3 分组）；「验证方式：仅使用临时验证码 ⌃⌄」下拉（仅临时验证码 / 仅固定密码 / 临时验证码和固定密码）；验证码大号显示，眼睛按钮切换显示/隐藏（隐藏时 `••••••••`），齿轮按钮打开设置（刷新验证码、设置固定密码、每次远控结束刷新开关、需要本机确认开关），「复制并分享」按钮复制文本「我的PP远程设备 ID：835 948 575，验证码：LR7BWUPQ」并提示“已复制”；下方小字「每次远控结束刷新」。离线时 ID 显示「连接服务器中…」。
   - 卡片「远控伙伴设备」：说明文字；「伙伴的设备 ID」输入框（自动 3-3-3 格式化，回车连接），「连接」按钮（ID 不足 9 位时禁用变灰）。下方「最近连接」横向卡片列表（最多 6 个，点击填入并连接）。
 - 「全部设备」页：历史设备卡片网格（平台图标、备注/名称、ID、在线圆点、上次连接时间、收藏星标、更多菜单：改备注/删除）、搜索框。
 - 「收藏设备」页：同上只显示收藏。

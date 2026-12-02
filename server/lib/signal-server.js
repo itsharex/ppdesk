@@ -103,7 +103,7 @@ function createSignalServer(opts = {}) {
     }
     if (req.method === 'GET' && url === '/') {
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end('易连远程 EasyDesk 信令服务器运行中\n');
+      res.end('PP远程 PPDesk 信令服务器运行中\n');
       return;
     }
     res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });

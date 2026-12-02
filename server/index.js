@@ -7,14 +7,14 @@ async function main() {
   const config = loadConfig(process.env);
   const server = createSignalServer(config);
   const { port } = await server.start();
-  console.log(`[easydesk-server] 信令服务器已启动 ws://${config.host}:${port}  健康检查 http://${config.host}:${port}/health`);
-  console.log(`[easydesk-server] 设备存档：${config.dataFile}；iceServers：${JSON.stringify(config.iceServers.map((s) => s.urls))}`);
+  console.log(`[ppdesk-server] 信令服务器已启动 ws://${config.host}:${port}  健康检查 http://${config.host}:${port}/health`);
+  console.log(`[ppdesk-server] 设备存档：${config.dataFile}；iceServers：${JSON.stringify(config.iceServers.map((s) => s.urls))}`);
 
   let closing = false;
   const shutdown = async (sig) => {
     if (closing) return;
     closing = true;
-    console.log(`[easydesk-server] 收到 ${sig}，正在关闭…`);
+    console.log(`[ppdesk-server] 收到 ${sig}，正在关闭…`);
     const t = setTimeout(() => process.exit(1), 5000);
     t.unref();
     try {
@@ -29,7 +29,7 @@ async function main() {
 
 if (require.main === module) {
   main().catch((err) => {
-    console.error('[easydesk-server] 启动失败：', err);
+    console.error('[ppdesk-server] 启动失败：', err);
     process.exit(1);
   });
 }

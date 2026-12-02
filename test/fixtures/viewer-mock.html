@@ -2,14 +2,14 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <title>易连远程 viewer 预览（mock）</title>
+  <title>PP远程 viewer 预览（mock）</title>
   <link rel="stylesheet" href="../../src/renderer/viewer/viewer.css">
 </head>
 <body class="state-connecting">
   <!--
-    预览/测试用：通过 HTTP 打开（例如在 easydesk/ 下 python3 -m http.server 8877，
+    预览/测试用：通过 HTTP 打开（例如在 ppdesk/ 下 python3 -m http.server 8877，
     访问 http://127.0.0.1:8877/test/fixtures/viewer-mock.html）。
-    本页加载真实的 viewer.html 结构和 viewer.js，用 viewer-mock.js 模拟 window.easydesk；
+    本页加载真实的 viewer.html 结构和 viewer.js，用 viewer-mock.js 模拟 window.ppdesk；
     验证通过后在 iframe 里跑真实的 host.js（假屏幕），两边在同一个浏览器里走完整 WebRTC。
     参数：?stage=connecting 停在连接中；?code=XXXX 正确验证码（默认 ABCD2345）；?hostPlatform=win|mac
   -->

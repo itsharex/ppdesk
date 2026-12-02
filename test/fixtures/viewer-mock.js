@@ -1,4 +1,4 @@
-/* viewer 预览 mock：模拟 viewer-preload 暴露的 window.easydesk，并把 host.js 跑在 iframe 里 */
+/* viewer 预览 mock：模拟 viewer-preload 暴露的 window.ppdesk，并把 host.js 跑在 iframe 里 */
 (function () {
   'use strict';
   var q = new URLSearchParams(location.search);
@@ -49,7 +49,7 @@
     else if (m.type === 'hostClose') emit({ kind: 'bye', reason: m.reason || 'host-closed' });
   });
 
-  window.easydesk = {
+  window.ppdesk = {
     platform: 'mac',
     getSession: function () {
       return Promise.resolve({ connId: 'mock-conn', peerId: PEER_ID, peerName: '', iceServers: [], defaultQuality: 'balanced' });

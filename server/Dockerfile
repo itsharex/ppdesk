@@ -1,4 +1,4 @@
-# 易连远程 EasyDesk 信令服务器
+# PP远程 PPDesk 信令服务器
 FROM node:22-alpine
 
 ENV NODE_ENV=production \

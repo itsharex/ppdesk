@@ -1,4 +1,4 @@
-/* host 预览 mock：模拟 host-preload 暴露的 window.easydesk */
+/* host 预览 mock：模拟 host-preload 暴露的 window.ppdesk */
 (function () {
   'use strict';
   var cbs = [];
@@ -12,7 +12,7 @@
     cbs.forEach(function (cb) { cb(m.data); });
   });
 
-  window.easydesk = {
+  window.ppdesk = {
     isFakeScreen: true,
     getSession: function () {
       return Promise.resolve({ connId: 'mock-conn', peerId: '123456789', peerName: '控制端', iceServers: [], quality: 'balanced' });

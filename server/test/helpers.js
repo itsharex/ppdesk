@@ -11,7 +11,7 @@ const PORT = Number(process.env.TEST_PORT || 8877);
 const URL = `ws://127.0.0.1:${PORT}`;
 
 function tmpDataFile() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'easydesk-server-test-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ppdesk-server-test-'));
   return path.join(dir, 'data', 'devices.json');
 }
 

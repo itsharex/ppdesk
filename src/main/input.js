@@ -1,5 +1,5 @@
 'use strict';
-// 输入注入：nut-js（懒加载，失败不崩溃）；EASYDESK_FAKE_INPUT=1 时写 <userData>/input-log.jsonl。
+// 输入注入：nut-js（懒加载，失败不崩溃）；PPDESK_FAKE_INPUT=1 时写 <userData>/input-log.jsonl。
 const fs = require('fs');
 const path = require('path');
 const { app, screen, systemPreferences } = require('electron');

@@ -63,8 +63,8 @@ function hashToGroup(label) {
   return modPow(h, 2n, P);
 }
 
-const M = hashToGroup('EasyDesk SPAKE2 M v1');
-const N = hashToGroup('EasyDesk SPAKE2 N v1');
+const M = hashToGroup('PPDesk SPAKE2 M v1');
+const N = hashToGroup('PPDesk SPAKE2 N v1');
 
 function randScalar() {
   for (;;) {
@@ -100,13 +100,13 @@ function normalizeCode(type, code) {
 }
 
 function passwordScalar(type, code) {
-  const d = crypto.createHash('sha512').update(`EasyDesk-pw|${type}|${normalizeCode(type, code)}`, 'utf8').digest();
+  const d = crypto.createHash('sha512').update(`PPDesk-pw|${type}|${normalizeCode(type, code)}`, 'utf8').digest();
   return bufToBig(d) % Q;
 }
 
 function deriveKey(ctx, type, X, Y, Z, w) {
   const h = crypto.createHash('sha256');
-  h.update(['EasyDesk-SPAKE2-v1', type, ctx.nonce, ctx.hostId || '', ctx.viewerId || '', toHex(X), toHex(Y), toHex(Z), w.toString(16)].join('|'));
+  h.update(['PPDesk-SPAKE2-v1', type, ctx.nonce, ctx.hostId || '', ctx.viewerId || '', toHex(X), toHex(Y), toHex(Z), w.toString(16)].join('|'));
   return h.digest();
 }
 

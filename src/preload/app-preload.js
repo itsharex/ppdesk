@@ -1,10 +1,10 @@
 'use strict';
-// 主窗口 preload：暴露 window.easydesk（见 SPEC 第 6 节 app-preload.js）
+// 主窗口 preload：暴露 window.ppdesk（见 SPEC 第 6 节 app-preload.js）
 const { contextBridge, ipcRenderer } = require('electron');
 
 const platform = process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'linux';
 
-contextBridge.exposeInMainWorld('easydesk', {
+contextBridge.exposeInMainWorld('ppdesk', {
   platform,
   getState: () => ipcRenderer.invoke('app:getState'),
   onState: (cb) => {

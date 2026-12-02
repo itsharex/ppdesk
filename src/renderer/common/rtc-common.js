@@ -1,5 +1,5 @@
 /*
- * 易连远程 EasyDesk — 控制端 / 被控端共用的 WebRTC 工具
+ * PP远程 PPDesk — 控制端 / 被控端共用的 WebRTC 工具
  * 以 <script> 引入（渲染进程无 require），挂到 window.EDRtc。
  */
 (function () {

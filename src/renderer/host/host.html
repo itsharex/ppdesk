@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; style-src 'self' 'unsafe-inline'">
-  <title>易连远程 - 被控端会话</title>
+  <title>PP远程 - 被控端会话</title>
   <style>
     html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
     #log { padding: 10px; white-space: pre-wrap; overflow: auto; height: calc(100% - 20px); }
@@ -11,7 +11,7 @@
   </style>
 </head>
 <body>
-  <!-- 被控端隐藏窗口：抓屏、建立 WebRTC、转发输入。EASYDESK_SHOW_HOST=1 时可见，下面是调试信息 -->
+  <!-- 被控端隐藏窗口：抓屏、建立 WebRTC、转发输入。PPDESK_SHOW_HOST=1 时可见，下面是调试信息 -->
   <div id="log"></div>
   <video id="preview" muted autoplay playsinline></video>
   <canvas id="fake-canvas" width="1280" height="720" hidden></canvas>

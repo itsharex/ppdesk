@@ -70,7 +70,7 @@ function formatId(id) {
  */
 function createTray(opts) {
   const tray = new Tray(createIcon());
-  tray.setToolTip('易连远程');
+  tray.setToolTip('PP远程');
   let last = null;
 
   function update(state) {
@@ -94,11 +94,11 @@ function createTray(opts) {
         click: (item) => opts.setAllowRemote(item.checked),
       },
       { type: 'separator' },
-      { label: '退出易连远程', click: () => opts.quit() },
+      { label: '退出PP远程', click: () => opts.quit() },
     ]);
     tray.setContextMenu(menu);
     const n = state.activeSessions ? state.activeSessions.length : 0;
-    tray.setToolTip(`易连远程${state.online ? '' : '（离线）'}${n ? ` · ${n} 个会话进行中` : ''}`);
+    tray.setToolTip(`PP远程${state.online ? '' : '（离线）'}${n ? ` · ${n} 个会话进行中` : ''}`);
   }
 
   if (!IS_MAC) {

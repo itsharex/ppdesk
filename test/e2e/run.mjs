@@ -1,6 +1,6 @@
-// 易连远程 端到端测试：信令服务器 + 两个 Electron 实例（A 被控端 / B 控制端）
+// PP远程 端到端测试：信令服务器 + 两个 Electron 实例（A 被控端 / B 控制端）
 // 运行：npm run e2e
-// 被控端使用 EASYDESK_FAKE_SCREEN / EASYDESK_FAKE_INPUT，不需要真实的屏幕录制、辅助功能权限。
+// 被控端使用 PPDESK_FAKE_SCREEN / PPDESK_FAKE_INPUT，不需要真实的屏幕录制、辅助功能权限。
 import { _electron as electron } from 'playwright';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -13,7 +13,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const PORT = Number(process.env.E2E_PORT || 8877);
 const SERVER_URL = `ws://127.0.0.1:${PORT}`;
 const SHOTS = path.join(ROOT, 'test', 'screenshots');
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'easydesk-e2e-'));
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ppdesk-e2e-'));
 const DIR_A = path.join(TMP, 'userA');
 const DIR_B = path.join(TMP, 'userB');
 const DL_A = path.join(TMP, 'downloadsA');
@@ -100,7 +100,7 @@ function watchPage(tag, page) {
 }
 
 async function launch(tag, userData, extraEnv) {
-  const env = { ...process.env, EASYDESK_SERVER: SERVER_URL, EASYDESK_USER_DATA: userData, ...extraEnv };
+  const env = { ...process.env, PPDESK_SERVER: SERVER_URL, PPDESK_USER_DATA: userData, ...extraEnv };
   delete env.ELECTRON_RUN_AS_NODE;
   const app = await electron.launch({ args: [ROOT], cwd: ROOT, env, timeout: 60000 });
   cleanups.push(() => app.close().catch(() => {}));
@@ -176,11 +176,11 @@ async function main() {
 
   stepLog('启动 A（被控端，假屏幕 + 假输入）和 B（控制端）');
   const A = await launch('A', DIR_A, {
-    EASYDESK_FAKE_SCREEN: '1',
-    EASYDESK_FAKE_INPUT: '1',
-    EASYDESK_DOWNLOAD_DIR: DL_A,
+    PPDESK_FAKE_SCREEN: '1',
+    PPDESK_FAKE_INPUT: '1',
+    PPDESK_DOWNLOAD_DIR: DL_A,
   });
-  const B = await launch('B', DIR_B, { EASYDESK_DOWNLOAD_DIR: DL_B });
+  const B = await launch('B', DIR_B, { PPDESK_DOWNLOAD_DIR: DL_B });
 
   // 等两边都注册上
   const idA = await waitFor(async () => {
@@ -395,7 +395,7 @@ async function main() {
     const dt = new DataTransfer();
     dt.setData('text/plain', text);
     input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
-  }, `我的易连远程设备 ID：${fmt(idA)}，验证码：${codeA2}`);
+  }, `我的PP远程设备 ID：${fmt(idA)}，验证码：${codeA2}`);
   assert((await viewer2.inputValue('#code-input')) === codeA2, '粘贴分享文字应自动提取验证码');
   await viewer2.fill('#code-input', codeA2);
   await waitFor(() => viewer2.isEnabled('#code-submit'), '提交按钮可用', 5000);
@@ -435,7 +435,7 @@ async function main() {
   await c3;
 
   stepLog('同一 ID 连本机应被拒绝');
-  const self = await A.main.evaluate((id) => window.easydesk.connect(id), idA);
+  const self = await A.main.evaluate((id) => window.ppdesk.connect(id), idA);
   assert(self && !self.ok && /本机/.test(self.error), '不能连接本机');
 
   await sleep(500);

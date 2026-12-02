@@ -1,4 +1,6 @@
-# 易连远程 EasyDesk
+# PP远程 PPDesk
+
+仓库地址：<https://github.com/prompt2app/ppdesk> · 许可证：[MIT](LICENSE)
 
 跨平台（macOS / Windows）远程桌面协助工具，使用方式和常见的「设备 ID + 验证码」类远程软件一样：把本机 ID 和验证码告诉伙伴，伙伴输入后就能看到并操作你的电脑。名称、界面和图标都是原创的。
 
@@ -37,7 +39,7 @@
 ```
 
 - 信令连接在**主进程**，主进程是消息路由中心；WebRTC 只在渲染进程里跑
-- 渲染进程都开了 `contextIsolation`、`sandbox`、CSP，只能通过 preload 暴露的 `window.easydesk` 访问能力
+- 渲染进程都开了 `contextIsolation`、`sandbox`、CSP，只能通过 preload 暴露的 `window.ppdesk` 访问能力
 - 协议细节见 [SPEC.md](SPEC.md)
 
 ```
@@ -63,23 +65,23 @@ npm start                         # 终端 2：客户端，默认连 ws://127.0.
 同一台电脑上跑两个客户端互相测试：
 
 ```bash
-EASYDESK_USER_DATA=/tmp/ed-a EASYDESK_FAKE_SCREEN=1 EASYDESK_FAKE_INPUT=1 npx electron .
-EASYDESK_USER_DATA=/tmp/ed-b npx electron .
+PPDESK_USER_DATA=/tmp/ed-a PPDESK_FAKE_SCREEN=1 PPDESK_FAKE_INPUT=1 npx electron .
+PPDESK_USER_DATA=/tmp/ed-b npx electron .
 ```
 
 客户端环境变量：
 
 | 变量 | 作用 |
 |---|---|
-| `EASYDESK_SERVER` | 信令地址（优先于设置里的地址） |
-| `EASYDESK_USER_DATA` | 指定数据目录，设置后不做单实例限制 |
-| `EASYDESK_FAKE_SCREEN=1` | 不抓屏，改发 1280x720 的测试动画 |
-| `EASYDESK_FAKE_INPUT=1` | 不注入键鼠，改写到 `<数据目录>/input-log.jsonl` |
-| `EASYDESK_AUTO_ACCEPT=1` | 开启「需要本机确认」时自动同意（测试用） |
-| `EASYDESK_SHOW_HOST=1` | 显示被控端的 host 窗口（调试） |
-| `EASYDESK_DOWNLOAD_DIR` | 接收文件的保存目录（默认系统「下载」目录） |
+| `PPDESK_SERVER` | 信令地址（优先于设置里的地址） |
+| `PPDESK_USER_DATA` | 指定数据目录，设置后不做单实例限制 |
+| `PPDESK_FAKE_SCREEN=1` | 不抓屏，改发 1280x720 的测试动画 |
+| `PPDESK_FAKE_INPUT=1` | 不注入键鼠，改写到 `<数据目录>/input-log.jsonl` |
+| `PPDESK_AUTO_ACCEPT=1` | 开启「需要本机确认」时自动同意（测试用） |
+| `PPDESK_SHOW_HOST=1` | 显示被控端的 host 窗口（调试） |
+| `PPDESK_DOWNLOAD_DIR` | 接收文件的保存目录（默认系统「下载」目录） |
 
-`FAKE_*`、`AUTO_ACCEPT`、`SHOW_HOST`、`DOWNLOAD_DIR` 这几个测试开关只在开发运行（`npm start` / `npx electron .`）时生效，打包后的安装包会忽略。`EASYDESK_SERVER` 在安装包里仍然有效，主界面「本机」页和设置里会标明「由环境变量锁定」。
+`FAKE_*`、`AUTO_ACCEPT`、`SHOW_HOST`、`DOWNLOAD_DIR` 这几个测试开关只在开发运行（`npm start` / `npx electron .`）时生效，打包后的安装包会忽略。`PPDESK_SERVER` 在安装包里仍然有效，主界面「本机」页和设置里会标明「由环境变量锁定」。
 
 ## 部署信令服务器
 
@@ -105,18 +107,18 @@ EASYDESK_USER_DATA=/tmp/ed-b npx electron .
 
 ```bash
 cd server
-docker build -t easydesk-server .
-docker run -d --name easydesk-server --restart=always \
-  -p 7788:7788 -v easydesk-data:/data \
-  -e TURN_URL=turn:your.domain:3478 -e TURN_USER=easydesk -e TURN_PASS=强密码 \
-  easydesk-server
+docker build -t ppdesk-server .
+docker run -d --name ppdesk-server --restart=always \
+  -p 7788:7788 -v ppdesk-data:/data \
+  -e TURN_URL=turn:your.domain:3478 -e TURN_USER=ppdesk -e TURN_PASS=强密码 \
+  ppdesk-server
 ```
 
 ### 云服务器直接跑
 
 ```bash
 cd server && npm ci --omit=dev
-PORT=7788 DATA_FILE=/var/lib/easydesk/devices.json node index.js
+PORT=7788 DATA_FILE=/var/lib/ppdesk/devices.json node index.js
 # 建议用 systemd 或 pm2 守护；公网部署请用 Nginx/Caddy 反代成 wss（记得开 TRUST_PROXY=1）
 ```
 
@@ -148,7 +150,7 @@ apt install coturn
 listening-port=3478
 fingerprint
 lt-cred-mech
-user=easydesk:强密码
+user=ppdesk:强密码
 realm=your.domain
 external-ip=<公网IP>
 min-port=49152
@@ -166,12 +168,12 @@ max-port=65535
 
 只作为控制端使用时不需要任何权限。
 
-**升级或重新安装后**：未签名构建每次打包的签名都不同，系统里「屏幕录制」「辅助功能」的开关看起来还开着，实际已失效。请在这两个列表里选中「易连远程」点「−」删掉，再重新添加授权。
+**升级或重新安装后**：未签名构建每次打包的签名都不同，系统里「屏幕录制」「辅助功能」的开关看起来还开着，实际已失效。请在这两个列表里选中「PP远程」点「−」删掉，再重新添加授权。
 
 ## Windows 注意事项
 
 - 系统限制程序模拟 Ctrl+Alt+Del，这个组合键会被忽略并提示。
-- 安装包按用户安装、以普通权限运行。被控端弹出 UAC 授权框（安全桌面）、锁屏，或前台是「以管理员身份运行」的程序（任务管理器、安装程序等）时，Windows 会静默丢弃模拟的键鼠输入，画面也可能暂停。会话建立时控制端会收到提示；需要操作这类窗口时，请让对方手动处理，或右键「以管理员身份运行」易连远程。
+- 安装包按用户安装、以普通权限运行。被控端弹出 UAC 授权框（安全桌面）、锁屏，或前台是「以管理员身份运行」的程序（任务管理器、安装程序等）时，Windows 会静默丢弃模拟的键鼠输入，画面也可能暂停。会话建立时控制端会收到提示；需要操作这类窗口时，请让对方手动处理，或右键「以管理员身份运行」PP远程。
 - 控制端是 Windows 时，Win 键、Alt+Tab 会作用在本机；Alt+F4 会弹出「要断开远程控制吗」确认框。要发给对方，请用工具栏「快捷键」菜单。
 
 ## 测试
@@ -188,19 +190,19 @@ e2e 会短暂弹出 Electron 窗口，被控端用 FAKE 模式，不需要真实
 ## 打包
 
 ```bash
-npm run dist:mac      # dist/EasyDesk-<版本>-mac-arm64.dmg 和 -mac-x64.dmg（ad-hoc 签名，打包后自动 codesign --verify --deep --strict 检查）
-npm run dist:win      # dist/EasyDesk-<版本>-win-x64.exe（NSIS 安装包）
-npm run dist:win:zip  # dist/EasyDesk-<版本>-win-x64.zip（免安装版，在 Mac 上也能打）
+npm run dist:mac      # dist/PPDesk-<版本>-mac-arm64.dmg 和 -mac-x64.dmg（ad-hoc 签名，打包后自动 codesign --verify --deep --strict 检查）
+npm run dist:win      # dist/PPDesk-<版本>-win-x64.exe（NSIS 安装包）
+npm run dist:win:zip  # dist/PPDesk-<版本>-win-x64.zip（免安装版，在 Mac 上也能打）
 ```
 
-- 配置在 `package.json` 的 `build` 字段：appId `dev.prompt2app.easydesk`，mac 开了 hardenedRuntime，entitlements 在 `build/entitlements.mac.plist`，Info.plist 写了屏幕录制、辅助功能的用途说明；nut-js 的原生库通过 `asarUnpack` 放在 asar 外
+- 配置在 `package.json` 的 `build` 字段：appId `dev.prompt2app.ppdesk`，mac 开了 hardenedRuntime，entitlements 在 `build/entitlements.mac.plist`，Info.plist 写了屏幕录制、辅助功能的用途说明；nut-js 的原生库通过 `asarUnpack` 放在 asar 外
 - 没有开发者证书时 `mac.identity` 为 `"-"`，对整个 app 做 ad-hoc 签名（否则 Apple Silicon 上会提示「已损坏」）。从网上下载的 dmg 第一次打开会被 Gatekeeper 拦截：
   - Intel / Apple Silicon 都可以：先打开一次，再到「系统设置 → 隐私与安全性」底部点「仍要打开」
-  - 或在终端执行 `xattr -cr /Applications/易连远程.app` 去掉隔离属性后再打开
+  - 或在终端执行 `xattr -cr /Applications/PP远程.app` 去掉隔离属性后再打开
 - 正式发布需要 Apple Developer ID 签名和公证：设置 `CSC_LINK`、`CSC_KEY_PASSWORD`，把 `mac.identity` 删掉（或改成证书名），并配置 notarize
 - 在 Apple Silicon 的 Mac 上打 NSIS 安装包需要 Rosetta 2（electron-builder 自带的 makensis 是 x86_64 程序）；没装 Rosetta 时可以用 `dist:win:zip` 或 GitHub Actions
 - `.github/workflows/release.yml`：推 `v*` 标签或手动触发后，先跑测试，再在 `macos-latest` / `windows-latest` 上分别打包，产物上传到 Release
 
 ## 许可
 
-MIT
+[MIT](LICENSE) © 2026 prompt2app

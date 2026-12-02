@@ -11,9 +11,9 @@ function flag(name) {
 
 module.exports = {
   DEV,
-  AUTO_ACCEPT: flag('EASYDESK_AUTO_ACCEPT'),
-  SHOW_HOST: flag('EASYDESK_SHOW_HOST'),
-  FAKE_SCREEN: flag('EASYDESK_FAKE_SCREEN'),
-  FAKE_INPUT: flag('EASYDESK_FAKE_INPUT'),
-  DOWNLOAD_DIR: DEV ? process.env.EASYDESK_DOWNLOAD_DIR || '' : '',
+  AUTO_ACCEPT: flag('PPDESK_AUTO_ACCEPT'),
+  SHOW_HOST: flag('PPDESK_SHOW_HOST'),
+  FAKE_SCREEN: flag('PPDESK_FAKE_SCREEN'),
+  FAKE_INPUT: flag('PPDESK_FAKE_INPUT'),
+  DOWNLOAD_DIR: DEV ? process.env.PPDESK_DOWNLOAD_DIR || '' : '',
 };

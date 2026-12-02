@@ -1,5 +1,5 @@
 'use strict';
-// 易连远程 EasyDesk —— Electron 主进程入口
+// PP远程 PPDesk —— Electron 主进程入口
 const path = require('path');
 const { fileURLToPath } = require('url');
 const {
@@ -16,13 +16,13 @@ const {
 } = require('electron');
 
 // ---------- userData 覆盖与单实例锁（必须在 ready 之前） ----------
-const USER_DATA_OVERRIDE = process.env.EASYDESK_USER_DATA;
+const USER_DATA_OVERRIDE = process.env.PPDESK_USER_DATA;
 if (USER_DATA_OVERRIDE) {
   app.setPath('userData', path.resolve(USER_DATA_OVERRIDE));
 }
 app.enableSandbox();
 // 必须与 package.json 的 build.appId 一致，否则任务栏固定图标与运行中的窗口会分成两个、系统通知也不显示
-if (process.platform === 'win32') app.setAppUserModelId('dev.prompt2app.easydesk');
+if (process.platform === 'win32') app.setAppUserModelId('dev.prompt2app.ppdesk');
 
 if (!USER_DATA_OVERRIDE && !app.requestSingleInstanceLock()) {
   app.quit();
@@ -53,7 +53,7 @@ let quitting = false;
 
 // ---------- 状态 ----------
 function effectiveServerUrl() {
-  return process.env.EASYDESK_SERVER || store.get('serverUrl');
+  return process.env.PPDESK_SERVER || store.get('serverUrl');
 }
 
 /** ws:// 连到非本机、非局域网地址时，信令内容（设备名、在线状态等）是明文，提示用户改用 wss:// */
@@ -85,7 +85,7 @@ function buildState() {
     platform: PLATFORM,
     online: !!(signaling && signaling.online),
     serverUrl: effectiveServerUrl(),
-    serverUrlLocked: !!process.env.EASYDESK_SERVER,
+    serverUrlLocked: !!process.env.PPDESK_SERVER,
     serverInsecure: isInsecureServer(effectiveServerUrl()),
     serverError: signaling ? signaling.error : null,
     allowRemote: store.get('allowRemote'),
@@ -122,7 +122,7 @@ function createMainWindow(showOnReady) {
     minWidth: 860,
     minHeight: 600,
     show: false,
-    title: '易连远程',
+    title: 'PP远程',
     backgroundColor: '#ffffff',
     webPreferences: {
       preload: path.join(PRELOAD_DIR, 'app-preload.js'),
@@ -177,15 +177,15 @@ function setupMenu() {
   }
   const template = [
     {
-      label: '易连远程',
+      label: 'PP远程',
       submenu: [
-        { role: 'about', label: '关于易连远程' },
+        { role: 'about', label: '关于PP远程' },
         { type: 'separator' },
-        { role: 'hide', label: '隐藏易连远程' },
+        { role: 'hide', label: '隐藏PP远程' },
         { role: 'hideOthers', label: '隐藏其他' },
         { role: 'unhide', label: '全部显示' },
         { type: 'separator' },
-        { label: '退出易连远程', accelerator: 'Command+Q', click: quitApp },
+        { label: '退出PP远程', accelerator: 'Command+Q', click: quitApp },
       ],
     },
     {
@@ -466,7 +466,7 @@ function registerIpc() {
     if (patch.deviceName && patch.deviceName !== prevName && signaling.online) {
       signaling.send({ type: 'rename', name: patch.deviceName });
     }
-    if (patch.serverUrl && patch.serverUrl !== prevUrl && !process.env.EASYDESK_SERVER) {
+    if (patch.serverUrl && patch.serverUrl !== prevUrl && !process.env.PPDESK_SERVER) {
       signaling.restart();
     }
     if (patch.launchAtLogin !== undefined) applyLoginItem(patch.launchAtLogin);

@@ -1,10 +1,18 @@
 {
-  "name": "easydesk",
-  "productName": "易连远程",
+  "name": "ppdesk",
+  "productName": "PP远程",
   "version": "0.1.0",
-  "description": "EasyDesk 易连远程：跨平台（macOS / Windows）远程桌面协助工具",
+  "description": "PP远程（PPDesk）：跨平台（macOS / Windows）远程桌面协助工具。https://github.com/prompt2app/ppdesk",
   "main": "src/main/main.js",
   "license": "MIT",
+  "homepage": "https://github.com/prompt2app/ppdesk",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/prompt2app/ppdesk.git"
+  },
+  "bugs": {
+    "url": "https://github.com/prompt2app/ppdesk/issues"
+  },
   "private": true,
   "scripts": {
     "start": "electron .",
@@ -26,9 +34,9 @@
     "playwright": "^1.65.2"
   },
   "build": {
-    "appId": "dev.prompt2app.easydesk",
-    "productName": "易连远程",
-    "copyright": "Copyright © 2026 EasyDesk",
+    "appId": "dev.prompt2app.ppdesk",
+    "productName": "PP远程",
+    "copyright": "Copyright © 2026 prompt2app",
     "directories": {
       "output": "dist",
       "buildResources": "build"
@@ -46,7 +54,7 @@
       "node_modules/@nut-tree-fork/node-mac-permissions/**",
       "**/*.node"
     ],
-    "artifactName": "EasyDesk-${version}-${os}-${arch}.${ext}",
+    "artifactName": "PPDesk-${version}-${os}-${arch}.${ext}",
     "mac": {
       "category": "public.app-category.utilities",
       "icon": "build/icon.png",
@@ -65,14 +73,14 @@
       "entitlementsInherit": "build/entitlements.mac.plist",
       "identity": "-",
       "extendInfo": {
-        "NSScreenCaptureUsageDescription": "易连远程需要录制屏幕，才能把本机画面发送给正在协助你的伙伴。",
-        "NSAppleEventsUsageDescription": "易连远程需要控制键盘和鼠标，伙伴才能远程操作本机。",
-        "NSAccessibilityUsageDescription": "易连远程需要辅助功能权限，伙伴才能远程操作本机的键盘和鼠标。",
+        "NSScreenCaptureUsageDescription": "PP远程需要录制屏幕，才能把本机画面发送给正在协助你的伙伴。",
+        "NSAppleEventsUsageDescription": "PP远程需要控制键盘和鼠标，伙伴才能远程操作本机。",
+        "NSAccessibilityUsageDescription": "PP远程需要辅助功能权限，伙伴才能远程操作本机的键盘和鼠标。",
         "LSUIElement": false
       }
     },
     "dmg": {
-      "title": "易连远程 ${version}",
+      "title": "PP远程 ${version}",
       "contents": [
         {
           "x": 140,
@@ -103,8 +111,8 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "易连远程"
+      "shortcutName": "PP远程"
     }
   },
-  "author": "EasyDesk"
+  "author": "prompt2app"
 }

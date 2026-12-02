@@ -1,11 +1,11 @@
 'use strict';
-// 被控端隐藏窗口 preload：暴露 window.easydesk（见 SPEC 第 6 节 host-preload.js）
+// 被控端隐藏窗口 preload：暴露 window.ppdesk（见 SPEC 第 6 节 host-preload.js）
 const { contextBridge, ipcRenderer } = require('electron');
 
 // 只认主进程传入的启动参数（正式安装包里主进程不会传）
-const isFakeScreen = process.argv.includes('--easydesk-fake-screen');
+const isFakeScreen = process.argv.includes('--ppdesk-fake-screen');
 
-contextBridge.exposeInMainWorld('easydesk', {
+contextBridge.exposeInMainWorld('ppdesk', {
   getSession: () => ipcRenderer.invoke('host:getSession'),
   getDisplays: () => ipcRenderer.invoke('host:getDisplays'),
   sendSignal: (data) => ipcRenderer.send('session:sendSignal', data),

@@ -1,7 +1,7 @@
 {
-  "name": "easydesk-server",
+  "name": "ppdesk-server",
   "version": "0.1.0",
-  "description": "易连远程 EasyDesk 信令服务器（Node 22 + ws）",
+  "description": "PP远程 PPDesk 信令服务器（Node 22 + ws）",
   "main": "index.js",
   "license": "MIT",
   "private": true,

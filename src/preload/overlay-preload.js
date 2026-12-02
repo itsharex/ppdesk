@@ -1,8 +1,8 @@
 'use strict';
-// 被控端悬浮条 preload：暴露 window.easydesk（见 SPEC 第 6 节 overlay-preload.js）
+// 被控端悬浮条 preload：暴露 window.ppdesk（见 SPEC 第 6 节 overlay-preload.js）
 const { contextBridge, ipcRenderer } = require('electron');
 
-contextBridge.exposeInMainWorld('easydesk', {
+contextBridge.exposeInMainWorld('ppdesk', {
   // sessions: [{connId, peerId, peerName, peerPlatform, startedAt}]
   onSessions: (cb) => {
     if (typeof cb !== 'function') return () => {};
