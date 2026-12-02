@@ -557,6 +557,25 @@ async function main() {
   assert(!resMenu.some((x) => x.k === 'reset'), '还没改过时不显示「恢复原分辨率」');
   assert(await viewer.evaluate(() => document.querySelector('#res-list [data-clarity="auto"]').classList.contains('selected')), '清晰度默认「自动」');
   await shot(viewer, '11-viewer-res-menu');
+  assert(await viewer.evaluate(() => getComputedStyle(document.getElementById('toasts')).zIndex === '29'),
+    '菜单打开时提示条应退到工具栏（含菜单）下面，不挡菜单项');
+  // 加了「分辨率」按钮后，常见窗口宽度下工具栏仍应一行放下（「收起」不被挤到第二行）
+  {
+    const setViewerContentSize = (w, h) => B.app.evaluate(({ BrowserWindow }, [w, h]) => {
+      const x = BrowserWindow.getAllWindows().find((v) => v.webContents.getURL().includes('/viewer/'));
+      x.setContentSize(w, h);
+    }, [w, h]);
+    const orig = await viewer.evaluate(() => [window.innerWidth, window.innerHeight]);
+    for (const w of [1280, 1120, 1000]) {
+      await setViewerContentSize(w, orig[1]);
+      await waitFor(() => viewer.evaluate((w) => window.innerWidth === w, w), `viewer 宽度变为 ${w}`, 3000);
+      const h = await viewer.evaluate(() => document.getElementById('toolbar').getBoundingClientRect().height);
+      assert(h < 50, `窗口宽 ${w} 时工具栏应一行放下：高 ${h}`);
+    }
+    await setViewerContentSize(orig[0], orig[1]);
+    await waitFor(() => viewer.evaluate((w) => window.innerWidth === w, orig[0]), '恢复 viewer 宽度', 3000);
+    await openResMenu(viewer);
+  }
   await viewer.click('#res-list [data-res="1600x900"]');
   await waitFor(() => readResLog().some((e) => e.op === 'set' && e.w === 1600 && e.h === 900), 'A 收到修改为 1600×900', 8000);
   await waitFor(async () => (await videoSize(viewer)) === '1600x900', '画面自动适配为 1600×900（不断开会话）', 10000);

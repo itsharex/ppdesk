@@ -348,6 +348,8 @@ body.fullscreen #btn-fullscreen .ic-enter { display: none; }
   max-width: 70vw;
   animation: toast-in .18s ease;
 }
+/* 下拉菜单打开时提示条退到工具栏（含菜单）下面，不挡住正在看的菜单项 */
+body:has(.tb-item.open) #toasts { z-index: 29; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(-6px); } }
 
 /* ---------------------------------------------------------------- 文件传输 */
@@ -404,8 +406,12 @@ body.dragging #drop-hint { display: flex; }
   #btn-scale > span, #btn-file > span, #btn-clip > span:not(.switch), [data-menu="keys"] > span { display: none; }
   #btn-scale, #btn-file, #btn-clip, [data-menu="keys"] { padding: 0 7px; }
 }
-@media (max-width: 1100px) {
-  #tb-stats .path, #st-res { display: none; }
+/* 加了「分辨率」按钮后工具栏更宽：1200 以下它也只留图标、设备名收窄，保证一行放下 */
+@media (max-width: 1200px) {
   [data-menu="res"] > span { display: none; }
   [data-menu="res"] { padding: 0 7px; }
+  .tb-peer { max-width: 130px; }
+}
+@media (max-width: 1100px) {
+  #tb-stats .path, #st-res { display: none; }
 }

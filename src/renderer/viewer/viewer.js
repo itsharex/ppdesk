@@ -600,13 +600,18 @@
 
   function resReasonText(reason, msg) {
     var t = RES_REASONS[reason] || RES_REASONS.unsupported;
-    return msg && (reason === 'failed' || reason === 'error') ? t + '（' + msg + '）' : t;
+    if (!msg || (reason !== 'failed' && reason !== 'error')) return t;
+    // msg 可能是 PowerShell 的原始报错（英文、带路径），菜单 / 提示里只露个开头，完整内容在对方日志里
+    msg = String(msg).replace(/\s+/g, ' ').trim();
+    if (msg.length > 60) msg = msg.slice(0, 60) + '…';
+    return t + '（' + msg + '）';
   }
 
   function sizeText(o) { return o ? o.w + '×' + o.h : ''; }
 
   function onResList(msg) {
     clearTimer('resOld');
+    if (!msg.loading) clearTimer('resRetry');
     if (msg.loading) {
       if (st.res.status === 'unknown') st.res.status = 'loading';
     } else {
@@ -685,6 +690,10 @@
       list.appendChild(menuEl('div', 'menu-note warn', RES_REASONS.old));
     } else if (r.status === 'unsupported') {
       list.appendChild(menuEl('div', 'menu-note warn', resReasonText(d && d.reason, d && d.msg)));
+      // 读取失败 / 一时没对上显示器可能是临时的（如首次运行 PowerShell 超时），给个重试入口
+      if (d && (d.reason === 'error' || d.reason === 'no-device')) {
+        list.appendChild(menuItem({ res: 'retry' }, '重新读取', null, {}));
+      }
     } else {
       var match = resMatchTarget();
       list.appendChild(menuItem({ res: 'match' }, '匹配本地窗口', match ? sizeText(match) : '无合适的档位', {
@@ -737,7 +746,16 @@
   }
 
   function onResMenuClick(key) {
-    if (key === 'match') {
+    if (key === 'retry') {
+      if (st.res.status !== 'unsupported' || !sendCtrl({ t: 'res-get' })) return;
+      st.res.status = 'loading';
+      // 对方没回（理论上不会）就回到原来的失败说明，避免一直「正在读取」
+      setTimer('resRetry', function () {
+        if (st.res.status === 'loading' && st.res.data) { st.res.status = 'unsupported'; renderResMenu(); }
+      }, RES_BUSY_MS);
+      toast('正在重新读取对方支持的分辨率…', 2000);
+      renderResMenu();
+    } else if (key === 'match') {
       var m = resMatchTarget();
       if (m) requestResolution(m.w, m.h);
     } else if (key === 'reset') {
