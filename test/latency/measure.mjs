@@ -19,6 +19,8 @@
 //   --no-wait         被控端有别人在连时不等待，直接退出
 //   --dev-host        （配合 --ssh）被控端用 gwin 上的开发版（gwin.mjs useDevHost）：先把本机 src/ 部署过去
 //                     （--no-deploy 跳过），以独立 userData / 设备 ID 启动，测完停掉；安装版不受影响
+//   --viewer-data <dir> 控制端 userData 目录，默认固定的 <tmp>/ppdesk-lat-viewer（沿用同一个设备 ID；
+//                     每次用新目录会注册新设备，连跑几次就被服务器「新设备注册过于频繁」拒绝）
 //   --viewer-args "…" 控制端（本机开发版）额外的 Chromium 命令行参数，例如对比时关掉默认的 WebRTC 低延迟设置：
 //                     --viewer-args "--force-fieldtrials=PPDeskBaseline/On/"
 import { _electron as electron } from 'playwright';
@@ -52,6 +54,7 @@ function parseArgs(argv) {
     else if (a === '--screen') o.screen = next();
     else if (a === '--dev-host') o.devHost = true;
     else if (a === '--no-deploy') o.deploy = false;
+    else if (a === '--viewer-data') o.viewerData = next();
     else if (a === '--viewer-args') o.viewerArgs = next().split(' ').filter(Boolean);
     else { console.error('未知参数', a); process.exit(2); }
   }
@@ -107,7 +110,8 @@ async function main() {
   }
   if (!id || !code) throw new Error('缺少设备 ID / 验证码（--ssh 或 --id/--code）');
 
-  const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'ppdesk-lat-'));
+  const userData = opt.viewerData || path.join(os.tmpdir(), 'ppdesk-lat-viewer');
+  fs.mkdirSync(userData, { recursive: true });
   const env = { ...process.env, PPDESK_SERVER: opt.server, PPDESK_USER_DATA: userData };
   delete env.ELECTRON_RUN_AS_NODE;
   const app = await electron.launch({
@@ -121,8 +125,11 @@ async function main() {
   try {
     const main = await app.firstWindow();
     await main.waitForLoadState('domcontentloaded');
-    await main.waitForFunction(() => /\d{3} \d{3} \d{3}/.test(document.body.innerText), null, { timeout: 20000 });
+    // 沿用的 userData 一启动就显示上次的设备 ID，要等到真正连上服务器（「已连接服务器」）再点连接
+    await main.waitForFunction(() => /\d{3} \d{3} \d{3}/.test(document.body.innerText) && /已连接服务器/.test(document.body.innerText), null, { timeout: 30000 });
     await main.click('#partner-id');
+    // 沿用的 userData 里可能留着上次输入的 ID，先清空
+    await main.fill('#partner-id', '');
     await main.keyboard.type(String(id), { delay: 10 });
     const vp = app.waitForEvent('window', { timeout: 15000 });
     await main.click('#btn-connect');
