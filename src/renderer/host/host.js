@@ -18,6 +18,7 @@
   // 抓屏画面里不一定有光标（Windows 上光标可能不画进帧），只动鼠标时画面不变、编码器不出新帧，
   // 控制端就看不到光标在动；单独发位置不依赖视频帧率，延迟只有一个 RTT。
   var CURSOR_POLL = 33;
+  var CAPTURE_FPS = 60;
 
   var state = {
     session: null,
@@ -33,6 +34,8 @@
     iceQueue: null,
     ctrl: null,
     file: null,
+    input: null,             // 鼠标移动专用通道（不排序、不重传）
+    mmSeq: 0,                // 已处理的最大鼠标移动序号（控制端发的 q），更早的移动迟到了就丢掉
     ready: false,
     closing: false,
     connected: false,
@@ -44,6 +47,7 @@
     abrPrev: null,           // 上次采样 {packetsSent, packetsLost}
     abrBusy: false,
     cursorSent: undefined,   // 上次发给控制端的光标位置 {x,y}（0..1）/ null（不在当前显示器）
+    cursorShapeSent: null,   // 上次发给控制端的指针形状（'arrow' / 'text' / …）
     cursorBusy: false,
     cursorCount: 0,          // 累计发出的光标更新数（视频日志里折算成每秒次数）
     vlog: null,              // 上次视频统计采样 {stats, cursor}
@@ -85,6 +89,7 @@
     canvas.height = h;
     var ctx = canvas.getContext('2d');
     var start = performance.now();
+    var cur = null;
     var name = (display && display.name) || 'Fake Display';
     function draw() {
       var t = (performance.now() - start) / 1000;
@@ -118,6 +123,8 @@
       ctx.fillStyle = '#ffcc00';
       var m = 12;
       ctx.fillRect(0, 0, m, m); ctx.fillRect(w - m, 0, m, m); ctx.fillRect(0, h - m, m, m); ctx.fillRect(w - m, h - m, m, m);
+      // 指针：和真实抓屏一样画进画面（位置跟着控制端发来的移动）
+      if (cur) drawArrow(ctx, cur.x, cur.y);
     }
     draw();
     // 隐藏窗口里 rAF 会被暂停，用定时器驱动
@@ -125,8 +132,19 @@
     var stream = canvas.captureStream(30);
     return {
       stream: stream,
+      onInput: function (evt) { if (evt.t === 'mm') cur = { x: evt.x * w, y: evt.y * h }; },
       stop: function () { clearInterval(timer); }
     };
+  }
+
+  function drawArrow(ctx, x, y) {
+    ctx.fillStyle = '#000';
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(x, y); ctx.lineTo(x, y + 20); ctx.lineTo(x + 5, y + 15);
+    ctx.lineTo(x + 13, y + 15); ctx.closePath();
+    ctx.fill(); ctx.stroke();
   }
 
   /**
@@ -166,22 +184,19 @@
       ctx.textBaseline = 'top';
       var lines = (text || '在这里打字…').match(/.{1,40}/g) || [''];
       lines.slice(-12).forEach(function (l, i) { ctx.fillText(l, win.x + 12, win.y + 48 + i * 22); });
-      if (withCursor) {
-        ctx.fillStyle = '#000';
-        ctx.strokeStyle = '#fff';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(cur.x, cur.y); ctx.lineTo(cur.x, cur.y + 20); ctx.lineTo(cur.x + 5, cur.y + 15);
-        ctx.lineTo(cur.x + 13, cur.y + 15); ctx.closePath();
-        ctx.fill(); ctx.stroke();
-      }
+      if (withCursor) drawArrow(ctx, cur.x, cur.y);
     }
     var timer = setInterval(function () { if (dirty) { dirty = false; draw(); } }, 1000 / 60);
     var stream = canvas.captureStream(30);
     dirty = true; // 建流之后再画第一帧
     return {
       stream: stream,
-      cursor: function () { return { x: cur.x / w, y: cur.y / h }; },
+      // 指针形状也模拟一下（e2e 测「本机指针跟随对方形状」）：标题栏上为移动、窗口正文里为文本 I 形、其余为箭头
+      cursor: function () {
+        var inWin = cur.x >= win.x && cur.x <= win.x + win.w && cur.y >= win.y && cur.y <= win.y + win.h;
+        var shape = !inWin ? 'arrow' : cur.y <= win.y + 32 ? 'move' : 'text';
+        return { x: cur.x / w, y: cur.y / h, shape: shape };
+      },
       refresh: function () { dirty = true; },
       onInput: function (evt) {
         if (evt.t === 'mm') {
@@ -221,7 +236,10 @@
           chromeMediaSourceId: display.sourceId,
           maxWidth: maxWidth,
           maxHeight: maxHeight,
-          maxFrameRate: 30
+          // 按最高档（60）抓：抓屏帧率在这里定死，之后 applyConstraints 只能往下调、调不上去（实测高清档只有 ~33fps）。
+          // 画面不变时不出新帧，静止时不多耗流量；各档的实际帧率由编码器 maxFramerate 限制。
+          // 抓得越密，画面变化到被抓到的等待越短（30fps 平均等 ~16ms，60fps ~8ms）
+          maxFrameRate: CAPTURE_FPS
         }
       }
     });
@@ -556,6 +574,11 @@
     switch (msg.t) {
       case 'mm':
         if (!isFinite(msg.x) || !isFinite(msg.y)) return;
+        // 移动经两条通道到达（input 不排序、ctrl 补发最后位置），序号比已处理的小就是迟到的旧位置
+        if (typeof msg.q === 'number' && isFinite(msg.q)) {
+          if (msg.q < state.mmSeq) return;
+          state.mmSeq = msg.q;
+        }
         evt.x = Math.min(1, Math.max(0, Number(msg.x)));
         evt.y = Math.min(1, Math.max(0, Number(msg.y)));
         break;
@@ -648,6 +671,7 @@
   function onCtrlOpen() {
     log('ctrl 通道已打开');
     if (state.fake && state.fake.refresh) state.fake.refresh();
+    sendCursorCaps();
     sendDisplays();
     // 先告诉控制端「支持分辨率功能、正在读取」（旧版被控端不发 res-list，控制端据此判断版本），
     // 再读列表（Windows 要跑 PowerShell，约 1~2 秒）
@@ -669,18 +693,34 @@
 
   // ---------------------------------------------------------------- 远端光标 / 视频统计日志
 
+  /** p: {x, y, shape?}（0..1）或 null（不在当前显示器）；位置或形状变了才发。形状只在变化时带上（s 字段） */
   function sendCursor(p) {
     var prev = state.cursorSent;
+    var shape = p && R.isCursorShape(p.shape) ? p.shape : null;
+    var newShape = shape && shape !== state.cursorShapeSent ? shape : null;
     if (p) {
-      if (prev && !R.cursorMoved(p, prev)) return;
+      if (prev && !R.cursorMoved(p, prev) && !newShape) return;
       p = { x: Math.round(p.x * 10000) / 10000, y: Math.round(p.y * 10000) / 10000 };
     } else if (prev === null) {
       return;
     }
-    if (R.sendJson(state.ctrl, p ? { t: 'cur', x: p.x, y: p.y } : { t: 'cur', hide: true })) {
+    var msg = p ? { t: 'cur', x: p.x, y: p.y } : { t: 'cur', hide: true };
+    if (p && newShape) msg.s = newShape;
+    if (R.sendJson(state.ctrl, msg)) {
       state.cursorSent = p || null;
+      if (msg.s) state.cursorShapeSent = msg.s;
       state.cursorCount++;
     }
+  }
+
+  /**
+   * 告诉控制端指针相关的能力：inFrame = 抓屏画面里是否带系统指针。
+   * 真实抓屏一定带（Chromium 的抓屏会把指针画进画面，关不掉，见 docs/field-notes.md），
+   * 控制端据此默认只显示画面里的指针、隐藏本机指针（避免一快一慢两个指针）。假屏幕除了 desktop 模式都带指针。
+   */
+  function sendCursorCaps() {
+    var inFrame = ED.isFakeScreen ? ED.fakeScreenMode !== 'desktop' : true;
+    R.sendJson(state.ctrl, { t: 'cur-caps', inFrame: inFrame });
   }
 
   function pollCursor() {
@@ -864,6 +904,14 @@
   function setupChannels(pc) {
     var ctrl = pc.createDataChannel('ctrl', { ordered: true });
     var file = pc.createDataChannel('file', { ordered: true });
+    // 鼠标移动专用：不排序、不重传。ctrl 是可靠有序的，弱网丢一个包会把后面的移动全堵住（实测 ping p90 比 p50 多 200~400ms）；
+    // 移动丢了无所谓，下一次移动就是新位置。旧版控制端不认识这个通道，照旧全走 ctrl
+    var input = pc.createDataChannel('input', { ordered: false, maxRetransmits: 0 });
+    input.onmessage = function (ev) {
+      var msg = R.parseJson(ev.data);
+      if (msg && msg.t === 'mm') handleInput(msg);
+    };
+    state.input = input;
     file.binaryType = 'arraybuffer';
     ctrl.binaryType = 'arraybuffer';
     ctrl.onopen = onCtrlOpen;

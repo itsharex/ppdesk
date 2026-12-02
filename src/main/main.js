@@ -33,6 +33,14 @@ app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+// 远程控制要「跟手」，宁可弱网时偶尔卡一下，也不要一直多等（见 docs/field-notes.md「画面与延迟」）：
+// - 接收端：WebRTC 抖动缓冲在接连有帧靠重传补齐后，会把约一个 RTT（最多 200ms）加进缓冲，60 秒没重传才撤掉，
+//   实测鼠标到画面的延迟因此多出一个 RTT。nack_limit 设得够大（计数最多到 3），这一项就不再生效。
+// - 发送端：RTP 带 playout-delay 扩展 min=0,max=0，接收端走低延迟渲染（帧解码完立即显示，不按时间戳排期）。
+// 命令行已经带了 --force-fieldtrials 时（测试对比用）不覆盖。
+if (!app.commandLine.hasSwitch('force-fieldtrials')) {
+  app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-JitterEstimatorConfig/nack_limit:1000/WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/');
+}
 // 必须与 package.json 的 build.appId 一致，否则任务栏固定图标与运行中的窗口会分成两个、系统通知也不显示
 if (process.platform === 'win32') app.setAppUserModelId('dev.prompt2app.ppdesk');
 
@@ -46,6 +54,7 @@ const { Signaling } = require('./signaling');
 const { SessionManager, RENDERER_DIR, PRELOAD_DIR } = require('./session-manager');
 const { getDisplays, isFakeScreen, cursorOnDisplay } = require('./displays');
 const { createTray } = require('./tray');
+const cursorShape = require('./cursor-shape');
 const devflags = require('./devflags');
 const resolution = require('./resolution');
 const { createProvider: createResolutionProvider } = require('./resolution-providers');
@@ -745,9 +754,14 @@ function registerIpc() {
     }));
   });
 
+  // 本机光标位置（0..1）和形状（shape：'arrow' / 'text' / 'hand' / …，取不到时没有这个字段）
   handle('host:cursor', ['host'], (r, e, displayId) => {
     if (!isStr(displayId, 64)) return null;
-    return cursorOnDisplay(displayId);
+    const p = cursorOnDisplay(displayId);
+    if (!p) return null;
+    const shape = cursorShape.get();
+    if (shape) p.shape = shape;
+    return p;
   });
 
   // 分辨率：displayId 为当前显示器 id；w/h 为要改成的分辨率（必须在 resList 列出的档里）
@@ -888,6 +902,7 @@ app.on('will-quit', () => {
   if (sm) sm.destroy();
   if (signaling) signaling.stop();
   if (tray) tray.destroy();
+  cursorShape.stop();
 });
 
 app.whenReady().then(() => {

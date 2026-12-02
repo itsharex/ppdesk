@@ -301,6 +301,7 @@ body.fullscreen #btn-fullscreen .ic-enter { display: none; }
 /* 说明文字（不支持修改的原因等）：允许换行 */
 .menu-note { padding: 6px 10px 8px; color: #aeaeb2; font-size: 12px; line-height: 1.5; white-space: normal; max-width: 300px; }
 .menu-note.warn { color: #ffb340; }
+.cursor-menu .menu-note { max-width: 280px; }
 /* 分辨率菜单：档位多时可滚动 */
 .res-menu { min-width: 260px; max-height: calc(100vh - 64px); overflow-y: auto; overscroll-behavior: contain; }
 .res-menu::-webkit-scrollbar { width: 8px; }
@@ -403,8 +404,8 @@ body.dragging #drop-hint { display: flex; }
 
 /* 窗口较窄时次要按钮只留图标（悬停有 title 提示），保证工具栏一行放下、「收起」按钮不被挤到第二行 */
 @media (max-width: 1440px) {
-  #btn-scale > span, #btn-file > span, #btn-clip > span:not(.switch), [data-menu="keys"] > span { display: none; }
-  #btn-scale, #btn-file, #btn-clip, [data-menu="keys"] { padding: 0 7px; }
+  #btn-scale > span, #btn-file > span, #btn-clip > span:not(.switch), [data-menu="keys"] > span, [data-menu="cursor"] > span { display: none; }
+  #btn-scale, #btn-file, #btn-clip, [data-menu="keys"], [data-menu="cursor"] { padding: 0 7px; }
 }
 /* 加了「分辨率」按钮后工具栏更宽：1200 以下它也只留图标、设备名收窄，保证一行放下 */
 @media (max-width: 1200px) {
@@ -414,4 +415,6 @@ body.dragging #drop-hint { display: flex; }
 }
 @media (max-width: 1100px) {
   #tb-stats .path, #st-res { display: none; }
+  /* 加了「指针」按钮后：只留图标的下拉按钮再去掉小箭头，保证 1000 宽时仍一行放下 */
+  [data-menu="keys"] > .caret, [data-menu="cursor"] > .caret, [data-menu="res"] > .caret { display: none; }
 }

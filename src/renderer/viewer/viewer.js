@@ -19,10 +19,14 @@
   var CURSOR_OWN_MS = 500;
   // 对方光标与本地最后发出的位置相差超过这个比例（0..1 坐标）才算对方自己动了
   var CURSOR_TOLERANCE = 0.003;
+  // 鼠标移动走「input」通道（不排序、不重传，丢了就丢了，下一次移动会补上；不会像 ctrl 通道那样丢一个包就堵住后面所有消息）。
+  // 停下这么久后再经 ctrl 可靠地补发一次最后的位置，免得最后一个移动恰好丢了、对方指针停在半路
+  var MOVE_SETTLE_MS = 120;
   // ctrl 通道打开后这么久还没收到 res-list：对方是不支持分辨率功能的旧版本
   var RES_OLD_MS = 4000;
   var RES_BUSY_MS = 20000;       // 修改分辨率迟迟没有结果时解除「修改中」
   var CLARITY_KEY = 'ppdesk.viewer.clarity.';  // + 对方 ID：记住每台设备选的传输清晰度
+  var CURSOR_MODE_KEY = 'ppdesk.viewer.cursorMode'; // 指针显示方式（rtc-common CURSOR_MODES），所有设备共用
 
   var ICONS = {
     mac: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>',
@@ -49,6 +53,8 @@
     earlyIce: [],
     ctrl: null,
     file: null,
+    input: null,             // 被控端新版本才有：鼠标移动专用的不可靠通道（旧版被控端没有，全走 ctrl）
+    mmSeq: 0,                // 鼠标移动序号（被控端据此丢掉迟到的旧移动）
     connected: false,
     endedByPeer: false,
     quality: 'balanced',
@@ -72,6 +78,9 @@
     lastSentMove: null,      // 本地最后发出的鼠标位置 {x,y}
     lastMoveAt: 0,
     curCount: 0,             // 收到的光标更新数（视频日志用）
+    cursorMode: R.CURSOR_MODE_DEFAULT, // remote：只看画面里对方的指针（隐藏本机指针）| local：显示本机指针（形状跟随对方）
+    curInFrame: true,        // 对方画面里是否带指针（被控端 cur-caps 告知；旧版被控端不发，真实抓屏都带）
+    remoteShape: null,       // 对方当前指针形状（'arrow' / 'text' / 'hand' / …，被控端支持时才有）
     vlog: null,
     // 对方屏幕分辨率：status unknown（还没收到）| loading | ok | unsupported | old（对方旧版本）
     res: { status: 'unknown', data: null, busy: false },
@@ -414,6 +423,7 @@
       var ch = e.channel;
       if (ch.label === 'ctrl') bindCtrl(ch);
       else if (ch.label === 'file') bindFile(ch);
+      else if (ch.label === 'input') bindInput(ch);
     };
     var gathered = [];
     pc.onicecandidate = function (e) {
@@ -543,6 +553,7 @@
         case 'toast': if (msg.msg) toast(String(msg.msg), 4000); break;
         case 'abr': if (typeof msg.bitrate === 'number' && typeof msg.ceiling === 'number') onAbr(msg); break;
         case 'cur': onRemoteCursor(msg); break;
+        case 'cur-caps': onCursorCaps(msg); break;
         case 'res-list': onResList(msg); break;
         case 'res-result': onResResult(msg); break;
         case 'ping': sendCtrl({ t: 'pong', ts: msg.ts }); break;
@@ -959,15 +970,35 @@
     }
   }
 
+  /** 按下 / 抬起鼠标键之前：把没发的移动经 ctrl 可靠发出，保证点击落在正确位置 */
   function flushMoveNow() {
     if (st.pendingMove) {
-      sendMove(st.pendingMove);
+      sendMove(st.pendingMove, true);
       st.pendingMove = null;
     }
   }
 
-  function sendMove(p) {
-    sendInput({ t: 'mm', x: p.x, y: p.y });
+  function bindInput(ch) {
+    st.input = ch;
+    ch.onclose = function () { if (st.input === ch) st.input = null; };
+  }
+
+  /**
+   * 发一次鼠标移动。没按着键时走 input 通道（快，可能丢），停下后经 ctrl 补发最后的位置；
+   * 拖动中（按着键）和点击前走 ctrl（可靠、有序，拖动轨迹不缺点）。
+   */
+  function sendMove(p, reliable) {
+    var seq = ++st.mmSeq;
+    var msg = { t: 'mm', x: p.x, y: p.y, q: seq, fromPlatform: myPlatform };
+    var fast = !reliable && st.pressedButtons.size === 0 && st.input && st.input.readyState === 'open';
+    if (fast && R.sendJson(st.input, msg)) {
+      setTimer('moveSettle', function () {
+        if (st.mmSeq === seq) sendCtrl(msg);
+      }, MOVE_SETTLE_MS);
+    } else {
+      clearTimer('moveSettle');
+      sendCtrl(msg);
+    }
     st.lastSentMove = { x: p.x, y: p.y };
     st.lastMoveAt = Date.now();
     renderRemoteCursor();
@@ -977,10 +1008,57 @@
 
   function onRemoteCursor(msg) {
     st.curCount++;
+    if (R.isCursorShape(msg.s) && msg.s !== st.remoteShape) {
+      st.remoteShape = msg.s;
+      applyPointer();
+    }
     if (msg.hide) st.remoteCur = null;
     else if (isFinite(msg.x) && isFinite(msg.y)) st.remoteCur = { x: clamp01(Number(msg.x)), y: clamp01(Number(msg.y)) };
     else return;
     renderRemoteCursor();
+  }
+
+  // ================================================================ 本机指针
+
+  /**
+   * 画面上本机指针的样子：「只显示对方的指针」时隐藏（只看画面里对方的指针，一个指针）；
+   * 「显示本机指针」或对方画面里不带指针时显示，形状跟随对方当前的指针形状（对方支持时）。
+   */
+  function applyPointer() {
+    var hide = R.hideLocalPointer(st.cursorMode, st.curInFrame);
+    video.style.cursor = hide ? 'none' : R.cursorCss(st.remoteShape);
+    document.body.classList.toggle('pointer-hidden', hide);
+    renderCursorMenu();
+  }
+
+  function renderCursorMenu() {
+    var forced = st.curInFrame === false;
+    Array.prototype.forEach.call(document.querySelectorAll('[data-cursor-mode]'), function (b) {
+      var m = b.dataset.cursorMode;
+      b.classList.toggle('selected', (forced ? 'local' : st.cursorMode) === m);
+      b.disabled = forced && m === 'remote';
+    });
+    var note = $('cursor-note');
+    if (!note) return;
+    if (forced) {
+      note.textContent = '对方画面里没有指针，只能显示本机指针。';
+    } else if (st.cursorMode === 'remote') {
+      note.textContent = '只看画面里对方的指针（它就是你的鼠标），形状和对方一致；会比手上慢一个网络来回。';
+    } else {
+      note.textContent = '本机指针立即响应' + (st.remoteShape ? '，形状跟随对方' : '') + '；画面里对方的指针会稍晚跟上，看起来是两个指针。';
+    }
+  }
+
+  function setCursorMode(mode, save) {
+    if (!R.isCursorMode(mode)) return;
+    st.cursorMode = mode;
+    if (save) { try { localStorage.setItem(CURSOR_MODE_KEY, mode); } catch (e) { /* ignore */ } }
+    applyPointer();
+  }
+
+  function onCursorCaps(msg) {
+    st.curInFrame = msg.inFrame !== false;
+    applyPointer();
   }
 
   /** 对方光标是否是对方自己（或对方的程序）移动的：离本地最后发出的位置较远，且本地鼠标最近没在动 */
@@ -1344,6 +1422,11 @@
     tbScheduleHide(TB_FIRST_HIDE_MS);
   }
   tbSetPinned(tbPinned);
+  (function () {
+    var m = null;
+    try { m = localStorage.getItem(CURSOR_MODE_KEY); } catch (e) { /* ignore */ }
+    setCursorMode(R.isCursorMode(m) ? m : R.CURSOR_MODE_DEFAULT, false);
+  })();
 
   ['toolbar', 'toolbar-handle'].forEach(function (id) {
     $(id).addEventListener('mouseenter', function () {
@@ -1395,6 +1478,16 @@
       setQuality(q.dataset.quality);
       sendCtrl({ t: 'quality', level: st.quality });
       toast('画质已切换为「' + R.QUALITY[st.quality].label + '」');
+      return;
+    }
+    var cm = e.target.closest('[data-cursor-mode]');
+    if (cm) {
+      closeMenus();
+      if (cm.disabled) return;
+      if (cm.dataset.cursorMode !== st.cursorMode) {
+        setCursorMode(cm.dataset.cursorMode, true);
+        toast(st.cursorMode === 'remote' ? '已改为只显示对方的指针' : '已改为显示本机指针');
+      }
       return;
     }
     var rs = e.target.closest('[data-res]');

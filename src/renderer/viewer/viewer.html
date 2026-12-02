@@ -87,7 +87,7 @@
         </button>
         <div class="menu" id="quality-list">
           <button class="menu-item" data-quality="smooth"><span class="check"></span>流畅<small>2 Mbps · 30 帧</small></button>
-          <button class="menu-item" data-quality="balanced"><span class="check"></span>均衡<small>5 Mbps · 30 帧</small></button>
+          <button class="menu-item" data-quality="balanced"><span class="check"></span>均衡<small>5 Mbps · 60 帧</small></button>
           <button class="menu-item" data-quality="hd"><span class="check"></span>高清<small>12 Mbps · 60 帧</small></button>
         </div>
       </div>
@@ -118,6 +118,19 @@
           <svg class="caret" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
         </button>
         <div class="menu" id="keys-list"></div>
+      </div>
+
+      <div class="tb-item has-menu" id="menu-cursor">
+        <button class="tb-btn" data-menu="cursor" title="鼠标指针：只看对方画面里的指针 / 显示本机指针">
+          <svg viewBox="0 0 24 24"><path d="M6 3l12 10.5-5.5.8 3.2 6.4-2.6 1.3-3.2-6.4L6 19.5z"/></svg>
+          <span>指针</span>
+          <svg class="caret" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>
+        </button>
+        <div class="menu cursor-menu" id="cursor-list">
+          <button class="menu-item" data-cursor-mode="remote"><span class="check"></span>只显示对方的指针<small>推荐</small></button>
+          <button class="menu-item" data-cursor-mode="local"><span class="check"></span>显示本机指针</button>
+          <div class="menu-note" id="cursor-note"></div>
+        </div>
       </div>
 
       <button class="tb-btn" id="btn-clip" data-action="clip" title="剪贴板同步">

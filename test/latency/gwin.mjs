@@ -4,7 +4,15 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 
 const PRELUDE = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; ";
-export const APPDATA_DIR = '$env:APPDATA\\PP远程';
+// 被控端用的是安装版（默认）还是 gwin 上的开发版（useDevHost()：%USERPROFILE%\\ppdev\\rt-dev，独立 userData 和设备 ID，
+// 与安装版同时运行、互不影响；用来在真机上测改过的被控端代码）
+const INSTALLED_DIR = '$env:APPDATA\\PP远程';
+export const DEV_ROOT = '$env:USERPROFILE\\ppdev';
+const DEV_DIR = DEV_ROOT + '\\ud';
+let APPDATA_DIR = INSTALLED_DIR;
+let devHost = false;
+export function useDevHost() { devHost = true; APPDATA_DIR = DEV_DIR; }
+export function isDevHost() { return devHost; }
 export const LAT_DIR = '$env:USERPROFILE\\pplat';
 const PROBE_TASK = 'pp-lat-probe';
 
@@ -50,7 +58,7 @@ export function logTail(host, n = 40) {
  * 返回 { active, id, peer, since }
  */
 export async function activeSession(host) {
-  const out = await ps(host, `Select-String -Path "${APPDATA_DIR}\\logs\\ppdesk.log" -Encoding UTF8 -Pattern '会话 [0-9a-f-]{36} 控制端|被控会话结束|已注册，设备 ID' | select -Last 30 | % { $_.Line }`);
+  const out = await ps(host, `Select-String -Path "${APPDATA_DIR}\\logs\\ppdesk.log" -Encoding UTF8 -Pattern '会话 [0-9a-f-]{36} 控制端|被控会话结束|已注册，设备 ID' -ErrorAction SilentlyContinue | select -Last 30 | % { $_.Line }`);
   const lines = out.split(/\r?\n/).filter(Boolean);
   let cur = null;
   for (const l of lines) {
@@ -123,6 +131,75 @@ for ($i = 0; $i -lt 60; $i++) {
 }
 Get-CimInstance Win32_Process | ? { $_.ExecutablePath -eq $exe -and $_.CommandLine -notmatch '--type=' } | % { 'PID ' + $_.ProcessId + ' ' + $_.CommandLine }
 Get-Content $log -Encoding UTF8 -Tail 4
+`;
+  return ps(host, script, 90000);
+}
+
+// ---------------------------------------------------------------- 开发版被控端（测改过的被控端代码）
+// 准备（一次）：%USERPROFILE%\ppdev\rt-dev = 安装目录的拷贝（exe 改名 ppdev.exe，删掉 resources\app.asar），
+// resources\app\node_modules = 打包版 app.asar 解出的 node_modules（含 app.asar.unpacked 里的 Windows 原生模块）。
+// deployDevHost 每次只传 src/ 和 package.json。
+
+/** 经 ssh 反向隧道让被控端从本机 HTTP 下载一个文件（ssh 标准输入传大文件会卡住，scp 不可用） */
+export async function fetchToHost(host, localFile, remotePath, port = 18931) {
+  const http = await import('node:http');
+  const path = await import('node:path');
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+    fs.createReadStream(localFile).pipe(res);
+  });
+  await new Promise((r, j) => server.listen(port, '127.0.0.1', r).on('error', j));
+  try {
+    const script = `$ProgressPreference='SilentlyContinue'; $p = "${remotePath}"; New-Item -ItemType Directory -Force -Path (Split-Path $p) | Out-Null; ` +
+      `Invoke-WebRequest "http://127.0.0.1:${port}/${encodeURIComponent(path.basename(localFile))}" -OutFile $p -UseBasicParsing; (Get-Item $p).Length`;
+    const enc = Buffer.from(PRELUDE + script, 'utf16le').toString('base64');
+    const out = await new Promise((resolve, reject) => {
+      execFile('ssh', ['-o', 'ExitOnForwardFailure=yes', '-R', `${port}:127.0.0.1:${port}`, host, 'powershell -NoProfile -NonInteractive -EncodedCommand ' + enc],
+        { timeout: 300000, encoding: 'utf8' }, (err, stdout, stderr) => (err ? reject(new Error(err.message + stderr)) : resolve(stdout)));
+    });
+    if (Number(out.trim()) !== fs.statSync(localFile).size) throw new Error('上传大小不对：' + out);
+  } finally {
+    server.close();
+  }
+}
+
+/** 把本机仓库的 src/ 和 package.json 部署到 gwin 的开发版被控端 */
+export async function deployDevHost(host, root) {
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const tgz = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ppdev-')), 'src.tgz');
+  execFileSync('tar', ['czf', tgz, '-C', root, 'src', 'package.json']);
+  await fetchToHost(host, tgz, `${DEV_ROOT}\\src.tgz`);
+  return ps(host, `$app = "${DEV_ROOT}\\rt-dev\\resources\\app"; Remove-Item "$app\\src" -Recurse -Force -ErrorAction SilentlyContinue; ` +
+    `tar xzf "${DEV_ROOT}\\src.tgz" -C $app; if ($LASTEXITCODE) { throw 'tar 失败' }; 'deployed'`);
+}
+
+/** 停掉开发版被控端（不碰安装版） */
+export function stopDevHost(host) {
+  return ps(host, `Get-Process ppdev -ErrorAction SilentlyContinue | Stop-Process -Force; ` +
+    `Unregister-ScheduledTask -TaskName 'pp-lat-dev' -Confirm:$false -ErrorAction SilentlyContinue; 'stopped'`);
+}
+
+/** 在桌面会话里（重新）启动开发版被控端；args 例如 '--remote-debugging-port=9222 --inspect=9229' */
+export async function startDevHost(host, args = '', { user = 'ppadmin' } = {}) {
+  const script = `
+$root = "${DEV_ROOT}"; $ud = "${DEV_DIR}"; $log = "$ud\\logs\\ppdesk.log"
+Get-Process ppdev -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Milliseconds 1000
+$before = 0; if (Test-Path $log) { $before = @(Get-Content $log -Encoding UTF8).Count }
+$cmd = "@echo off\`r\`nset PPDESK_USER_DATA=$ud\`r\`nstart \`"\`" \`"$root\\rt-dev\\ppdev.exe\`" ${args}\`r\`n"
+[IO.File]::WriteAllText("$root\\start-dev.cmd", $cmd, (New-Object Text.UTF8Encoding $false))
+$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c \`"$root\\start-dev.cmd\`""
+$p = New-ScheduledTaskPrincipal -UserId '${user}' -LogonType Interactive
+Register-ScheduledTask -TaskName 'pp-lat-dev' -Action $a -Principal $p -Force | Out-Null
+Start-ScheduledTask -TaskName 'pp-lat-dev'
+for ($i = 0; $i -lt 60; $i++) {
+  Start-Sleep -Milliseconds 500
+  if (Test-Path $log) { $t = Get-Content $log -Encoding UTF8 | Select-Object -Skip $before; if (($t -join "\`n") -match '已注册，设备 ID') { break } }
+}
+Get-Process ppdev -ErrorAction SilentlyContinue | select -First 1 | % { 'PID ' + $_.Id }
+Get-Content $log -Encoding UTF8 -Tail 3
 `;
   return ps(host, script, 90000);
 }

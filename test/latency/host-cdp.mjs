@@ -71,7 +71,7 @@ const RENDERER_INSTALL = `(() => {
   const out = [];
   for (const ch of window.__hlChans || []) {
     out.push(ch.label + ':' + ch.readyState + (ch.__hlWrapped ? '(已包装)' : ''));
-    if (ch.label !== 'ctrl' || ch.readyState !== 'open' || ch.__hlWrapped) continue;
+    if ((ch.label !== 'ctrl' && ch.label !== 'input') || ch.readyState !== 'open' || ch.__hlWrapped) continue;
     const f = ch.onmessage;
     ch.onmessage = function (ev) {
       if (typeof ev.data === 'string' && ev.data.indexOf('{"t":"mm"') === 0) {

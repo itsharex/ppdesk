@@ -112,14 +112,15 @@ ppdesk/
 
 ## 5. DataChannel
 
-host 创建两个通道：
+host 创建三个通道：
 - `ctrl`（ordered, reliable）：JSON 文本消息
 - `file`（ordered, reliable）：文件传输，JSON 头 + ArrayBuffer 分片（16KB），`bufferedAmount` 超过 1MB 时等待 `bufferedamountlow`
+- `input`（unordered, maxRetransmits:0）：只走没按着鼠标键时的 `mm`。ctrl 是可靠有序的，弱网丢一个包会堵住后面所有消息（实测 RTT 200ms、丢包时 ctrl ping p90/最大 比 p50 多 200~500ms），移动丢了无所谓、下一次就是新位置。控制端停下 120ms 后经 ctrl 再可靠地发一次最后位置；按下/抬起鼠标键前、拖动中的移动都走 ctrl。旧版 host 没有这个通道，控制端全走 ctrl；旧版控制端不认识它，忽略即可
 
 `ctrl` 消息（字段名都短）：
 | 方向 | 消息 |
 |---|---|
-| C→H | `{t:'mm', x, y}` 鼠标移动，x/y 为相对当前显示器的 0..1 浮点 |
+| C→H | `{t:'mm', x, y, q?}` 鼠标移动，x/y 为相对当前显示器的 0..1 浮点；q 为递增序号（ctrl 和 input 两条通道共用），host 丢掉序号比已处理的小的（迟到的旧位置）。旧版控制端不带 q |
 | C→H | `{t:'md', b, n?}` / `{t:'mu', b}` 按下/抬起，b: 0 左 1 中 2 右；n 为连击次数（`MouseEvent.detail`，2/3），mac 被控端据此注入 clickState=2 的点击才能识别双击 |
 | C→H | `{t:'wh', dx, dy}` 滚轮（像素，原始 deltaY 方向） |
 | C→H | `{t:'kd', code, key}` / `{t:'ku', code, key}` 用 `KeyboardEvent.code` |
@@ -136,7 +137,8 @@ host 创建两个通道：
 | H→C | `{t:'clip', text}` 被控端剪贴板变化（host 每 1s 轮询主进程，变化才发）。DataChannel 单条消息上限是 SCTP maxMessageSize（Chromium 256KB），剪贴板按 JSON 序列化后的 UTF-8 字节限制在 200KB，超出不同步并 toast 提示；发送成功后才记为已同步 |
 | H→C | `{t:'toast', msg}` |
 | H→C | `{t:'abr', auto, bitrate, ceiling, loss, rtt}` 弱网自适应码率状态变化时发送：`auto` 为 bitrate < ceiling（档位上限），viewer 统计栏显示「自动降码率」，悬停显示丢包率/RTT |
-| H→C | `{t:'cur', x, y}` / `{t:'cur', hide:true}` 被控端本机光标在当前显示器上的位置（0..1），host 每 33ms 查一次主进程（`screen.getCursorScreenPoint`），变化才发；不在当前显示器上发 hide。抓屏画面不一定带光标（Windows 上光标可能不画进帧，只动鼠标时画面不变、编码器不出新帧），由控制端自己画（见第 9 节） |
+| H→C | `{t:'cur', x, y, s?}` / `{t:'cur', hide:true}` 被控端本机光标在当前显示器上的位置（0..1），host 每 33ms 查一次主进程（`screen.getCursorScreenPoint`），位置或形状变化才发；不在当前显示器上发 hide。`s` 为指针形状，只在变化时带：`arrow` / `text` / `hand` / `wait` / `progress` / `crosshair` / `move` / `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` / `not-allowed` / `help` / `none`（目前只有 Windows host 能取到：常驻 PowerShell 子进程调 GetCursorInfo，见 `src/main/cursor-shape.js`）。对方自己移动鼠标时由控制端画出来（见第 9 节） |
+| H→C | `{t:'cur-caps', inFrame}` ctrl 打开时发：抓屏画面里是否带系统指针。Electron 的抓屏一定带（Chromium 把指针画进画面，关不掉），只有假屏幕 desktop 模式为 false；旧版 host 不发，控制端按 true 处理 |
 | 双向 | `{t:'ping', ts}` / `{t:'pong', ts}` 测延迟，2s 一次 |
 
 `file` 通道：`{t:'file-start', id, name, size}` → 若干 ArrayBuffer → `{t:'file-end', id}`；接收方把分片攒到约 1MB 再写盘，待写入超过 8MB 时回 `{t:'file-pause'}`，降到 2MB 以下回 `{t:'file-resume'}`，发送方据此暂停/继续；接收方存到「下载」目录（重名自动加 (1)），完成后回 `{t:'file-done', id, path}`（在 ctrl 通道回也可以，统一走 file 通道的 JSON 文本消息）。控制端可把文件拖进 viewer 窗口或点工具栏「发送文件」发给被控端。本期只做 控制端 → 被控端。
@@ -234,7 +236,7 @@ window.ppdesk = {
   isFakeScreen: boolean,
 }
 ```
-视频获取：`navigator.mediaDevices.getUserMedia({audio:false, video:{mandatory:{chromeMediaSource:'desktop', chromeMediaSourceId: sourceId, maxWidth, maxHeight, maxFrameRate:30}}})`。
+视频获取：`navigator.mediaDevices.getUserMedia({audio:false, video:{mandatory:{chromeMediaSource:'desktop', chromeMediaSourceId: sourceId, maxWidth, maxHeight, maxFrameRate:60}}})`（按最高档抓，抓屏帧率之后只能往下调；各档实际帧率由编码器 maxFramerate 限制：流畅 30、均衡 60、高清 60）。
 
 ### overlay-preload.js（被控端悬浮条，屏幕顶部居中、置顶、可拖动，显示「设备 123 456 789（名字）正在远程控制本机 · 00:12:34  [断开]」，多个会话时显示数量）
 ```js
@@ -273,6 +275,11 @@ window.ppdesk = { onSessions(cb), getSessions(): Promise<[...]>, disconnect(conn
 - 默认 1280x800，黑底，视频 `object-fit: contain` 居中；坐标换算要考虑 letterbox 黑边（只在视频画面区域内的事件才发送）。
 - 顶部居中可收起的悬浮工具栏：显示器切换、画质（流畅/均衡/高清）、分辨率（对方屏幕分辨率 + 传输清晰度，见第 5 节「分辨率」）、适应窗口/原始大小、全屏、发送 Ctrl+Alt+Del / Win/Cmd 键 等快捷键菜单、剪贴板同步开关（默认开）、发送文件、延迟/码率/分辨率/帧率/连接类型统计（getStats 每秒）、断开。
 - 键盘：viewer 获得焦点时捕获所有 keydown/keyup 并 preventDefault（Cmd+Q/Cmd+W 等本地快捷键在 viewer 里也转发）。失焦发 `release-all`。控制端是 mac 时 CapsLock 的每次事件都按「按一下」（kd+ku）发送。远控进行中关闭窗口（标题栏关闭按钮、Windows 的 Alt+F4）会先弹确认框；Win 键、Alt+Tab 会作用在本机，请用快捷键菜单发送。
+- 鼠标指针（工具栏「指针」菜单，记在 localStorage `ppdesk.viewer.cursorMode`，所有设备共用）：
+  - 「只显示对方的指针」（默认）：画面上隐藏本机指针（`#video` cursor:none），只看画面里对方的指针——它就是你的鼠标，形状和对方一致，但要等画面回来才动（≈ 一个 RTT + 抓屏编码约 40ms）。
+  - 「显示本机指针」：本机指针立即响应，CSS cursor 跟随 `cur.s`（rtc-common `cursorCss`）；画面里对方的指针稍晚跟上，看起来是两个指针。
+  - host 声明画面里没有指针（`cur-caps inFrame:false`）时只能显示本机指针，菜单里「只显示对方的指针」不可选。
+  - 为什么不做成「画面里不画指针 + 本机指针」：Electron 45（Chromium 156）的抓屏在 Windows 上总是用 DesktopAndCursorComposer 把指针画进画面，mac 的 ScreenCaptureKit 写死 showsCursor=YES；getUserMedia / getDisplayMedia 的 cursor:'never' 约束都不生效（gwin 实测，见 docs/field-notes.md）。Rust 版自己抓屏可以不画。
 - 对方光标：收到 host 的 `cur` 后，在画面上（按 letterbox 换算位置，`EDRtc.videoToElement`）画一个带蓝色光晕的箭头，只在「对方自己移动」时显示：光标位置离本地最后发出的 `mm` 超过 0.3%，且本地鼠标 500ms 内没动；本地鼠标一动就隐藏（本地鼠标就是对方光标）。
 - 鼠标移动节流到每帧一次（requestAnimationFrame）；远程画面阶段右键阻止上下文菜单（验证码输入框可右键粘贴）；滚轮转发。
 - 剪贴板：viewer 获得焦点时读本地剪贴板，与上次不同则发 `clip`；收到 host 的 clip 写入本地剪贴板。

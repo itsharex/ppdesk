@@ -25,8 +25,9 @@ function installLatencyHarness() {
   RTCDataChannel.prototype.send = function (d) {
     var t = now();
     var r = send0.apply(this, arguments);
-    if (this.label === 'ctrl') {
-      L.ctrl = this;
+    if (this.label === 'ctrl') L.ctrl = this;
+    // 鼠标移动可能走 ctrl，也可能走新版的 input 通道（不排序、不重传）
+    if (this.label === 'ctrl' || this.label === 'input') {
       if (typeof d === 'string' && d.indexOf('{"t":"mm"') === 0) {
         var tr = L.trial;
         if (tr && tr.tEvt != null && tr.tSend == null) {

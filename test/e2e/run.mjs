@@ -144,6 +144,11 @@ async function launch(tag, userData, extraEnv) {
     globalThis.__e2eCursor = null;
     screen.getCursorScreenPoint = () => globalThis.__e2eCursor || { x: -99999, y: -99999 };
   });
+  // 指针形状打桩：被控端主进程的 cursor-shape（Windows 上读系统指针）换成 globalThis.__e2eShape
+  await app.evaluate((_e, file) => {
+    globalThis.__e2eShape = null;
+    process.mainModule.require(file).get = () => globalThis.__e2eShape;
+  }, path.join(ROOT, 'src', 'main', 'cursor-shape.js'));
   // 记录 powerSaveBlocker 的调用（被控期间应阻止系统睡眠，结束后恢复）
   await app.evaluate(({ powerSaveBlocker }) => {
     globalThis.__e2ePower = [];
@@ -181,6 +186,10 @@ function overlayBounds(inst) {
     return w ? w.getBounds() : null;
   });
 }
+function setShape(inst, shape) {
+  return inst.app.evaluate((_e, v) => { globalThis.__e2eShape = v; }, shape);
+}
+const videoCursor = (page) => page.evaluate(() => getComputedStyle(document.getElementById('video')).cursor);
 function setCursor(inst, pt) {
   return inst.app.evaluate((_e, p) => {
     globalThis.__e2eCursor = p;
@@ -334,6 +343,15 @@ async function main() {
   await shot(viewer, '03-viewer-bad-code');
 
   stepLog('输入正确验证码（小写，验证不区分大小写），等待真实画面');
+  // 记录 viewer 每条通道发出的鼠标移动（鼠标移动应走 input 通道，停下后经 ctrl 补发最后位置）
+  await viewer.evaluate(() => {
+    window.__e2eMm = { ctrl: 0, input: 0 };
+    const send0 = RTCDataChannel.prototype.send;
+    RTCDataChannel.prototype.send = function (d) {
+      if (typeof d === 'string' && d.indexOf('{"t":"mm"') === 0 && this.label in window.__e2eMm) window.__e2eMm[this.label]++;
+      return send0.apply(this, arguments);
+    };
+  });
   await viewer.fill('#code-input', codeA.toLowerCase());
   await waitFor(() => viewer.isEnabled('#code-submit'), '提交按钮可用', 5000);
   await viewer.click('#code-submit');
@@ -491,6 +509,11 @@ async function main() {
   const lastMm = mms[mms.length - 1];
   assert(Math.abs(lastMm.x - 0.5) < 0.02 && Math.abs(lastMm.y - 0.5) < 0.02, `中心点换算应约为 0.5：${JSON.stringify(lastMm)}`);
   assert(lastMm.px === 640 && lastMm.py === 360, `像素坐标应为 640,360：${lastMm.px},${lastMm.py}`);
+  {
+    const mmc = await viewer.evaluate(() => window.__e2eMm);
+    assert(mmc.input > 0, '鼠标移动应走 input 通道：' + JSON.stringify(mmc));
+    assert(mmc.ctrl > 0, '点击前 / 停下后应经 ctrl 可靠发送位置：' + JSON.stringify(mmc));
+  }
   const kdA = evts.find((e) => e.t === 'kd' && e.code === 'KeyA');
   assert(kdA.mapped === 'A', 'KeyA 应映射为 nut-js Key.A');
   log(`输入事件 ${evts.length} 条，最后一次移动 x=${lastMm.x.toFixed(3)} y=${lastMm.y.toFixed(3)} → (${lastMm.px},${lastMm.py})`);
@@ -521,10 +544,40 @@ async function main() {
   await viewer.mouse.move(box.x + box.width * 0.6, box.y + box.height * 0.4);
   await waitFor(() => viewer.evaluate(() => !document.getElementById('remote-cursor').classList.contains('show')), '本地移动鼠标后隐藏对方光标', 3000, 50);
   // 真实系统里对方光标会被移到本地鼠标处（假输入不会动光标，这里手动对齐）
-  const mmNow = await waitFor(() => readInputLog().filter((e) => e.t === 'mm').pop(), '最后一次移动');
+  // 等这次移动（0.6, 0.4）真正写进输入日志，别拿到上一步留下的旧位置
+  const mmNow = await waitFor(() => {
+    const m = readInputLog().filter((e) => e.t === 'mm').pop();
+    return m && Math.abs(m.x - 0.6) < 0.02 && Math.abs(m.y - 0.4) < 0.02 ? m : null;
+  }, '最后一次移动', 5000, 50);
   await setCursor(A, { x: mmNow.px, y: mmNow.py });
   await sleep(900);
   assert(!(await viewer.evaluate(() => document.getElementById('remote-cursor').classList.contains('show'))), '本地停下后（对方光标就在本地鼠标处）也不应显示');
+  await setCursor(A, null);
+
+  stepLog('指针：默认只显示对方画面里的指针（画面上隐藏本机指针）；改成「显示本机指针」后形状跟随对方');
+  assert((await videoCursor(viewer)) === 'none', '对方画面带指针时默认隐藏本机指针，实际 ' + (await videoCursor(viewer)));
+  await showToolbar(viewer);
+  await viewer.click('#menu-cursor [data-menu="cursor"]');
+  await sleep(200);
+  assert(await viewer.evaluate(() => document.querySelector('[data-cursor-mode="remote"]').classList.contains('selected')), '默认选中「只显示对方的指针」');
+  await shot(viewer, '06b-viewer-cursor-menu');
+  await viewer.click('[data-cursor-mode="local"]');
+  await waitFor(async () => (await videoCursor(viewer)) === 'default', '显示本机指针（对方形状未知时为箭头）', 3000, 50);
+  assert(await viewer.evaluate(() => localStorage.getItem('ppdesk.viewer.cursorMode') === 'local'), '指针方式写入 localStorage');
+  await setShape(A, 'text');
+  await setCursor(A, { x: 640, y: 360 });
+  await waitFor(async () => (await videoCursor(viewer)) === 'text', '对方指针变成文本 I 形，本机指针跟着变', 5000, 50);
+  await setShape(A, 'hand');
+  await waitFor(async () => (await videoCursor(viewer)) === 'pointer', '对方指针变成手形（位置不动也同步）', 5000, 50);
+  await setShape(A, 'ew-resize');
+  await setCursor(A, { x: 600, y: 300 });
+  await waitFor(async () => (await videoCursor(viewer)) === 'ew-resize', '左右调整大小', 5000, 50);
+  await showToolbar(viewer);
+  await viewer.click('#menu-cursor [data-menu="cursor"]');
+  await sleep(150);
+  await viewer.click('[data-cursor-mode="remote"]');
+  await waitFor(async () => (await videoCursor(viewer)) === 'none', '改回只显示对方的指针', 3000, 50);
+  await setShape(A, null);
   await setCursor(A, null);
 
   stepLog('快捷键菜单：发送组合键（菜单打开期间工具栏不收起）');
@@ -800,7 +853,8 @@ if (realErrors.length) {
   console.log('\n收集到的错误：');
   for (const e of realErrors) console.log('  ' + e);
 }
-fs.rmSync(TMP, { recursive: true, force: true });
+// 程序可能还在写日志，删不干净时不要盖住真正的失败原因
+try { fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (e) { console.warn('清理临时目录失败：', e.message); }
 
 if (failed) {
   console.error('\nE2E 失败：', failed.stack || failed.message);

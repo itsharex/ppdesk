@@ -14,10 +14,10 @@
   var CLIP_MAX = 200 * 1024;
   var FILE_PAUSE_KEY = '__edFilePaused';
 
-  // 画质预设：smooth=2Mbps/30fps/≤1280 宽，balanced=5Mbps/30fps/≤1920 宽，hd=12Mbps/60fps/原始
+  // 画质预设：smooth=2Mbps/30fps/≤1280 宽，balanced=5Mbps/60fps/≤1920 宽，hd=12Mbps/60fps/原始
   var QUALITY = {
     smooth: { label: '流畅', maxBitrate: 2000000, maxFramerate: 30, maxWidth: 1280 },
-    balanced: { label: '均衡', maxBitrate: 5000000, maxFramerate: 30, maxWidth: 1920 },
+    balanced: { label: '均衡', maxBitrate: 5000000, maxFramerate: 60, maxWidth: 1920 },
     hd: { label: '高清', maxBitrate: 12000000, maxFramerate: 60, maxWidth: 0 }
   };
 
@@ -764,6 +764,32 @@
     return Math.abs(a.x - b.x) > 0.0005 || Math.abs(a.y - b.y) > 0.0005;
   }
 
+  // ---- 指针（光标） ----
+  // 控制端两种显示方式：
+  //   remote：画面上不显示本机指针，只看对方画面里的指针（一个指针，形状就是对方的真实形状，但要等画面回来才动）；
+  //   local ：显示本机指针（立即响应），形状跟随对方当前的指针形状；对方画面里的指针会稍晚跟上（看到两个指针）。
+  // 被控端抓屏画面里本来就带系统指针（Chromium 抓屏一定会把指针画进去，见 docs/field-notes.md），去不掉，
+  // 所以默认 remote；被控端声明画面里没有指针（cur-caps inFrame:false）时只能用 local。
+  var CURSOR_MODES = { remote: '只显示对方的指针', local: '显示本机指针' };
+  var CURSOR_MODE_DEFAULT = 'remote';
+  function isCursorMode(v) { return v === 'remote' || v === 'local'; }
+  /** 实际是否隐藏本机指针：mode 为用户选择，inFrame 为对方画面里是否带指针（未知时按带指针算） */
+  function hideLocalPointer(mode, inFrame) {
+    return (isCursorMode(mode) ? mode : CURSOR_MODE_DEFAULT) === 'remote' && inFrame !== false;
+  }
+  // 被控端报的指针形状 → CSS cursor（未知形状按箭头）
+  var CURSOR_CSS = {
+    arrow: 'default', text: 'text', vtext: 'vertical-text', hand: 'pointer', wait: 'wait', progress: 'progress',
+    crosshair: 'crosshair', move: 'move', 'ew-resize': 'ew-resize', 'ns-resize': 'ns-resize',
+    'nwse-resize': 'nwse-resize', 'nesw-resize': 'nesw-resize', 'not-allowed': 'not-allowed', help: 'help', none: 'none'
+  };
+  function cursorCss(shape) {
+    return (typeof shape === 'string' && Object.prototype.hasOwnProperty.call(CURSOR_CSS, shape)) ? CURSOR_CSS[shape] : 'default';
+  }
+  function isCursorShape(shape) {
+    return typeof shape === 'string' && Object.prototype.hasOwnProperty.call(CURSOR_CSS, shape);
+  }
+
   function formatBitrate(bps) {
     if (!bps || bps < 0) return '0 Kbps';
     if (bps >= 1000000) return (bps / 1000000).toFixed(bps >= 10000000 ? 0 : 1) + ' Mbps';
@@ -851,6 +877,12 @@
     mapToVideo: mapToVideo,
     videoToElement: videoToElement,
     cursorMoved: cursorMoved,
+    CURSOR_MODES: CURSOR_MODES,
+    CURSOR_MODE_DEFAULT: CURSOR_MODE_DEFAULT,
+    isCursorMode: isCursorMode,
+    hideLocalPointer: hideLocalPointer,
+    cursorCss: cursorCss,
+    isCursorShape: isCursorShape,
     VIDEO_LOG_INTERVAL: VIDEO_LOG_INTERVAL,
     pickVideoStats: pickVideoStats,
     formatVideoLog: formatVideoLog,

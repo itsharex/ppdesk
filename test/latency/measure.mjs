@@ -17,6 +17,10 @@
 //   --restart-host    （配合 --ssh --host-cdp）先把被控端安装版以调试参数重启，测完再正常重启恢复
 //   --out <file>      结果 JSON，默认 test/latency/results/<时间>-<label>.json
 //   --no-wait         被控端有别人在连时不等待，直接退出
+//   --dev-host        （配合 --ssh）被控端用 gwin 上的开发版（gwin.mjs useDevHost）：先把本机 src/ 部署过去
+//                     （--no-deploy 跳过），以独立 userData / 设备 ID 启动，测完停掉；安装版不受影响
+//   --viewer-args "…" 控制端（本机开发版）额外的 Chromium 命令行参数，例如对比时关掉默认的 WebRTC 低延迟设置：
+//                     --viewer-args "--force-fieldtrials=PPDeskBaseline/On/"
 import { _electron as electron } from 'playwright';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -29,7 +33,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', '..');
 
 function parseArgs(argv) {
-  const o = { server: 'wss://desk.prompt2app.dev', quality: 'balanced,hd', n: 60, warmup: 6, label: '', wait: true };
+  const o = { server: 'wss://desk.prompt2app.dev', quality: 'balanced,hd', n: 60, warmup: 6, label: '', wait: true, deploy: true };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
@@ -46,6 +50,9 @@ function parseArgs(argv) {
     else if (a === '--no-wait') o.wait = false;
     else if (a === '--restart-host') o.restartHost = true;
     else if (a === '--screen') o.screen = next();
+    else if (a === '--dev-host') o.devHost = true;
+    else if (a === '--no-deploy') o.deploy = false;
+    else if (a === '--viewer-args') o.viewerArgs = next().split(' ').filter(Boolean);
     else { console.error('未知参数', a); process.exit(2); }
   }
   return o;
@@ -80,8 +87,13 @@ async function main() {
   let hostCdp = null;
   let restarted = false;
   if (opt.ssh) {
+    if (opt.devHost) {
+      gwin.useDevHost();
+      if (opt.deploy) log('部署开发版被控端', (await gwin.deployDevHost(opt.ssh, ROOT)).trim());
+      log('启动开发版被控端', (await gwin.startDevHost(opt.ssh, opt.hostCdp ? '--remote-debugging-port=9222 --inspect=9229' : '')).trim());
+    }
     await waitIdle();
-    if (opt.restartHost) {
+    if (opt.restartHost && !opt.devHost) {
       log('以调试参数重启被控端……');
       log(await gwin.restartHost(opt.ssh, '--remote-debugging-port=9222 --inspect=9229'));
       restarted = true;
@@ -99,12 +111,12 @@ async function main() {
   const env = { ...process.env, PPDESK_SERVER: opt.server, PPDESK_USER_DATA: userData };
   delete env.ELECTRON_RUN_AS_NODE;
   const app = await electron.launch({
-    args: [ROOT, '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', '--disable-background-timer-throttling'],
+    args: [ROOT, '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', '--disable-background-timer-throttling', ...(opt.viewerArgs || [])],
     cwd: ROOT,
     env,
     timeout: 60000,
   });
-  const result = { label: opt.label, startedAt: new Date().toISOString(), id, server: opt.server, host: opt.ssh || null, runs: [] };
+  const result = { label: opt.label, devHost: !!opt.devHost, viewerArgs: opt.viewerArgs || [], startedAt: new Date().toISOString(), id, server: opt.server, host: opt.ssh || null, runs: [] };
   let probeLog = '';
   try {
     const main = await app.firstWindow();
@@ -179,6 +191,7 @@ async function main() {
       probeLog = await gwin.stopProbe(opt.ssh).catch((e) => { log('停探针失败', e.message); return ''; });
       log('探针已关闭');
     }
+    if (opt.devHost) log('停止开发版被控端', (await gwin.stopDevHost(opt.ssh).catch((e) => e.message)).trim());
     if (restarted) {
       await sleep(2000);
       log('恢复被控端正常启动', await gwin.restartHost(opt.ssh, '').catch((e) => '失败：' + e.message));
