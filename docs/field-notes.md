@@ -2,6 +2,17 @@
 
 给 Rust 版（feat/rust）和以后的改动参考：这些问题都是在真机上碰到的，单元测试和 e2e 没有发现。
 
+## 最终目标与验收标准（用户 2026-12-02 定，所有版本、所有改动都以此为准）
+
+**连接稳定、响应快、远程电脑操作不卡、分辨率好。** 每次发版和每个阶段结束，都在真机（gwin + 用户的 Mac，跨公网）按用户流程验收以下各项，并写明实测值：
+
+| 目标 | 验收标准（跨境公网 RTT 约 70–200ms 条件下） |
+|---|---|
+| 连接稳定 | 输入 ID + 验证码到出画面 ≤ 5 秒；同网段走直连；连续使用 30 分钟不掉线；断网/切网后自动重连成功；被控端不会出现「已注册却显示对方不在线」；被控端任何操作（最小化、拖标题栏、UAC 等）都不会让会话卡死 |
+| 响应快 | 鼠标移动 → 画面跟上：中位数 ≤ RTT + 80ms，p90 ≤ RTT + 150ms（用 test/latency 测）；只显示一个指针、指针形状与远端一致；键盘输入无明显延迟 |
+| 操作不卡 | 拖窗口、滚动网页、打字时 ≥ 30fps 且无明显卡顿（卡顿次数/时长在统计里可见）；弱网时降码率而不是降成 1fps 或定格；丢包恢复 ≤ 1 秒 |
+| 分辨率好 | 默认按对方屏幕原始分辨率传输（1080p 及以上不缩小），文字清晰可读；高分屏/缩放正确；可在会话中改对方分辨率；带宽不足时先降帧率/码率，最后才降分辨率，并在界面提示 |
+
 ## 测试环境
 
 | 机器 | 怎么连 | 说明 |
@@ -18,9 +29,15 @@
 
 1. **只动鼠标时 0–1 fps**：抓屏画面里不带光标（或光标不算内容变化）时，只移动鼠标屏幕内容不变，编码器不出帧，控制端看到画面卡住。Electron 版的补救：被控端每 33ms 经 ctrl 发光标位置（`{t:'cur'}`），控制端自己画。
 2. **鼠标「慢半拍」**：画面里有被控端的光标、控制端本地指针也显示，两个光标一快一慢（画面里的晚 100ms+）。远程桌面产品的通行做法：画面里不画光标，控制端显示本地指针并同步远端光标形状。Rust 版抓屏时就关掉光标（SCK `showsCursor=false`；DXGI 本来就不含光标，指针形状用 GetFramePointerShape 单独取），把光标形状发给控制端。
+   - **Electron 版去不掉画面里的光标**（Chromium 156 源码 + gwin 实测）：`content/browser/media/capture/desktop_capture_device.cc` 对屏幕源总是套 `DesktopAndCursorComposer`（没有开关）；mac 的 `screen_capture_kit_device_mac.mm` 写死 `config.showsCursor = YES`；getUserMedia（mandatory/optional `cursor:'never'`）、getDisplayMedia（`cursor:'never'` / `{exact:'never'}`，经 setDisplayMediaRequestHandler 给屏幕源）、`--enable-features=WebRtcAllowWgcUsingTexture,ZeroCopyDesktopCapture`、`--disable-gpu` 在 gwin 上抓出来全都带光标，getDisplayMedia 的 settings 一律报 `cursor:"always"`。WGC 只在 Win11 24H2+ 才用于整屏抓取（Server 2022 走 DXGI）。
+   - 0.1.7 之后的做法：控制端默认「只显示对方的指针」（画面上隐藏本机指针，只剩画面里的一个指针，形状天然正确）；可切换「显示本机指针」（立即响应，CSS cursor 跟随对方形状；Windows 被控端用常驻 PowerShell 子进程调 GetCursorInfo 取形状，mac 被控端暂不支持形状）。
 3. **谷歌云 Windows 默认 1024×768**：画面很糊不是编码问题，是对方屏幕本身小。分辨率菜单（改对方系统分辨率）要能处理这种情况。
 4. **RDP 会话**：用户用远程桌面登录被控机时，分辨率等于 RDP 窗口大小（例如 1152×713）；RDP 断开后会话没有桌面可抓，需要 `tscon <会话id> /dest:console` 把会话切回控制台；DXGI DuplicateOutput 在 RDP 里会失败。
-5. **接收端**：jitterBufferTarget=0；Electron 版均衡 30fps、高清 60fps。
+5. **接收端多等一个 RTT**（0.1.7 实测鼠标到画面 p50 约 460ms，其中 jitter buffer 约 200ms ≈ RTT）：WebRTC 的 JitterEstimator 在 60 秒内有 3 帧靠重传补齐后，就把 min(0.9×RTT, 200ms) 加进缓冲，60 秒没重传才撤掉（`video/timing/jitter_estimator.cc` kNackLimit / kRttMult / kNackCountTimeout），`jitterBufferTarget=0` 压不住。Electron 版用 field trial 关掉：`--force-fieldtrials=WebRTC-JitterEstimatorConfig/nack_limit:1000/`（计数最多到 3，永远达不到）；被控端再加 `WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/`，RTP 带 playout-delay 0/0，接收端走低延迟渲染（解码完立即显示，0.1.7 控制端也受益）。代价：弱网时偶尔一帧等重传会顿一下（freezeCount 变多），不再一直多等。Rust 版自己控接收缓冲时同理：不要因为重传把 RTT 加进播放延迟。
+6. **抓屏帧率**：`getUserMedia` 的 `maxFrameRate` 定死了上限，之后 applyConstraints 调不上去（0.1.7 高清档实际只有 ~33fps）。之后按 60 抓，各档由编码器 maxFramerate 限（流畅 30、均衡 60、高清 60）。注意 gwin（无 GPU 的虚拟显卡）上 DXGI 抓屏本身就只有 ~33–43fps，测不出这一项的收益。
+7. **ctrl 通道队头阻塞**：ctrl 可靠有序，丢一个包后面的消息全等重传（RTT 200ms、丢包时 ping p90 360–600ms、最大 700ms+）。之后加了不排序不重传的 `input` 通道专走鼠标移动（停下后经 ctrl 补发最后位置），同样网络下移动到达 p90 111ms、最大 125ms（RTT/2 ≈ 108）。
+8. **编码器**：gwin 上 libvpx VP8 1080p 编码约 8ms，OpenH264（setCodecPreferences 优先 H.264）约 19ms，所以保持 VP8。有硬件编码器的机器 H.264 可能更快，没测。
+9. **延迟测量**：`node test/latency/measure.mjs --ssh gwin [--dev-host] [--host-cdp]`（`--dev-host` 把本机 src/ 部署到 gwin 的开发版被控端 `%USERPROFILE%\ppdev\rt-dev`，独立 userData/设备 ID，不影响安装版）。gwin 到用户 Mac 的网络会在 RTT ~50ms（不丢包）和 ~200ms（丢包、重传）两种状态间切换，对比要在同一种状态下做。
 
 ## 网络
 
