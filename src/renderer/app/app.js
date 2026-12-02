@@ -88,7 +88,7 @@
         { connId: 'mock-1', role: 'controller', peerId: '612408337', peerName: '财务部-王会计', startedAt: now - 754e3 },
         { connId: 'mock-2', role: 'host', peerId: '508113920', peerName: 'IT 支持-小李', startedAt: now - 95e3 }
       ] : [],
-      version: '0.1.5'
+      version: '0.1.6'
     };
     let devices = qs.get('empty') === '1' ? [] : [
       { id: '612408337', name: 'DESKTOP-WANG', platform: 'win', remark: '财务部-王会计', favorite: true, lastConnectedAt: now - 2 * H, online: true },

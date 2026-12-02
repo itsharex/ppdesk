@@ -1,7 +1,7 @@
 {
   "name": "ppdesk",
   "productName": "PP远程",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "PP远程（PPDesk）：跨平台（macOS / Windows）远程桌面协助工具。https://github.com/prompt2app/ppdesk",
   "main": "src/main/main.js",
   "license": "MIT",
@@ -112,12 +112,13 @@
       ]
     },
     "nsis": {
-      "oneClick": false,
+      "oneClick": true,
       "perMachine": false,
-      "allowToChangeInstallationDirectory": true,
+      "runAfterFinish": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "PP远程"
+      "shortcutName": "PP远程",
+      "deleteAppDataOnUninstall": false
     }
   },
   "author": "prompt2app"

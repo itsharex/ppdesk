@@ -90,6 +90,28 @@ function probeLocalNetwork() {
   });
 }
 
+/**
+ * 本地网络权限被拒时弹窗引导：macOS 不允许应用自己打开这个开关，只能把用户带到对应设置页。
+ * 「不再提醒」记在配置里（localNetworkPromptOff）；每次启动最多弹一次。
+ */
+async function promptLocalNetwork() {
+  try {
+    if (store && store.get && store.get('localNetworkPromptOff')) return;
+    const r = await dialog.showMessageBox({
+      type: 'warning',
+      title: 'PP远程',
+      message: '请允许 PP远程 访问「本地网络」',
+      detail: '没有这个权限时，和同一局域网里的电脑也只能经服务器中转，画面会卡、延迟高。\n\n点「去打开」后，在「本地网络」列表里把 PP远程 的开关打开，然后重新打开 PP远程。',
+      buttons: ['去打开', '以后再说', '不再提醒'],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (r.response === 0) await openPermissionSettings('localNetwork');
+    else if (r.response === 2 && store && store.set) store.set({ localNetworkPromptOff: true });
+  } catch (e) { log('[网络] 本地网络提示失败', e && e.message); }
+}
+
 /** 本机网卡摘要（只记网段，不记完整地址），排查「局域网连不上」用：en0=192.168.1.* utun4=198.18.0.*(代理) */
 function networkSummary() {
   try {
@@ -336,6 +358,8 @@ async function openPermissionSettings(kind) {
       systemPreferences.isTrustedAccessibilityClient(true); // 触发系统授权提示，并把应用加入列表
     } catch (_) { /* ignore */ }
     await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility');
+  } else if (kind === 'localNetwork') {
+    await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork');
   } else {
     try {
       // 调用一次截屏接口，让系统把本应用加入「屏幕录制」列表
@@ -600,7 +624,7 @@ function registerIpc() {
   handle('app:checkPermissions', ['app'], () => checkPermissions());
 
   handle('app:openPermissionSettings', ['app'], (r, e, kind) => {
-    assert(kind === 'screen' || kind === 'accessibility');
+    assert(kind === 'screen' || kind === 'accessibility' || kind === 'localNetwork');
     return openPermissionSettings(kind);
   });
 
@@ -834,6 +858,7 @@ app.whenReady().then(() => {
       probeLocalNetwork().then((r) => {
         if (r.state === 'denied') {
           log(`[网络] 本地网络权限：被 macOS 拦截（${r.detail}），局域网内只能走中转。请在「系统设置 › 隐私与安全性 › 本地网络」里打开 PP远程`);
+          promptLocalNetwork();
         } else {
           log(`[网络] 本地网络权限：${r.state === 'allowed' ? '正常' : '未知'}（${r.detail}）`);
         }
