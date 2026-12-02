@@ -90,7 +90,11 @@
   }
 
   function setPhase(phase) {
+    var wasStreaming = st.phase === 'streaming';
     st.phase = phase;
+    if (wasStreaming !== (phase === 'streaming')) {
+      try { if (ED && ED.setCaptureKeys) ED.setCaptureKeys(phase === 'streaming'); } catch (e) { /* ignore */ }
+    }
     document.body.className = document.body.className.replace(/\bstate-\w+\b/g, '').trim() + ' state-' + phase;
     if (phase !== 'streaming') { closeMenus(); document.body.classList.remove('dragging'); }
   }
@@ -142,6 +146,9 @@
       'session-missing': ['会话已结束', '请回到主界面重新发起连接。', 'noretry'],
       kicked: ['本机已在其他地方登录', ''],
       'server-offline': ['未连接到服务器', '本机与信令服务器的连接已断开，请检查网络或服务器地址。'],
+      insecure: ['连接存在安全风险，已中止', '对方的身份或加密指纹校验失败，可能有人在中间拦截或篡改连接。\n请确认网络和信令服务器可信后再试。'],
+      'host-disabled': ['对方已关闭远程协助', '对方关闭了「允许他人远程协助」，本次远程控制已结束。'],
+      'too-many-sessions': ['同时控制的设备过多', '请先断开一些正在进行的远程控制后再试。'],
       busy: ['对方正忙', '对方同时被远程控制的会话已达上限，请稍后再试。'],
       'host-disconnected': ['对方已结束远程控制', '对方在悬浮条上点击了「断开」。'],
       'host-crashed': ['对方会话异常退出', '请重新连接。'],
@@ -163,8 +170,9 @@
     if (st.phase === 'ended') return;
     var wasStreaming = st.phase === 'streaming';
     if (!opts.fromPeer) {
-      // 本地判定的结束（ICE 失败、超时等）：尽量告知对方，避免对方空等
+      // 本地判定的结束（ICE 失败、超时等）：告知对方，并让主进程结束会话（发 bye，释放双方名额）
       try { ED.sendSignal({ kind: 'hangup', reason: String(reason || 'viewer-closed') }); } catch (e) { /* ignore */ }
+      try { if (ED.ended) ED.ended(String(reason || 'viewer-closed')); } catch (e) { /* ignore */ }
     }
     teardown();
     setPhase('ended');
@@ -208,8 +216,16 @@
   var codeInput = $('code-input');
   var codeSubmit = $('code-submit');
 
+  // 只去空白、不转大小写：临时码不区分大小写（主进程处理），固定密码区分大小写
   function normalizeCode(v) {
-    return String(v || '').replace(/\s+/g, '').toUpperCase();
+    return String(v || '').replace(/\s+/g, '');
+  }
+
+  /** 从粘贴的整段分享文字里提取验证码，如「…验证码：LR7BWUPQ」 */
+  function extractCode(text) {
+    var m = /验证码\s*[:：]\s*(\S{6,32})/.exec(String(text || ''));
+    if (m) return m[1].replace(/[，,。.；;]+$/, '');
+    return null;
   }
 
   function setAuthMsg(msg, neutral) {
@@ -233,6 +249,16 @@
       codeInput.value = v;
       try { codeInput.setSelectionRange(start, start); } catch (e) { /* ignore */ }
     }
+    if (codeInput.classList.contains('invalid')) setAuthMsg('');
+    refreshSubmit();
+  });
+
+  codeInput.addEventListener('paste', function (e) {
+    var text = e.clipboardData ? e.clipboardData.getData('text') : '';
+    var code = extractCode(text);
+    if (!code) return;
+    e.preventDefault();
+    codeInput.value = code.slice(0, 32);
     if (codeInput.classList.contains('invalid')) setAuthMsg('');
     refreshSubmit();
   });
@@ -495,14 +521,20 @@
 
   // ================================================================ 剪贴板
 
+  var clipTooBig = null; // 上次因过大没同步的内容，避免反复提示
+
   function syncClipboardToPeer() {
     if (!st.clipSync || !st.ctrl || st.ctrl.readyState !== 'open') return;
     ED.readClipboard().then(function (text) {
       if (typeof text !== 'string' || !text) return;
       if (text === st.lastClip) return;
-      if (R.byteLength(text) > R.CLIP_MAX) return;
-      st.lastClip = text;
-      sendCtrl({ t: 'clip', text: text });
+      if (!R.clipFits(text)) {
+        if (clipTooBig !== text) toast('剪贴板内容过大（超过 ' + R.formatBytes(R.CLIP_MAX) + '），未同步到对方');
+        clipTooBig = text;
+        return;
+      }
+      // 发送成功后才记为已同步，失败的下次还会再试
+      if (sendCtrl({ t: 'clip', text: text })) st.lastClip = text;
     }).catch(function () { /* ignore */ });
   }
 
@@ -626,7 +658,8 @@
     st.pendingMove = { x: clamp01(p.x), y: clamp01(p.y) };
     flushMoveNow();
     st.pressedButtons.add(e.button);
-    sendInput({ t: 'md', b: e.button });
+    // n：连击次数（mac 被控端据此设置 clickState，才能识别双击）
+    sendInput({ t: 'md', b: e.button, n: Math.max(1, Math.min(3, e.detail || 1)) });
   });
 
   window.addEventListener('mouseup', function (e) {
@@ -641,7 +674,10 @@
 
   // 鼠标侧键（后退/前进）会让页面导航，屏蔽
   window.addEventListener('auxclick', function (e) { if (st.phase === 'streaming') e.preventDefault(); });
-  window.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+  // 只在远程画面阶段屏蔽右键菜单（验证码输入框需要右键粘贴）
+  window.addEventListener('contextmenu', function (e) {
+    if (st.phase === 'streaming' || !(e.target && e.target.closest && e.target.closest('input'))) e.preventDefault();
+  });
 
   video.addEventListener('wheel', function (e) {
     if (st.phase !== 'streaming') return;
@@ -668,15 +704,32 @@
     e.stopPropagation();
     if (!e.code || e.code === 'Unidentified') return;
     closeMenus();
+    if (isMacCapsLock(e)) { tapCapsLock(); return; }
     st.pressedKeys.add(e.code);
     sendInput({ t: 'kd', code: e.code, key: e.key || '' });
   }, true);
+
+  // macOS 上 Chromium 对 CapsLock 只在开启时发 keydown、关闭时发 keyup，
+  // 原样转发会让对方大小写状态错乱。每次都当成「按一下」发送，且不记入按下的键。
+  function isMacCapsLock(e) {
+    return myPlatform === 'mac' && e.code === 'CapsLock';
+  }
+  var lastCapsTap = 0;
+  function tapCapsLock() {
+    // 若这一版 Chromium 一次按键同时给了 keydown 和 keyup，只算一次
+    var now = Date.now();
+    if (now - lastCapsTap < 600) return;
+    lastCapsTap = now;
+    sendInput({ t: 'kd', code: 'CapsLock', key: 'CapsLock' });
+    sendInput({ t: 'ku', code: 'CapsLock', key: 'CapsLock' });
+  }
 
   window.addEventListener('keyup', function (e) {
     if (!capturingKeys()) return;
     e.preventDefault();
     e.stopPropagation();
     if (!e.code || e.code === 'Unidentified') return;
+    if (isMacCapsLock(e)) { tapCapsLock(); return; }
     st.pressedKeys.delete(e.code);
     sendInput({ t: 'ku', code: e.code, key: e.key || '' });
     // macOS：按住 Cmd 时普通键不会触发 keyup，Cmd 抬起时补发
@@ -940,7 +993,9 @@
     ch.onopen = function () { pumpFiles(); };
     ch.onmessage = function (e) {
       var msg = R.parseJson(e.data);
-      if (!msg || msg.t !== 'file-done') return;
+      if (!msg) return;
+      if (msg.t === 'file-pause' || msg.t === 'file-resume') { R.setFilePaused(ch, msg.t === 'file-pause'); return; }
+      if (msg.t !== 'file-done') return;
       var tf = transfers.find(function (x) { return x.id === msg.id; });
       if (!tf) return;
       if (msg.path) {

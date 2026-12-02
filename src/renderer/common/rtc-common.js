@@ -9,7 +9,10 @@
   var HIGH_WATER = 1024 * 1024;           // bufferedAmount 超过 1MB 时等待
   var LOW_WATER = 256 * 1024;             // bufferedamountlow 阈值
   var READ_BLOCK = 1024 * 1024;           // 一次从磁盘读 1MB 再切片，减少 IO 次数
-  var CLIP_MAX = 1024 * 1024;             // 剪贴板单条 ≤ 1MB
+  // DataChannel 单条消息上限是 SCTP maxMessageSize（Chromium 为 256KB），
+  // 剪贴板按 JSON 序列化后的 UTF-8 字节限制在 200KB，超出不同步并提示
+  var CLIP_MAX = 200 * 1024;
+  var FILE_PAUSE_KEY = '__edFilePaused';
 
   // 画质预设：smooth=2Mbps/30fps/≤1280 宽，balanced=5Mbps/30fps/≤1920 宽，hd=12Mbps/60fps/原始
   var QUALITY = {
@@ -105,6 +108,29 @@
     };
   }
 
+  /** {t:'clip', text} 序列化后是否在单条消息上限内 */
+  function clipFits(text) {
+    if (typeof text !== 'string') return false;
+    if (text.length > CLIP_MAX) return false;
+    return byteLength(JSON.stringify({ t: 'clip', text: text })) <= CLIP_MAX;
+  }
+
+  /** 接收端写盘跟不上时会发 file-pause / file-resume，发送端据此暂停 */
+  function setFilePaused(dc, paused) {
+    if (!dc) return;
+    dc[FILE_PAUSE_KEY] = !!paused;
+    if (!paused && dc.__edResume) { var r = dc.__edResume; dc.__edResume = null; r(); }
+  }
+
+  function waitResumed(dc) {
+    return new Promise(function (resolve, reject) {
+      if (!dc[FILE_PAUSE_KEY]) { resolve(); return; }
+      function fail() { dc.removeEventListener('close', fail); reject(new Error('通道已关闭')); }
+      dc.__edResume = function () { dc.removeEventListener('close', fail); resolve(); };
+      dc.addEventListener('close', fail);
+    });
+  }
+
   /** 等待 DataChannel 缓冲降到阈值以下 */
   function waitBufferedLow(dc) {
     return new Promise(function (resolve, reject) {
@@ -146,6 +172,7 @@
       var block = await file.slice(sent, blockEnd).arrayBuffer();
       for (var off = 0; off < block.byteLength; off += CHUNK_SIZE) {
         if (dc.readyState !== 'open') throw new Error('连接已断开');
+        if (dc[FILE_PAUSE_KEY]) await waitResumed(dc);
         if (dc.bufferedAmount > HIGH_WATER) await waitBufferedLow(dc);
         var piece = block.slice(off, Math.min(block.byteLength, off + CHUNK_SIZE));
         dc.send(piece);
@@ -326,6 +353,8 @@
     HIGH_WATER: HIGH_WATER,
     LOW_WATER: LOW_WATER,
     CLIP_MAX: CLIP_MAX,
+    clipFits: clipFits,
+    setFilePaused: setFilePaused,
     QUALITY: QUALITY,
     isQuality: isQuality,
     formatId: formatId,

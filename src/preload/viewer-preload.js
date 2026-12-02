@@ -20,6 +20,10 @@ contextBridge.exposeInMainWorld('easydesk', {
   // 订阅后主进程才开始投递（之前收到的 challenge 等消息会排队补发）
   onSignal: (cb) => subscribe('session:signal', cb, () => ipcRenderer.send('session:subscribe')),
   close: (reason) => ipcRenderer.send('viewer:close', typeof reason === 'string' ? reason : 'closed'),
+  // viewer 本地判定会话结束（ICE 失败、超时等）：主进程通知对方并结束会话，窗口保留
+  ended: (reason) => ipcRenderer.send('viewer:ended', typeof reason === 'string' ? reason : 'closed'),
+  // 进入远程画面时为 true：本地菜单快捷键（Cmd+Q/W 等）转发给远端；其它阶段为 false，保证能 ⌘V 粘贴验证码
+  setCaptureKeys: (v) => ipcRenderer.send('viewer:setCaptureKeys', !!v),
   setTitle: (title) => ipcRenderer.send('viewer:setTitle', String(title)),
   readClipboard: () => ipcRenderer.invoke('clip:read'),
   writeClipboard: (text) => ipcRenderer.invoke('clip:write', text),

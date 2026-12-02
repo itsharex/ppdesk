@@ -11,10 +11,11 @@
     "server": "node server/index.js",
     "test": "node --test \"test/unit/*.test.js\" && npm --prefix server test",
     "e2e": "node test/e2e/run.mjs",
-    "dist:mac": "electron-builder --mac",
+    "dist:mac": "electron-builder --mac && node scripts/verify-mac-sign.js",
     "dist:win": "electron-builder --win --x64",
     "dist": "electron-builder --mac --win",
-    "dist:win:zip": "electron-builder --win zip --x64"
+    "dist:win:zip": "electron-builder --win zip --x64",
+    "verify:mac-sign": "node scripts/verify-mac-sign.js"
   },
   "dependencies": {
     "@nut-tree-fork/nut-js": "^4.2.6"
@@ -62,7 +63,7 @@
       "gatekeeperAssess": false,
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist",
-      "identity": null,
+      "identity": "-",
       "extendInfo": {
         "NSScreenCaptureUsageDescription": "易连远程需要录制屏幕，才能把本机画面发送给正在协助你的伙伴。",
         "NSAppleEventsUsageDescription": "易连远程需要控制键盘和鼠标，伙伴才能远程操作本机。",

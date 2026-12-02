@@ -8,23 +8,29 @@ const path = require('path');
 const { app, BrowserWindow, dialog, screen } = require('electron');
 const input = require('./input');
 const auth = require('./auth');
+const devflags = require('./devflags');
 const { sanitizeFileName } = require('./filename');
 
 const RENDERER_DIR = path.join(__dirname, '..', 'renderer');
 const PRELOAD_DIR = path.join(__dirname, '..', 'preload');
 
-const AUTO_ACCEPT = process.env.EASYDESK_AUTO_ACCEPT === '1';
-const SHOW_HOST = process.env.EASYDESK_SHOW_HOST === '1';
+// 测试开关只在开发构建生效（见 devflags.js）
+const AUTO_ACCEPT = devflags.AUTO_ACCEPT;
+const SHOW_HOST = devflags.SHOW_HOST;
 
 const MAX_HOST_SESSIONS = 3;
 const MAX_HOST_PENDING = 10;
+const MAX_PENDING_PER_PEER = 2; // 同一控制端 ID 同时待验证的会话数
 const MAX_CONTROLLER_PENDING = 5;
 const MAX_ATTEMPTS_PER_CONN = 5;
 const FAIL_WINDOW_MS = 10 * 60 * 1000;
 const FAIL_LIMIT = 10;
 const LOCK_MS = 10 * 60 * 1000;
+// 全局失败计数（与对方 ID 无关，防止换 ID 绕过锁定）：10 分钟内累计失败 20 次，暂停接受所有连接 10 分钟
+const GLOBAL_FAIL_LIMIT = 20;
+const GLOBAL_LOCK_MS = 10 * 60 * 1000;
 const CONFIRM_TIMEOUT_MS = 30 * 1000;
-const AUTH_TIMEOUT_MS = 5 * 60 * 1000;
+const AUTH_TIMEOUT_MS = 2 * 60 * 1000; // 待验证会话最长保留时间（防止占满名额）
 const CONNECT_TIMEOUT_MS = 30 * 1000;
 const PRESENCE_INTERVAL_MS = 30 * 1000;
 const MAX_QUEUE = 500;
@@ -34,6 +40,9 @@ const MAX_FILE_SIZE = 100 * 1024 * 1024 * 1024;
 
 // 渲染进程不能伪造的 signal 类型（由主进程生成）
 const RESERVED_KINDS = new Set(['challenge', 'auth', 'auth-result']);
+// 渲染进程允许发出的 signal 类型
+const VIEWER_KINDS = new Set(['answer', 'ice', 'hangup']);
+const HOST_KINDS = new Set(['offer', 'ice', 'hangup']);
 
 const OVERLAY_W = 560;
 const OVERLAY_H = 48;
@@ -49,6 +58,20 @@ function strOr(v, max, def = '') {
 }
 function validPeerPlatform(p) {
   return p === 'mac' || p === 'win' || p === 'linux' ? p : '';
+}
+
+let adminCache = null;
+/** Windows：当前进程是否以管理员身份运行（net session 只有管理员能成功） */
+function isWindowsAdmin() {
+  if (process.platform !== 'win32') return false;
+  if (adminCache !== null) return adminCache;
+  try {
+    require('child_process').execFileSync('net', ['session'], { stdio: 'ignore', windowsHide: true, timeout: 3000 });
+    adminCache = true;
+  } catch (_) {
+    adminCache = false;
+  }
+  return adminCache;
 }
 
 function baseWebPreferences(preloadName, extra) {
@@ -80,6 +103,9 @@ class SessionManager extends EventEmitter {
     this.wcRoles = new Map(); // webContents.id -> { role, sess }
     this.failures = new Map(); // controllerId -> [ts]
     this.locks = new Map(); // controllerId -> until
+    this.globalFailures = []; // ts（所有控制端）
+    this.globalLockUntil = 0;
+    this.pendingByes = []; // 信令离线时没发出去的 bye，重新上线后补发
     this.presence = Object.create(null); // id -> boolean
     this.presenceWaiters = [];
     this.overlay = null;
@@ -117,7 +143,16 @@ class SessionManager extends EventEmitter {
   }
 
   _sendBye(connId, reason) {
-    return this.signaling.send({ type: 'bye', connId, reason: reason || 'closed' });
+    const msg = { type: 'bye', connId, reason: reason || 'closed' };
+    if (this.signaling.send(msg)) return true;
+    // 信令暂时离线：记下来，重新上线后补发，避免服务器和对端残留会话
+    if (this.pendingByes.length < 100) this.pendingByes.push(msg);
+    return false;
+  }
+
+  /** 被控端全局锁定信息（主界面提示用） */
+  getHostLock() {
+    return this.globalLockUntil > Date.now() ? { until: this.globalLockUntil } : null;
   }
 
   // =================== 服务器消息入口 ===================
@@ -149,9 +184,42 @@ class SessionManager extends EventEmitter {
     }
   }
 
-  /** 信令断开：服务器侧会话已失效，本地全部结束 */
+  /**
+   * 信令断开：还没建立的会话无法继续（验证/协商都依赖信令），直接结束；
+   * 已建立的会话走 WebRTC 点对点，不依赖信令，保留（服务器对短暂掉线有宽限期）。
+   */
   onSignalingOffline() {
-    this.endAll('server-offline', false);
+    for (const c of Array.from(this.controllers.values())) {
+      if (c.state !== 'ended' && c.state !== 'active') {
+        this._deliverViewer(c, { kind: 'connect-error', reason: 'server-offline' });
+        this._endController(c, 'server-offline', false);
+      }
+    }
+    for (const h of Array.from(this.hosts.values())) {
+      if (h.state !== 'active') this._endHost(h, 'server-offline', false);
+    }
+  }
+
+  /** 信令重新上线（已注册）：补发离线期间的 bye，并告诉服务器哪些会话仍然有效 */
+  onSignalingOnline() {
+    const byes = this.pendingByes;
+    this.pendingByes = [];
+    for (const m of byes) this.signaling.send(m);
+    for (const h of this.hosts.values()) {
+      if (h.state === 'active') this.signaling.send({ type: 'session-active', connId: h.connId });
+    }
+  }
+
+  /** 关闭「允许他人远程协助」：立即结束所有被控会话（含待验证、待确认、进行中） */
+  onAllowRemoteDisabled() {
+    for (const h of Array.from(this.hosts.values())) {
+      if (h.state === 'active') {
+        this._endHost(h, 'host-disabled', true);
+      } else {
+        this._sendSignal(h.connId, { kind: 'auth-result', ok: false, reason: 'disabled' });
+        this._endHost(h, 'disabled', true);
+      }
+    }
   }
 
   endAll(reason, sendBye) {
@@ -195,6 +263,9 @@ class SessionManager extends EventEmitter {
       peerPlatform: known ? known.platform : '',
       state: 'connecting',
       nonce: null,
+      ys: null, // 被控端 SPAKE2 份额
+      pakeKeys: null, // 提交验证码后按验证方式算出的候选会话密钥
+      key: null, // 认证通过后确定的会话密钥（用于校验 DTLS 指纹）
       startedAt: 0,
       win: null,
       queue: [],
@@ -211,6 +282,9 @@ class SessionManager extends EventEmitter {
   _startControllerConnect(c) {
     c.state = 'connecting';
     c.nonce = null;
+    c.ys = null;
+    c.pakeKeys = null;
+    c.key = null;
     c.startedAt = 0;
     clearTimeout(c.timer);
     c.timer = setTimeout(() => {
@@ -260,8 +334,32 @@ class SessionManager extends EventEmitter {
     const wc = win.webContents;
     const wcId = wc.id;
     this.wcRoles.set(wcId, { role: 'viewer', sess: c });
-    // viewer 获得焦点时 Cmd+Q / Cmd+W 等也转发给远端，不触发本地菜单
-    wc.setIgnoreMenuShortcuts(true);
+    // 只有进入远程画面后才忽略本地菜单快捷键（Cmd+Q / Cmd+W 等转发给远端），
+    // 验证码阶段保留，mac 上 ⌘V 粘贴验证码依赖「编辑」菜单。由 viewer 通过 setCaptureKeys 切换。
+    wc.setIgnoreMenuShortcuts(false);
+    // 远控进行中关闭窗口（窗口关闭按钮、Windows 上的 Alt+F4）先确认，避免误断开
+    win.on('close', (e) => {
+      if (c.state !== 'active' || c.allowClose) return;
+      e.preventDefault();
+      if (c.closePrompt) return;
+      c.closePrompt = true;
+      dialog
+        .showMessageBox(win, {
+          type: 'question',
+          buttons: ['取消', '断开'],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+          title: '断开远程控制',
+          message: `要断开与 ${c.peerName ? c.peerName + '（' + fmtId(c.peerId) + '）' : fmtId(c.peerId)} 的远程控制吗？`,
+          detail: process.platform === 'win32' ? 'Alt+F4 等系统快捷键会作用在本机窗口；要关闭对方的窗口，请用工具栏「快捷键」菜单发送。' : '',
+        })
+        .then((r) => {
+          c.closePrompt = false;
+          if (r.response === 1) this.viewerClose(c, 'user');
+        })
+        .catch(() => { c.closePrompt = false; });
+    });
 
     win.once('ready-to-show', () => win.show());
     const sendFocus = (v) => { if (!win.isDestroyed() && !wc.isDestroyed()) wc.send('viewer:focus', v); };
@@ -323,8 +421,11 @@ class SessionManager extends EventEmitter {
     switch (data.kind) {
       case 'challenge': {
         if (typeof data.nonce !== 'string' || !/^[0-9a-f]{16,128}$/i.test(data.nonce)) return;
+        if (c.state !== 'connecting' && c.state !== 'auth') return;
         clearTimeout(c.timer);
         c.nonce = data.nonce;
+        c.ys = isPlainObject(data.ys) ? data.ys : null;
+        c.pakeKeys = null;
         if (typeof data.hostName === 'string' && data.hostName) c.peerName = data.hostName.slice(0, 64);
         const pf = validPeerPlatform(data.hostPlatform);
         if (pf) c.peerPlatform = pf;
@@ -342,7 +443,19 @@ class SessionManager extends EventEmitter {
         if (!out.ok) {
           out.reason = strOr(data.reason, 32, 'bad-code');
           if (Number.isFinite(data.remaining)) out.remaining = data.remaining;
-        } else if (c.state === 'auth') {
+          c.pakeKeys = null;
+        } else {
+          if (c.state !== 'auth') return;
+          // 被控端必须证明自己也知道验证码（SPAKE2 确认值），否则可能是冒充的被控端
+          const key = auth.viewerFinish(c.pakeKeys, data.via, data.confirm);
+          c.pakeKeys = null;
+          if (!key) {
+            this.log('被控端确认值校验失败，可能遭到中间人攻击', c.connId);
+            this._sendBye(c.connId, 'insecure');
+            this._endController(c, 'insecure', true);
+            return;
+          }
+          c.key = key;
           c.state = 'active';
           c.startedAt = Date.now();
           this._changed();
@@ -350,7 +463,20 @@ class SessionManager extends EventEmitter {
         this._deliverViewer(c, out);
         return;
       }
+      case 'offer': {
+        if (c.state !== 'active' || !c.key) return;
+        if (!auth.verifyFingerprintMac(c.key, 'offer', data.sdp, data.fmac)) {
+          this.log('offer 的 DTLS 指纹校验失败，可能遭到中间人攻击', c.connId);
+          this._sendBye(c.connId, 'insecure');
+          this._endController(c, 'insecure', true);
+          return;
+        }
+        this._deliverViewer(c, { kind: 'offer', sdp: data.sdp });
+        return;
+      }
       default:
+        // 其余消息（ice / hangup / toast 等）只在认证通过后转给 viewer
+        if (c.state !== 'active') return;
         this._deliverViewer(c, data);
     }
   }
@@ -377,17 +503,44 @@ class SessionManager extends EventEmitter {
 
   viewerSubmitCode(c, code) {
     if (c.state !== 'auth' || !c.nonce) return;
-    const proof = auth.computeProof(c.nonce, code);
-    this._sendSignal(c.connId, { kind: 'auth', proof });
+    const ctx = { nonce: c.nonce, hostId: c.peerId, viewerId: this.store.get('deviceId') || '' };
+    const r = auth.viewerRespond(c.ys, code, ctx);
+    c.nonce = null; // 每个 challenge 只提交一次，失败后被控端会发新的
+    // 对方没有可用的验证方式（如仅固定密码但未设置）时也发一次空的 auth，让对方按失败处理并提示
+    c.pakeKeys = r ? r.keys : null;
+    this._sendSignal(c.connId, { kind: 'auth', xs: r ? r.msg.xs : {}, tags: r ? r.msg.tags : {} });
   }
 
   viewerSendSignal(c, data) {
     if (c.state === 'ended') return;
-    if (!this._validOutgoing(data)) return;
+    if (!this._validOutgoing(data, VIEWER_KINDS)) return;
+    if (data.kind === 'answer') {
+      if (c.state !== 'active' || !c.key) return;
+      const fmac = auth.fingerprintMac(c.key, 'answer', data.sdp);
+      if (!fmac) return;
+      data = { kind: 'answer', sdp: data.sdp, fmac };
+    } else if (data.kind !== 'hangup' && c.state !== 'active') {
+      return;
+    }
     this._sendSignal(c.connId, data);
   }
 
+  /** viewer 自己判定会话结束（ICE 失败、超时等）：通知对方并结束，窗口保留以便「重新连接」 */
+  viewerEnded(c, reason) {
+    if (c.state === 'ended') return;
+    this._sendBye(c.connId, reason || 'closed');
+    input.endSession(c.connId);
+    this._endController(c, reason, false);
+  }
+
+  /** 进入/离开远程画面：只有远程画面阶段才把 Cmd+Q / Cmd+W 等本地菜单快捷键转发给远端 */
+  viewerSetCaptureKeys(c, on) {
+    const win = c.win;
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.setIgnoreMenuShortcuts(!!on);
+  }
+
   viewerClose(c, reason) {
+    c.allowClose = true;
     if (c.state !== 'ended') {
       this._sendBye(c.connId, reason || 'closed');
       this._endController(c, reason, false);
@@ -405,9 +558,10 @@ class SessionManager extends EventEmitter {
     this.emit('devices');
   }
 
-  _validOutgoing(data) {
+  _validOutgoing(data, allowed) {
     if (!isPlainObject(data) || typeof data.kind !== 'string' || data.kind.length > 32) return false;
     if (RESERVED_KINDS.has(data.kind)) return false;
+    if (allowed && !allowed.has(data.kind)) return false;
     let size;
     try {
       size = Buffer.byteLength(JSON.stringify(data));
@@ -441,15 +595,25 @@ class SessionManager extends EventEmitter {
       this._rejectIncoming(connId, 'disabled');
       return;
     }
-    const until = this.locks.get(from);
-    if (until && until > Date.now()) {
+    if (this._isLocked(from)) {
       this._rejectIncoming(connId, 'locked');
       return;
     }
-    if (until) this.locks.delete(from);
-    if (this._hostCount(['active']) >= MAX_HOST_SESSIONS || this._hostCount(['challenge', 'confirming']) >= MAX_HOST_PENDING) {
+    if (this._hostCount(['active']) >= MAX_HOST_SESSIONS) {
       this._rejectIncoming(connId, 'busy');
       return;
+    }
+    // 同一控制端最多 MAX_PENDING_PER_PEER 个待验证会话：再来新的就结束它最早的那个（通常是重连遗留）
+    const samePeer = Array.from(this.hosts.values()).filter((x) => x.peerId === from && x.state === 'challenge');
+    if (samePeer.length >= MAX_PENDING_PER_PEER) this._evictPending(samePeer[0]);
+    // 总名额满时淘汰最早的、还没提交过验证码的会话，而不是拒绝新来的（防止被人占满名额）
+    if (this._hostCount(['challenge', 'confirming']) >= MAX_HOST_PENDING) {
+      const victim = Array.from(this.hosts.values()).find((x) => x.state === 'challenge' && x.attempts === 0);
+      if (!victim) {
+        this._rejectIncoming(connId, 'busy');
+        return;
+      }
+      this._evictPending(victim);
     }
 
     const h = {
@@ -459,6 +623,8 @@ class SessionManager extends EventEmitter {
       peerPlatform: validPeerPlatform(msg.fromPlatform),
       state: 'challenge',
       nonce: null,
+      pake: null, // SPAKE2 本地秘密（每个 challenge 一份）
+      key: null, // 认证通过后的会话密钥（用于校验 DTLS 指纹）
       attempts: 0,
       startedAt: 0,
       ready: false,
@@ -476,53 +642,117 @@ class SessionManager extends EventEmitter {
     this._sendChallenge(h);
   }
 
+  _evictPending(h) {
+    this._sendSignal(h.connId, { kind: 'auth-result', ok: false, reason: 'busy' });
+    this._endHost(h, 'busy', true);
+  }
+
+  /** 当前可用的验证码：[{type, code}] */
+  _candidateCodes() {
+    const mode = this.store.get('verifyMode');
+    const list = [];
+    if (mode === 'temp' || mode === 'both') {
+      const t = this.store.get('tempCode');
+      if (t) list.push({ type: 'temp', code: t });
+    }
+    if (mode === 'fixed' || mode === 'both') {
+      const pw = this.store.getFixedPassword();
+      if (pw) list.push({ type: 'fixed', code: pw });
+    }
+    return list;
+  }
+
   _sendChallenge(h) {
     h.nonce = auth.newNonce();
+    const { ys, secrets } = auth.hostStart(this._candidateCodes());
+    h.pake = secrets;
     this._sendSignal(h.connId, {
       kind: 'challenge',
       nonce: h.nonce,
+      ys,
       hostName: this.store.get('deviceName'),
       hostPlatform: input.HOST_PLATFORM,
     });
   }
 
-  _verifyProof(nonce, proof) {
-    const mode = this.store.get('verifyMode');
-    const codes = [];
-    if (mode === 'temp' || mode === 'both') codes.push(this.store.get('tempCode'));
-    if (mode === 'fixed' || mode === 'both') {
-      const pw = this.store.getFixedPassword();
-      if (pw) codes.push(pw);
-    }
-    return auth.verifyProof(nonce, proof, codes);
+  _isLocked(peerId) {
+    const now = Date.now();
+    if (this.globalLockUntil > now) return true;
+    const until = this.locks.get(peerId);
+    if (until && until > now) return true;
+    if (until) this.locks.delete(peerId);
+    return false;
   }
 
+  /** 记录一次失败；返回 'peer' / 'global' 表示触发了锁定 */
   _recordFailure(peerId) {
     const now = Date.now();
     const list = (this.failures.get(peerId) || []).filter((t) => now - t < FAIL_WINDOW_MS);
     list.push(now);
     this.failures.set(peerId, list);
+    this.globalFailures = this.globalFailures.filter((t) => now - t < FAIL_WINDOW_MS);
+    this.globalFailures.push(now);
+    if (this.globalFailures.length >= GLOBAL_FAIL_LIMIT) {
+      this.globalFailures = [];
+      this.globalLockUntil = now + GLOBAL_LOCK_MS;
+      this.log('验证失败次数过多，暂停接受远程连接至', new Date(this.globalLockUntil).toLocaleString());
+      clearTimeout(this.globalLockTimer);
+      this.globalLockTimer = setTimeout(() => this._changed(), GLOBAL_LOCK_MS + 500);
+      this._lockOut(null);
+      this._changed();
+      return 'global';
+    }
     if (list.length >= FAIL_LIMIT) {
       this.locks.set(peerId, now + LOCK_MS);
       this.failures.delete(peerId);
-      return true;
+      this._lockOut(peerId);
+      return 'peer';
     }
-    return false;
+    return null;
+  }
+
+  /** 锁定后结束对应（peerId 为 null 时是全部）还在验证中的会话 */
+  _lockOut(peerId) {
+    for (const x of Array.from(this.hosts.values())) {
+      if (x.state !== 'challenge' && x.state !== 'confirming') continue;
+      if (peerId && x.peerId !== peerId) continue;
+      this._sendSignal(x.connId, { kind: 'auth-result', ok: false, reason: 'locked' });
+      this._endHost(x, 'locked', true);
+    }
   }
 
   async _onHostAuth(h, data) {
     if (h.state !== 'challenge') return;
-    if (typeof data.proof !== 'string' || !/^[0-9a-f]{64}$/i.test(data.proof)) return;
-    h.attempts++;
+    if (!isPlainObject(data.xs) || !isPlainObject(data.tags)) return;
     const nonce = h.nonce;
+    const pake = h.pake;
+    if (!nonce || !pake) return;
     h.nonce = null; // 每个 nonce 只能用一次
-    if (!nonce) return;
+    h.pake = null;
+    h.attempts++;
 
-    if (!this._verifyProof(nonce, data.proof)) {
+    if (!this.store.get('allowRemote')) {
+      this._sendSignal(h.connId, { kind: 'auth-result', ok: false, reason: 'disabled' });
+      this._endHost(h, 'disabled', true);
+      return;
+    }
+    if (this._isLocked(h.peerId)) {
+      this._sendSignal(h.connId, { kind: 'auth-result', ok: false, reason: 'locked' });
+      this._endHost(h, 'locked', true);
+      return;
+    }
+
+    let result = auth.hostVerify(pake, data, { nonce, hostId: this.store.get('deviceId') || '', viewerId: h.peerId });
+    // 发出 challenge 之后验证码被刷新或验证方式被修改：旧码作废
+    if (result.ok && !this._candidateCodes().some((c) => c.type === result.type && c.code === result.code)) result = { ok: false };
+
+    if (!result.ok) {
       const locked = this._recordFailure(h.peerId);
       if (locked) {
-        this._sendSignal(h.connId, { kind: 'auth-result', ok: false, reason: 'locked' });
-        this._endHost(h, 'locked', true);
+        if (h.state !== 'ended') {
+          this._sendSignal(h.connId, { kind: 'auth-result', ok: false, reason: 'locked' });
+          this._endHost(h, 'locked', true);
+        }
         return;
       }
       const remaining = Math.max(0, MAX_ATTEMPTS_PER_CONN - h.attempts);
@@ -553,6 +783,11 @@ class SessionManager extends EventEmitter {
         this._endHost(h, 'rejected', true);
         return;
       }
+      if (!this.store.get('allowRemote')) {
+        this._sendSignal(h.connId, { kind: 'auth-result', ok: false, reason: 'disabled' });
+        this._endHost(h, 'disabled', true);
+        return;
+      }
       if (this._hostCount(['active']) >= MAX_HOST_SESSIONS) {
         this._sendSignal(h.connId, { kind: 'auth-result', ok: false, reason: 'busy' });
         this._endHost(h, 'busy', true);
@@ -562,8 +797,11 @@ class SessionManager extends EventEmitter {
 
     clearTimeout(h.timer);
     h.state = 'active';
+    h.key = result.key;
     h.startedAt = Date.now();
-    this._sendSignal(h.connId, { kind: 'auth-result', ok: true });
+    this._sendSignal(h.connId, { kind: 'auth-result', ok: true, via: result.type, confirm: auth.hostConfirm(result.key) });
+    // 告诉服务器会话已建立（不再计入控制端「未完成会话」上限；信令短暂掉线时保留）
+    this.signaling.send({ type: 'session-active', connId: h.connId });
     this._createHostWindow(h);
     this._changed();
   }
@@ -617,7 +855,7 @@ class SessionManager extends EventEmitter {
       skipTaskbar: !SHOW_HOST,
       webPreferences: baseWebPreferences('host-preload.js', {
         backgroundThrottling: false,
-        additionalArguments: process.env.EASYDESK_FAKE_SCREEN === '1' ? ['--easydesk-fake-screen'] : [],
+        additionalArguments: devflags.FAKE_SCREEN ? ['--easydesk-fake-screen'] : [],
       }),
     });
     h.win = win;
@@ -649,8 +887,23 @@ class SessionManager extends EventEmitter {
       this._onHostAuth(h, data).catch((e) => this.log('认证处理异常', e));
       return;
     }
+    if (data.kind === 'hangup' && h.state !== 'active') {
+      // 控制端在验证阶段放弃（超时、关闭等）：立即释放待验证名额
+      this._endHost(h, strOr(data.reason, 64, 'peer-closed') || 'peer-closed', true);
+      return;
+    }
     if (h.state !== 'active') return;
     if (RESERVED_KINDS.has(data.kind)) return;
+    if (data.kind === 'answer') {
+      if (!h.key || !auth.verifyFingerprintMac(h.key, 'answer', data.sdp, data.fmac)) {
+        this.log('answer 的 DTLS 指纹校验失败，可能遭到中间人攻击', h.connId);
+        this._endHost(h, 'insecure', true);
+        return;
+      }
+      data = { kind: 'answer', sdp: data.sdp };
+    } else if (data.kind === 'offer') {
+      return; // 被控端不接受 offer
+    }
     this._deliverHost(h, data);
   }
 
@@ -697,7 +950,17 @@ class SessionManager extends EventEmitter {
 
   hostSendSignal(h, data) {
     if (h.state !== 'active') return;
-    if (!this._validOutgoing(data)) return;
+    if (!this._validOutgoing(data, HOST_KINDS)) return;
+    if (data.kind === 'offer') {
+      // 用会话密钥给本端 DTLS 指纹做 MAC，控制端校验后才会接受这个 offer
+      const fmac = h.key ? auth.fingerprintMac(h.key, 'offer', data.sdp) : null;
+      if (!fmac) {
+        this.log('offer 缺少 DTLS 指纹，已拒绝发送', h.connId);
+        this._endHost(h, 'insecure', true);
+        return;
+      }
+      data = { kind: 'offer', sdp: data.sdp, fmac };
+    }
     this._sendSignal(h.connId, data);
   }
 
@@ -714,8 +977,19 @@ class SessionManager extends EventEmitter {
 
   hostSessionReady(h) {
     if (h.state !== 'active') return;
+    const first = !h.ready;
     h.ready = true;
     this._updateOverlay();
+    if (first && process.platform === 'win32') {
+      // UIPI：普通权限进程无法操作管理员窗口和 UAC 安全桌面，注入会被系统静默丢弃
+      const admin = isWindowsAdmin();
+      if (!admin) {
+        this._deliverHost(h, {
+          kind: 'toast',
+          msg: '提示：对方电脑弹出 UAC 授权框或前台是管理员程序时，无法远程操作（画面也可能暂停）。请让对方手动处理，或以管理员身份运行易连远程。',
+        });
+      }
+    }
   }
 
   hostClose(h, reason) {
@@ -726,7 +1000,7 @@ class SessionManager extends EventEmitter {
     if (h.state !== 'active') return { ok: false };
     if (h.files.has(id) || h.files.size >= MAX_OPEN_FILES) return { ok: false };
     if (size < 0 || size > MAX_FILE_SIZE) return { ok: false };
-    const dir = process.env.EASYDESK_DOWNLOAD_DIR ? path.resolve(process.env.EASYDESK_DOWNLOAD_DIR) : app.getPath('downloads');
+    const dir = devflags.DOWNLOAD_DIR ? path.resolve(devflags.DOWNLOAD_DIR) : app.getPath('downloads');
     const safe = sanitizeFileName(name);
     const ext = path.extname(safe);
     const base = safe.slice(0, safe.length - ext.length);
@@ -832,7 +1106,15 @@ class SessionManager extends EventEmitter {
   _updateOverlay() {
     const list = this.getOverlaySessions();
     if (!list.length) {
-      if (this.overlay && !this.overlay.isDestroyed()) this.overlay.destroy();
+      if (this.overlay && !this.overlay.isDestroyed()) {
+        // mac：setVisibleOnAllWorkspaces(visibleOnFullScreen) 会把进程切成 UIElement（隐藏 Dock 和菜单栏），
+        // 销毁前设回去，Electron 会恢复 Dock 图标和应用菜单
+        if (process.platform === 'darwin') {
+          try { this.overlay.setVisibleOnAllWorkspaces(false); } catch (_) { /* ignore */ }
+          try { if (app.dock && !app.dock.isVisible()) Promise.resolve(app.dock.show()).catch(() => {}); } catch (_) { /* ignore */ }
+        }
+        this.overlay.destroy();
+      }
       this.overlay = null;
       return;
     }
@@ -956,7 +1238,8 @@ class SessionManager extends EventEmitter {
 
   destroy() {
     clearInterval(this.presenceTimer);
+    clearTimeout(this.globalLockTimer);
   }
 }
 
-module.exports = { SessionManager, sanitizeFileName, RENDERER_DIR, PRELOAD_DIR };
+module.exports = { SessionManager, sanitizeFileName, isWindowsAdmin, RENDERER_DIR, PRELOAD_DIR };

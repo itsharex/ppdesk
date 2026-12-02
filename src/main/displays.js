@@ -2,7 +2,7 @@
 // 显示器枚举：desktopCapturer 源与 screen.getAllDisplays() 按 display_id 对应。
 const { desktopCapturer, screen } = require('electron');
 
-const FAKE = process.env.EASYDESK_FAKE_SCREEN === '1';
+const FAKE = require('./devflags').FAKE_SCREEN;
 const FAKE_DISPLAY = Object.freeze({
   id: 'fake-1',
   name: 'Fake Display',

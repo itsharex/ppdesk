@@ -13,7 +13,7 @@
 
 - 技术栈：Electron 45（纯 JS，CommonJS，无打包器、无 TypeScript、无前端框架），`@nut-tree-fork/nut-js` 注入鼠标键盘，`ws` 作信令服务器。
 - 信令连接放在**主进程**（Node 22 自带全局 `WebSocket`，直接用它，不用 ws 包），主进程是消息路由中心；WebRTC 只在渲染进程（viewer 窗口 / host 窗口）里跑。
-- 服务器**不知道验证码**：验证在被控端用挑战-应答完成。
+- 服务器**不知道验证码**：验证在被控端用 SPAKE2 口令认证完成，协商出的会话密钥再绑定双方 DTLS 指纹（见第 4 节），服务器或网络中间人无法离线穷举验证码，也无法在认证后替换 offer/answer 劫持会话。
 
 ## 2. 目录结构（谁负责哪些文件）
 
@@ -53,7 +53,9 @@ easydesk/
 | `EASYDESK_SHOW_HOST=1` | host 窗口可见（调试） |
 | `EASYDESK_DOWNLOAD_DIR` | 覆盖接收文件的保存目录（默认系统「下载」目录），e2e 测试用 |
 
-服务端：`PORT`（默认 7788）、`HOST`（默认 0.0.0.0）、`DATA_FILE`（默认 `./data/devices.json`）、`ICE_SERVERS`（JSON 数组，默认 `[{"urls":"stun:stun.l.google.com:19302"},{"urls":"stun:stun.qq.com:3478"}]`）、`TURN_URL`/`TURN_USER`/`TURN_PASS`（可选，追加到 iceServers）。
+`EASYDESK_FAKE_SCREEN`、`EASYDESK_FAKE_INPUT`、`EASYDESK_AUTO_ACCEPT`、`EASYDESK_SHOW_HOST`、`EASYDESK_DOWNLOAD_DIR` 只在开发构建（`app.isPackaged === false`）生效，正式安装包里忽略。`EASYDESK_SERVER` 生效时界面会标明「由环境变量锁定」。
+
+服务端：`PORT`（默认 7788）、`HOST`（默认 0.0.0.0）、`DATA_FILE`（默认 `./data/devices.json`）、`TRUST_PROXY=1`（只在直连方是回环/私网地址时读 `X-Forwarded-For` 的**最后一个**地址）、`NEW_ID_PER_IP_PER_HOUR`（默认 20）、`MAX_CONN_PER_IP`（默认 200）、`MAX_CONNECTIONS`（默认 20000）、`DEVICE_TTL_DAYS`（默认 180，超过这么久没上线的设备记录被清理）、`ICE_SERVERS`（JSON 数组，默认 `[{"urls":"stun:stun.l.google.com:19302"},{"urls":"stun:stun.qq.com:3478"}]`）、`TURN_URL`/`TURN_USER`/`TURN_PASS`（可选，追加到 iceServers）。
 
 ## 4. 信令协议（WebSocket，JSON 文本帧，单条 ≤ 64KB）
 
@@ -61,7 +63,8 @@ easydesk/
 | type | 字段 | 说明 |
 |---|---|---|
 | `register` | `deviceId?`, `deviceKey?`, `name`, `platform`('mac'\|'win'\|'linux'), `version` | 首次不带 id/key；服务器分配 9 位数字 ID（首位非 0，不重复）和 32 字节随机 deviceKey(hex)。之后带上，服务器校验 sha256(key) 与存档一致才认这个 ID；不一致或不存在 → 分配新 ID。同一 ID 新连接上线时踢掉旧连接（给旧连接发 `kicked` 后关闭）。 |
-| `connect` | `targetId`, `connId` | 控制端请求。connId 由控制端生成（uuid）。服务器检查目标在线；建立会话记录 `{connId, a: 控制端id, b: 被控端id}`，转发 `incoming` 给被控端。每个控制端同时最多 5 个未完成会话；每 IP 每分钟最多 30 次 connect。 |
+| `connect` | `targetId`, `connId` | 控制端请求。connId 由控制端生成（uuid）。服务器检查目标在线；建立会话记录 `{connId, a: 控制端id, b: 被控端id}`，转发 `incoming` 给被控端。每个控制端同时最多 5 个未完成会话（已建立的不算）、最多 20 个会话（超出 reason `'too-many-sessions'`）；每 IP 每分钟最多 30 次 connect。 |
+| `session-active` | `connId` | 被控端验证通过后发送，服务器把会话标记为「已建立」（只认被控端 b 发的）。 |
 | `signal` | `connId`, `data` | 只有该 connId 的两端可以互发，服务器原样转发给另一端（`{type:'signal', connId, from, data}`）。 |
 | `bye` | `connId`, `reason?` | 结束会话，转发 `{type:'bye', connId, from, reason}` 给另一端并删除会话。 |
 | `presence` | `ids: string[]`(≤200) | 查询在线状态 |
@@ -73,24 +76,30 @@ easydesk/
 |---|---|
 | `registered` | `deviceId`, `deviceKey`, `iceServers` |
 | `incoming` | `connId`, `from`(控制端 ID), `fromName`, `fromPlatform` |
-| `connect-error` | `connId`, `reason`: `'offline'\|'self'\|'rate-limited'\|'invalid'` |
+| `connect-error` | `connId`, `reason`: `'offline'\|'self'\|'rate-limited'\|'invalid'\|'too-many-sessions'` |
 | `signal` / `bye` | 如上 |
 | `presence` | `online: {[id]: boolean}` |
 | `kicked` | — |
 | `pong` | — |
 | `error` | `message` |
 
-任一端 WebSocket 断开 → 服务器对其所有会话给另一端发 `bye`（reason `'peer-offline'`）。服务器 30s 一次 ws ping，60s 无响应断开。
+任一端 WebSocket 断开 → 服务器对其**未建立**的会话立即给另一端发 `bye`（reason `'peer-offline'`）；**已建立**的会话（WebRTC 点对点，不依赖信令）保留 30 秒宽限期，期间同一 ID 重新注册就继续，否则再发 `bye`。被踢（kicked）时立即发。服务器 30s 一次 ws ping，60s 无响应断开。客户端信令断开时只结束未建立的会话，进行中的远控保留；离线期间没发出去的 `bye` 在重新注册后补发。
+
+服务器防滥用：每 IP 每小时最多分配 `NEW_ID_PER_IP_PER_HOUR` 个新 ID；每个连接最多 register 3 次；每连接消息令牌桶（50 条/秒，突发 200，超出断开 4008）；presence 每连接每分钟 30 次；单 IP 并发连接 / 全局连接数上限（超出关闭 1013）。
 
 ### 端到端 signal.data（经服务器转发，服务器不解析）
+
+认证用 SPAKE2（`src/main/auth.js`，乘法群 RFC 3526 group 14，M/N 由固定标签哈希到 q 阶子群）。口令标量 `w = SHA-512('EasyDesk-pw|' + type + '|' + 规整后的码) mod q`；临时码（type `temp`）去空白并转大写，固定密码（type `fixed`）**区分大小写**。会话密钥 `K = SHA-256('EasyDesk-SPAKE2-v1'|type|nonce|被控端ID|控制端ID|X|Y|Z|w)`。所有计算都在主进程，渲染进程拿不到 K。
+
 被控端收到 `incoming` 后：
-1. 若「允许他人远程协助」关闭 → 发 `{kind:'auth-result', ok:false, reason:'disabled'}` 并 bye。
-2. 否则发 `{kind:'challenge', nonce: 16字节hex, hostName, hostPlatform}`。
-3. 控制端用户输入验证码后发 `{kind:'auth', proof: sha256hex(nonce + ':' + code.toUpperCase())}`。
-4. 被控端按验证方式依次比对临时码 / 固定密码（`timingSafeEqual`）。失败 → `{kind:'auth-result', ok:false, reason:'bad-code', remaining}`，同一 connId 最多试 5 次，同一控制端 ID 10 分钟内失败 10 次则拒绝该 ID 10 分钟（reason `'locked'`）。失败时**生成新 nonce** 重发 challenge。
-5. 若开启 requireConfirm → 被控端弹系统对话框「设备 XXX 请求远程控制本机，是否允许？」（30 秒超时拒绝，reason `'rejected'`）。
-6. 成功 → `{kind:'auth-result', ok:true}`，被控端主进程创建 host 窗口，host 窗口创建 RTCPeerConnection、加视频轨、建 DataChannel，发 `{kind:'offer', sdp}`；控制端回 `{kind:'answer', sdp}`；双方 `{kind:'ice', candidate}`（candidate 为 `RTCIceCandidate.toJSON()`）。
-7. 任一方结束发服务器 `bye`。会话结束后若 `refreshAfterSession` 则被控端刷新临时码。
+1. 若「允许他人远程协助」关闭 → 发 `{kind:'auth-result', ok:false, reason:'disabled'}` 并 bye。被控端处于锁定中 → reason `'locked'`；进行中会话已满 3 个 → `'busy'`。同一控制端 ID 最多 2 个待验证会话（再来新的就结束最早的）；待验证会话总数满 10 个时淘汰最早的、还没提交过验证码的会话。待验证会话 2 分钟超时。
+2. 否则对每种当前可用的验证方式各生成 `Y = g^y·N^w`，发 `{kind:'challenge', nonce: 16字节hex, ys:{temp?: hex, fixed?: hex}, hostName, hostPlatform}`（群元素为 512 位 hex）。
+3. 控制端用户输入验证码后，主进程对 `ys` 里每种方式算 `X = g^x·M^w`、`Z = (Y/N^w)^x`、K，发 `{kind:'auth', xs:{type: hex}, tags:{type: HMAC(K,'viewer-confirm')}}`。
+4. 被控端对每种方式算 `Z = (X/M^w)^y`、K 并校验 tag（`timingSafeEqual`，同时校验群元素在子群内）。失败 → `{kind:'auth-result', ok:false, reason:'bad-code', remaining}`，同一 connId 最多试 5 次；同一控制端 ID 10 分钟内失败 10 次则拒绝该 ID 10 分钟；**不论对方 ID**，10 分钟内累计失败 20 次则暂停接受所有连接 10 分钟（reason `'locked'`，主界面提示），锁定时结束相应的待验证会话。失败时**生成新 nonce 和新 Y** 重发 challenge。发出 challenge 后验证码被刷新或验证方式被改，旧码作废。
+5. 若开启 requireConfirm → 被控端弹系统对话框「设备 XXX 请求远程控制本机，是否允许？」（30 秒超时拒绝，reason `'rejected'`）。确认返回后再检查一次「允许远程协助」。
+6. 成功 → `{kind:'auth-result', ok:true, via: type, confirm: HMAC(K,'host-confirm')}`，并向服务器发 `session-active`。控制端主进程校验 confirm，不通过 → bye（reason `'insecure'`）。被控端主进程创建 host 窗口，host 窗口创建 RTCPeerConnection、加视频轨、建 DataChannel，发 `{kind:'offer', sdp}`；**被控端主进程附加 `fmac = HMAC(K, 'fp|offer|' + SDP 中排序后的 DTLS 指纹)`**，控制端主进程校验通过才交给 viewer；控制端回 `{kind:'answer', sdp}`，同样由控制端主进程附加 `fmac`（role `answer`），被控端主进程校验。任一方校验失败 → bye（reason `'insecure'`）。双方 `{kind:'ice', candidate}`（candidate 为 `RTCIceCandidate.toJSON()`）。
+7. 渲染进程只能发：viewer `answer/ice/hangup`，host `offer/ice/hangup`；`challenge/auth/auth-result` 只由主进程生成。认证通过前，控制端主进程只把 challenge/auth-result 交给 viewer。
+8. 任一方结束发服务器 `bye`。控制端在验证阶段放弃时发 `{kind:'hangup'}`，被控端立即释放待验证名额。关闭「允许他人远程协助」会立即结束所有被控会话（进行中的 reason `'host-disabled'`）。会话结束后若 `refreshAfterSession` 则被控端刷新临时码。
 
 ## 5. DataChannel
 
@@ -102,20 +111,20 @@ host 创建两个通道：
 | 方向 | 消息 |
 |---|---|
 | C→H | `{t:'mm', x, y}` 鼠标移动，x/y 为相对当前显示器的 0..1 浮点 |
-| C→H | `{t:'md', b}` / `{t:'mu', b}` 按下/抬起，b: 0 左 1 中 2 右 |
+| C→H | `{t:'md', b, n?}` / `{t:'mu', b}` 按下/抬起，b: 0 左 1 中 2 右；n 为连击次数（`MouseEvent.detail`，2/3），mac 被控端据此注入 clickState=2 的点击才能识别双击 |
 | C→H | `{t:'wh', dx, dy}` 滚轮（像素，原始 deltaY 方向） |
 | C→H | `{t:'kd', code, key}` / `{t:'ku', code, key}` 用 `KeyboardEvent.code` |
 | C→H | `{t:'combo', keys:['ControlLeft','AltLeft','Delete']}` 组合键（Windows 下 Ctrl+Alt+Del 无法注入，忽略并回 `{t:'toast', msg}`） |
-| C→H | `{t:'clip', text}` 推送剪贴板文本到被控端 |
+| C→H | `{t:'clip', text}` 推送剪贴板文本到被控端（序列化后 ≤ 200KB，见下） |
 | C→H | `{t:'switch-display', id}` |
 | C→H | `{t:'quality', level:'smooth'\|'balanced'\|'hd'}` → host 调整 maxBitrate/maxFramerate/scaleResolutionDownBy |
 | C→H | `{t:'release-all'}` 失焦时释放所有按下的键和鼠标键 |
 | H→C | `{t:'displays', list:[{id,name,width,height,primary}], current}` 连接建立后和切换后发送 |
-| H→C | `{t:'clip', text}` 被控端剪贴板变化（host 每 1s 轮询主进程，变化才发，单条 ≤ 1MB） |
+| H→C | `{t:'clip', text}` 被控端剪贴板变化（host 每 1s 轮询主进程，变化才发）。DataChannel 单条消息上限是 SCTP maxMessageSize（Chromium 256KB），剪贴板按 JSON 序列化后的 UTF-8 字节限制在 200KB，超出不同步并 toast 提示；发送成功后才记为已同步 |
 | H→C | `{t:'toast', msg}` |
 | 双向 | `{t:'ping', ts}` / `{t:'pong', ts}` 测延迟，2s 一次 |
 
-`file` 通道：`{t:'file-start', id, name, size}` → 若干 ArrayBuffer → `{t:'file-end', id}`；接收方存到「下载」目录（重名自动加 (1)），完成后回 `{t:'file-done', id, path}`（在 ctrl 通道回也可以，统一走 file 通道的 JSON 文本消息）。控制端可把文件拖进 viewer 窗口或点工具栏「发送文件」发给被控端。本期只做 控制端 → 被控端。
+`file` 通道：`{t:'file-start', id, name, size}` → 若干 ArrayBuffer → `{t:'file-end', id}`；接收方把分片攒到约 1MB 再写盘，待写入超过 8MB 时回 `{t:'file-pause'}`，降到 2MB 以下回 `{t:'file-resume'}`，发送方据此暂停/继续；接收方存到「下载」目录（重名自动加 (1)），完成后回 `{t:'file-done', id, path}`（在 ctrl 通道回也可以，统一走 file 通道的 JSON 文本消息）。控制端可把文件拖进 viewer 窗口或点工具栏「发送文件」发给被控端。本期只做 控制端 → 被控端。
 
 ## 6. 主进程 ⇄ 渲染进程 API（preload 暴露 `window.easydesk`，严格按此实现与调用）
 
@@ -161,6 +170,8 @@ window.easydesk = {
   sendSignal(data): void,                      // 发 answer / ice 等
   onSignal(cb: (data) => void): () => void,    // 收到 challenge/auth-result/offer/ice 等 data；另有本地事件 {kind:'connect-error', reason} 与 {kind:'bye', reason}
   close(reason?): void,                        // 发 bye 并关闭窗口
+  ended(reason): void,                         // viewer 本地判定结束（ICE 失败、超时等）：主进程发 bye 并结束会话，窗口保留
+  setCaptureKeys(bool): void,                  // 进入远程画面 true：忽略本地菜单快捷键（转发给远端）；其它阶段 false（保证 ⌘V 能粘贴验证码）
   setTitle(title): void,
   readClipboard(): Promise<string>, writeClipboard(text): Promise<void>,
   setFullScreen(bool): void, isFullScreen(): Promise<boolean>,
@@ -169,7 +180,7 @@ window.easydesk = {
   getPathForFile(file: File): string,          // webUtils.getPathForFile（仅为显示名，可选）
 }
 ```
-viewer 打开后先显示「正在连接 123 456 789…」，主进程发 `connect`；收到 challenge → 显示验证码输入框（8 位大写、可粘贴），收到 `auth-result ok:false` 显示原因并允许重试；ok 后等 offer。
+viewer 打开后先显示「正在连接 123 456 789…」，主进程发 `connect`；收到 challenge → 显示验证码输入框（不改大小写、可粘贴；粘贴整段「…验证码：XXXX」时自动提取），收到 `auth-result ok:false` 显示原因并允许重试；ok 后等 offer。
 
 ### host-preload.js（被控端隐藏窗口，每个会话一个，URL 带 `?connId=..`）
 ```js
@@ -222,8 +233,8 @@ window.easydesk = { onSessions(cb), getSessions(): Promise<[...]>, disconnect(co
 ## 9. viewer 窗口
 - 默认 1280x800，黑底，视频 `object-fit: contain` 居中；坐标换算要考虑 letterbox 黑边（只在视频画面区域内的事件才发送）。
 - 顶部居中可收起的悬浮工具栏：显示器切换、画质（流畅/均衡/高清）、适应窗口/原始大小、全屏、发送 Ctrl+Alt+Del / Win/Cmd 键 等快捷键菜单、剪贴板同步开关（默认开）、发送文件、延迟/码率/分辨率/帧率统计（getStats 每秒）、断开。
-- 键盘：viewer 获得焦点时捕获所有 keydown/keyup 并 preventDefault（Cmd+Q/Cmd+W 等本地快捷键在 viewer 里也转发；断开只能点按钮）。失焦发 `release-all`。
-- 鼠标移动节流到每帧一次（requestAnimationFrame）；右键阻止上下文菜单；滚轮转发。
+- 键盘：viewer 获得焦点时捕获所有 keydown/keyup 并 preventDefault（Cmd+Q/Cmd+W 等本地快捷键在 viewer 里也转发）。失焦发 `release-all`。控制端是 mac 时 CapsLock 的每次事件都按「按一下」（kd+ku）发送。远控进行中关闭窗口（标题栏关闭按钮、Windows 的 Alt+F4）会先弹确认框；Win 键、Alt+Tab 会作用在本机，请用快捷键菜单发送。
+- 鼠标移动节流到每帧一次（requestAnimationFrame）；远程画面阶段右键阻止上下文菜单（验证码输入框可右键粘贴）；滚轮转发。
 - 剪贴板：viewer 获得焦点时读本地剪贴板，与上次不同则发 `clip`；收到 host 的 clip 写入本地剪贴板。
 - 连接失败（ICE failed 15s）给出提示「无法建立点对点连接，可能需要配置 TURN 服务器」。
 - 断开后显示原因与「重新连接」按钮。

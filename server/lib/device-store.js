@@ -94,6 +94,23 @@ class DeviceStore {
     this.save();
   }
 
+  /**
+   * 删除超过 maxAgeMs 没上线的设备（isOnline(id) 为 true 的跳过），返回删除数量
+   */
+  prune(maxAgeMs, isOnline) {
+    const cutoff = Date.now() - maxAgeMs;
+    let n = 0;
+    for (const [id, d] of this.devices) {
+      const seen = Number(d.lastSeenAt || d.createdAt || 0);
+      if (seen < cutoff && !(isOnline && isOnline(id))) {
+        this.devices.delete(id);
+        n++;
+      }
+    }
+    if (n) this.save();
+    return n;
+  }
+
   /** 计划一次写盘（合并短时间内的多次修改） */
   save() {
     this._dirty = true;

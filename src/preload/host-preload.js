@@ -2,8 +2,8 @@
 // 被控端隐藏窗口 preload：暴露 window.easydesk（见 SPEC 第 6 节 host-preload.js）
 const { contextBridge, ipcRenderer } = require('electron');
 
-const isFakeScreen =
-  process.argv.includes('--easydesk-fake-screen') || (!!process.env && process.env.EASYDESK_FAKE_SCREEN === '1');
+// 只认主进程传入的启动参数（正式安装包里主进程不会传）
+const isFakeScreen = process.argv.includes('--easydesk-fake-screen');
 
 contextBridge.exposeInMainWorld('easydesk', {
   getSession: () => ipcRenderer.invoke('host:getSession'),

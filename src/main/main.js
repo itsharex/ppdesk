@@ -21,7 +21,8 @@ if (USER_DATA_OVERRIDE) {
   app.setPath('userData', path.resolve(USER_DATA_OVERRIDE));
 }
 app.enableSandbox();
-if (process.platform === 'win32') app.setAppUserModelId('com.easydesk.app');
+// 必须与 package.json 的 build.appId 一致，否则任务栏固定图标与运行中的窗口会分成两个、系统通知也不显示
+if (process.platform === 'win32') app.setAppUserModelId('dev.prompt2app.easydesk');
 
 if (!USER_DATA_OVERRIDE && !app.requestSingleInstanceLock()) {
   app.quit();
@@ -33,6 +34,7 @@ const { Signaling } = require('./signaling');
 const { SessionManager, RENDERER_DIR, PRELOAD_DIR } = require('./session-manager');
 const { getDisplays, isFakeScreen } = require('./displays');
 const { createTray } = require('./tray');
+const devflags = require('./devflags');
 
 const PLATFORM = process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'linux';
 const IS_MAC = process.platform === 'darwin';
@@ -54,6 +56,28 @@ function effectiveServerUrl() {
   return process.env.EASYDESK_SERVER || store.get('serverUrl');
 }
 
+/** ws:// 连到非本机、非局域网地址时，信令内容（设备名、在线状态等）是明文，提示用户改用 wss:// */
+function isInsecureServer(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch (_) {
+    return false;
+  }
+  if (u.protocol !== 'ws:') return false;
+  const h = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (h === 'localhost' || h === '::1' || /^127\./.test(h)) return false;
+  if (/^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h) || /^169\.254\./.test(h)) return false;
+  if (/^f[cd][0-9a-f]{2}:/.test(h) || /^fe80:/.test(h) || h.endsWith('.local')) return false;
+  return true;
+}
+
+function setAllowRemote(v) {
+  store.set({ allowRemote: !!v });
+  if (!v && sm) sm.onAllowRemoteDisabled();
+  pushState();
+}
+
 function buildState() {
   return {
     deviceId: store.get('deviceId'),
@@ -62,6 +86,7 @@ function buildState() {
     online: !!(signaling && signaling.online),
     serverUrl: effectiveServerUrl(),
     serverUrlLocked: !!process.env.EASYDESK_SERVER,
+    serverInsecure: isInsecureServer(effectiveServerUrl()),
     serverError: signaling ? signaling.error : null,
     allowRemote: store.get('allowRemote'),
     verifyMode: store.get('verifyMode'),
@@ -72,6 +97,7 @@ function buildState() {
     launchAtLogin: store.get('launchAtLogin'),
     defaultQuality: store.get('defaultQuality'),
     activeSessions: sm ? sm.getActiveSessions() : [],
+    hostLockedUntil: sm && sm.getHostLock() ? sm.getHostLock().until : 0,
     version: app.getVersion(),
   };
 }
@@ -194,6 +220,7 @@ function applyLoginItem(enabled) {
     return;
   }
   try {
+    // Windows 靠 --hidden 参数；mac 启动时用 wasOpenedAtLogin 判断
     app.setLoginItemSettings({ openAtLogin: !!enabled, args: ['--hidden'] });
   } catch (e) {
     log('设置开机启动失败', e.message);
@@ -213,7 +240,7 @@ function checkPermissions() {
   } catch (_) { /* ignore */ }
   // 测试模式：假屏幕不需要屏幕录制权限，假输入不需要辅助功能权限
   if (isFakeScreen()) screen = 'granted';
-  if (process.env.EASYDESK_FAKE_INPUT === '1') accessibility = true;
+  if (devflags.FAKE_INPUT) accessibility = true;
   return { screen, accessibility };
 }
 
@@ -338,6 +365,7 @@ function sanitizeInput(evt) {
     case 'mu':
       if (evt.b !== 0 && evt.b !== 1 && evt.b !== 2) return null;
       out.b = evt.b;
+      if (evt.t === 'md' && (evt.n === 2 || evt.n === 3)) out.n = evt.n;
       return out;
     case 'wh':
       if (!isNum(evt.dx) || !isNum(evt.dy)) return null;
@@ -369,8 +397,7 @@ function registerIpc() {
 
   handle('app:setAllowRemote', ['app'], (r, e, v) => {
     assert(isBool(v));
-    store.set({ allowRemote: v });
-    pushState();
+    setAllowRemote(v);
   });
 
   handle('app:setVerifyMode', ['app'], (r, e, mode) => {
@@ -527,6 +554,14 @@ function registerIpc() {
 
   on('viewer:close', ['viewer'], (r, e, reason) => {
     sm.viewerClose(r.sess, isStr(reason, 64) ? reason : 'closed');
+  });
+
+  on('viewer:ended', ['viewer'], (r, e, reason) => {
+    sm.viewerEnded(r.sess, isStr(reason, 64) ? reason : 'closed');
+  });
+
+  on('viewer:setCaptureKeys', ['viewer'], (r, e, v) => {
+    if (isBool(v)) sm.viewerSetCaptureKeys(r.sess, v);
   });
 
   on('viewer:setTitle', ['viewer'], (r, e, title) => {
@@ -706,6 +741,7 @@ app.whenReady().then(() => {
       store.set({ deviceId, deviceKey });
     }
     log('已注册，设备 ID', deviceId);
+    sm.onSignalingOnline();
     sm.pollPresence();
     pushState();
   });
@@ -723,17 +759,22 @@ app.whenReady().then(() => {
   setupMenu();
   registerIpc();
 
-  const startHidden =
-    process.argv.includes('--hidden') || (IS_MAC && app.getLoginItemSettings().wasOpenedAsHidden);
+  let loginSettings = {};
+  try {
+    loginSettings = app.isPackaged ? app.getLoginItemSettings() : {};
+  } catch (_) { /* ignore */ }
+  // mac 上开机自启：wasOpenedAtLogin（Electron 45 已没有 wasOpenedAsHidden）
+  const startHidden = process.argv.includes('--hidden') || (IS_MAC && !!loginSettings.wasOpenedAtLogin);
+  // 以系统里的实际状态为准（用户可能在系统设置里关掉了登录项）
+  if (app.isPackaged && typeof loginSettings.openAtLogin === 'boolean' && loginSettings.openAtLogin !== store.get('launchAtLogin')) {
+    store.set({ launchAtLogin: loginSettings.openAtLogin });
+  }
   createMainWindow(!startHidden);
 
   try {
     tray = createTray({
       showMain,
-      setAllowRemote: (v) => {
-        store.set({ allowRemote: !!v });
-        pushState();
-      },
+      setAllowRemote: (v) => setAllowRemote(!!v),
       quit: quitApp,
     });
     tray.update(buildState());

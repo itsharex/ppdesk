@@ -1,17 +1,23 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const crypto = require('crypto');
 const auth = require('../../src/main/auth');
 
-const sha = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+const HOST = '111111111';
+const VIEWER = '222222222';
+const ctxOf = (nonce) => ({ nonce, hostId: HOST, viewerId: VIEWER });
 
-test('proof = sha256hex(nonce + ":" + code.toUpperCase())', () => {
-  const nonce = '00112233445566778899aabbccddeeff';
-  assert.equal(auth.computeProof(nonce, 'lr7bwupq'), sha(nonce + ':LR7BWUPQ'));
-  assert.equal(auth.computeProof(nonce, ' LR7BWUPQ '), sha(nonce + ':LR7BWUPQ'));
-  assert.match(auth.computeProof(nonce, 'X'), /^[0-9a-f]{64}$/);
-});
+const SDP_HOST = 'v=0\r\na=fingerprint:sha-256 AA:BB:CC:DD\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=fingerprint:sha-256 AA:BB:CC:DD\r\n';
+const SDP_EVIL = 'v=0\r\na=fingerprint:sha-256 11:22:33:44\r\n';
+
+/** 跑一遍完整握手，返回 { host结果, viewer 最终密钥 } */
+function handshake(candidates, typed, nonce = auth.newNonce()) {
+  const h = auth.hostStart(candidates);
+  const v = auth.viewerRespond(h.ys, typed, ctxOf(nonce));
+  const r = v ? auth.hostVerify(h.secrets, v.msg, ctxOf(nonce)) : { ok: false };
+  const key = r.ok ? auth.viewerFinish(v.keys, r.type, auth.hostConfirm(r.key)) : null;
+  return { h, v, r, key };
+}
 
 test('nonce 为 16 字节 hex 且每次不同', () => {
   const a = auth.newNonce();
@@ -20,22 +26,79 @@ test('nonce 为 16 字节 hex 且每次不同', () => {
   assert.notEqual(a, b);
 });
 
-test('verifyProof：临时码或固定密码任一匹配即通过，大小写不敏感', () => {
-  const nonce = auth.newNonce();
-  const codes = ['ABCD2345', 'MyPass!9'];
-  assert.ok(auth.verifyProof(nonce, auth.computeProof(nonce, 'abcd2345'), codes));
-  assert.ok(auth.verifyProof(nonce, auth.computeProof(nonce, 'mypass!9'), codes));
-  assert.ok(auth.verifyProof(nonce, auth.computeProof(nonce, 'abcd2345').toUpperCase(), codes));
+test('SPAKE2：临时码正确（不区分大小写、忽略空白）→ 双方得到同一会话密钥', () => {
+  const { r, key } = handshake([{ type: 'temp', code: 'ABCD2345' }], ' abcd 2345 ');
+  assert.ok(r.ok);
+  assert.equal(r.type, 'temp');
+  assert.ok(Buffer.isBuffer(key) && key.equals(r.key));
 });
 
-test('verifyProof：错码、换 nonce、格式错误都不通过', () => {
+test('SPAKE2：固定密码区分大小写；临时码 + 固定密码任一匹配即通过', () => {
+  const cands = [{ type: 'temp', code: 'ABCD2345' }, { type: 'fixed', code: 'MyPass!9' }];
+  assert.equal(handshake(cands, 'MyPass!9').r.type, 'fixed');
+  assert.ok(!handshake(cands, 'mypass!9').r.ok, '固定密码大小写不同应失败');
+  assert.ok(!handshake(cands, 'MYPASS!9').r.ok);
+  assert.equal(handshake(cands, 'abcd2345').r.type, 'temp');
+});
+
+test('SPAKE2：错码、不同 nonce / 设备 ID、篡改消息都不通过', () => {
+  const cands = [{ type: 'temp', code: 'ABCD2345' }];
+  assert.ok(!handshake(cands, 'ABCD2346').r.ok);
+
   const nonce = auth.newNonce();
-  const proof = auth.computeProof(nonce, 'ABCD2345');
-  assert.ok(!auth.verifyProof(nonce, auth.computeProof(nonce, 'ABCD2346'), ['ABCD2345']));
-  assert.ok(!auth.verifyProof(auth.newNonce(), proof, ['ABCD2345']));
-  assert.ok(!auth.verifyProof(nonce, 'xyz', ['ABCD2345']));
-  assert.ok(!auth.verifyProof(nonce, proof.slice(2), ['ABCD2345']));
-  assert.ok(!auth.verifyProof(nonce, null, ['ABCD2345']));
-  assert.ok(!auth.verifyProof(nonce, proof, ['', null]));
-  assert.ok(!auth.verifyProof(nonce, proof, []));
+  const h = auth.hostStart(cands);
+  const v = auth.viewerRespond(h.ys, 'ABCD2345', ctxOf(nonce));
+  assert.ok(!auth.hostVerify(h.secrets, v.msg, ctxOf(auth.newNonce())).ok, '换 nonce');
+  assert.ok(!auth.hostVerify(h.secrets, v.msg, { nonce, hostId: HOST, viewerId: '333333333' }).ok, '换控制端 ID');
+  assert.ok(!auth.hostVerify(h.secrets, { xs: v.msg.xs, tags: { temp: '00'.repeat(32) } }, ctxOf(nonce)).ok, '篡改确认值');
+  assert.ok(!auth.hostVerify(h.secrets, { xs: { temp: '01' }, tags: v.msg.tags }, ctxOf(nonce)).ok, '非法群元素');
+  assert.ok(!auth.hostVerify(h.secrets, { xs: {}, tags: {} }, ctxOf(nonce)).ok, '空消息');
+  assert.ok(!auth.hostVerify(h.secrets, null, ctxOf(nonce)).ok);
+  assert.ok(auth.hostVerify(h.secrets, v.msg, ctxOf(nonce)).ok, '原消息仍可通过');
+});
+
+test('SPAKE2：没有可用验证码时 challenge 为空，控制端无法应答', () => {
+  const h = auth.hostStart([{ type: 'fixed', code: '' }]);
+  assert.deepEqual(h.ys, {});
+  assert.equal(auth.viewerRespond(h.ys, 'whatever', ctxOf(auth.newNonce())), null);
+});
+
+test('SPAKE2：传输内容不含可离线验证的哈希（同一码两次握手的消息完全不同）', () => {
+  const a = handshake([{ type: 'temp', code: 'ABCD2345' }], 'ABCD2345');
+  const b = handshake([{ type: 'temp', code: 'ABCD2345' }], 'ABCD2345');
+  assert.notEqual(a.h.ys.temp, b.h.ys.temp);
+  assert.notEqual(a.v.msg.xs.temp, b.v.msg.xs.temp);
+  assert.ok(!a.r.key.equals(b.r.key));
+});
+
+test('控制端校验被控端确认值：冒充的被控端（不知道验证码）通不过', () => {
+  const { v, r } = handshake([{ type: 'temp', code: 'ABCD2345' }], 'ABCD2345');
+  assert.equal(auth.viewerFinish(v.keys, r.type, 'ab'.repeat(32)), null);
+  assert.equal(auth.viewerFinish(v.keys, 'fixed', auth.hostConfirm(r.key)), null);
+  assert.equal(auth.viewerFinish(v.keys, r.type, undefined), null);
+});
+
+test('群元素校验：拒绝 0、1、p-1 和子群外的元素', () => {
+  const { P } = auth._internals;
+  const hex = (x) => x.toString(16).padStart(512, '0');
+  assert.equal(auth.parseElement(hex(0n)), null);
+  assert.equal(auth.parseElement(hex(1n)), null);
+  assert.equal(auth.parseElement(hex(P - 1n)), null);
+  assert.equal(auth.parseElement(hex(P - 2n)), null); // p ≡ 3 (mod 4)，-2 是非二次剩余，不在 q 阶子群
+  assert.ok(auth.parseElement(hex(4n)));
+});
+
+test('DTLS 指纹：提取、MAC 绑定会话密钥，替换指纹或换密钥都校验失败', () => {
+  assert.equal(auth.sdpFingerprints(SDP_HOST), 'sha-256 AA:BB:CC:DD');
+  assert.equal(auth.sdpFingerprints('v=0\r\n'), '');
+  const { r } = handshake([{ type: 'temp', code: 'ABCD2345' }], 'ABCD2345');
+  const mac = auth.fingerprintMac(r.key, 'offer', SDP_HOST);
+  assert.match(mac, /^[0-9a-f]{64}$/);
+  assert.ok(auth.verifyFingerprintMac(r.key, 'offer', SDP_HOST, mac));
+  assert.ok(!auth.verifyFingerprintMac(r.key, 'offer', SDP_EVIL, mac), '中间人换了指纹');
+  assert.ok(!auth.verifyFingerprintMac(r.key, 'answer', SDP_HOST, mac), 'offer 的 MAC 不能用于 answer');
+  const other = handshake([{ type: 'temp', code: 'ABCD2345' }], 'ABCD2345').r.key;
+  assert.ok(!auth.verifyFingerprintMac(other, 'offer', SDP_HOST, mac), '其它会话的密钥');
+  assert.equal(auth.fingerprintMac(r.key, 'offer', 'v=0\r\n'), null, '没有指纹的 SDP');
+  assert.ok(!auth.verifyFingerprintMac(r.key, 'offer', 'v=0\r\n', mac));
 });

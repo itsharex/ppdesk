@@ -403,7 +403,7 @@
       if (lastSessionIds.has(x.connId)) return;
       const who = (x.peerName ? x.peerName + '（' + fmtId(x.peerId) + '）' : fmtId(x.peerId));
       if (x.role === 'host') { addNotice('host', '设备 ' + who + ' 开始远程控制本机'); toast('设备 ' + who + ' 正在远程控制本机', 'info'); }
-      else addNotice('controller', '已连接到设备 ' + who);
+      else { addNotice('controller', '已连接到设备 ' + who); loadDevices(); } // 新设备刚写入历史，立即刷新「最近连接」
     });
     lastSessionIds.forEach((x, id) => {
       if (ids.has(id)) return;
@@ -478,6 +478,10 @@
       if (s.verifyMode === 'both') hint += s.hasFixedPassword ? ' · 也可使用固定密码' : ' · 尚未设置固定密码';
     }
     if (s.requireConfirm) hint += ' · 连接前需本机确认';
+    if (s.hostLockedUntil && s.hostLockedUntil > Date.now()) {
+      const t = new Date(s.hostLockedUntil);
+      hint = '验证失败次数过多，已暂停接受远程连接至 ' + String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0') + ' · ' + hint;
+    }
     $('#code-hint').textContent = hint;
     $('#btn-share').disabled = !s.deviceId;
     updateConnectBtn();
@@ -681,7 +685,9 @@
       '<li class="info-row"><span class="info-key">应用版本</span><span class="info-val">易连远程 v' + esc(s.version || '0.0.0') + '</span></li>' +
       '<li class="info-row"><span class="info-key">信令服务器</span><span class="info-val">' +
       (s.online ? '<span class="tag ok"><span class="status-dot on"></span>已连接</span>' : '<span class="tag warn"><span class="status-dot"></span>连接中…</span>') +
-      '<span class="sub" title="' + esc(s.serverUrl) + '">' + esc(s.serverUrl || '') + '</span></span></li>' +
+      '<span class="sub" title="' + esc(s.serverUrl) + '">' + esc(s.serverUrl || '') + '</span>' +
+      (s.serverInsecure ? '<span class="tag warn" title="ws:// 是明文连接，建议服务器配置 TLS 后改用 wss://">未加密</span>' : '') +
+      (s.serverUrlLocked ? '<span class="sub">（由环境变量 EASYDESK_SERVER 锁定）</span>' : '') + '</span></li>' +
       '<li class="info-row"><span class="info-key">允许远程协助</span><span class="info-val"><span class="switch"><input type="checkbox" id="local-allow"' + (s.allowRemote ? ' checked' : '') + '><span class="slider"></span></span>' +
       '<span class="sub">' + (s.allowRemote ? '伙伴可凭设备 ID 和验证码连接本机' : '已关闭，任何人都无法连接本机') + '</span></span></li>' +
       '</ul></div>' +
@@ -780,7 +786,7 @@
       '<div class="form-row"><label>' + (has ? '新密码' : '固定密码') + '</label><div class="pw-wrap"><input class="input" id="fp-1" type="password" maxlength="32" autocomplete="new-password" placeholder="6-32 位"><button class="icon-btn" type="button" id="fp-eye" title="显示密码">' + ic('eye') + '</button></div></div>' +
       '<div class="form-row"><label>确认密码</label><input class="input" id="fp-2" type="password" maxlength="32" autocomplete="new-password" placeholder="再次输入密码"></div>' +
       '<div class="form-error" id="fp-err"></div>' +
-      '<div class="form-help">固定密码长期有效，适合远程连接自己的设备。请不要告诉陌生人，验证时不区分大小写。</div></div>');
+      '<div class="form-help">固定密码长期有效，适合远程连接自己的设备。请不要告诉陌生人，验证时区分大小写。建议使用 10 位以上并同时开启「需要本机确认」，这样即使密码泄露，也需要你在本机点「允许」才能被控制。</div></div>');
     const p1 = $('#fp-1', body);
     const p2 = $('#fp-2', body);
     const err = $('#fp-err', body);
@@ -987,6 +993,12 @@
       '</div>');
     $('#st-name', body).value = s.deviceName || '';
     $('#st-server', body).value = s.serverUrl || '';
+    if (s.serverUrlLocked) {
+      $('#st-server', body).disabled = true;
+      $('#st-server', body).nextElementSibling.textContent = '服务器地址已由环境变量 EASYDESK_SERVER 锁定为 ' + s.serverUrl + '，此处无法修改';
+    } else if (s.serverInsecure) {
+      $('#st-server', body).nextElementSibling.textContent = '当前为 ws:// 明文连接（非本机/局域网地址），建议服务器配置 TLS 后改用 wss://';
+    }
     $('#st-login', body).checked = !!s.launchAtLogin;
     const seg = $('#st-quality', body);
     const drawSeg = () => $$('button', seg).forEach((b) => b.classList.toggle('on', b.dataset.q === quality));

@@ -3,7 +3,7 @@
 跨平台（macOS / Windows）远程桌面协助工具，使用方式和常见的「设备 ID + 验证码」类远程软件一样：把本机 ID 和验证码告诉伙伴，伙伴输入后就能看到并操作你的电脑。名称、界面和图标都是原创的。
 
 - 画面和输入走 **WebRTC 点对点** 直连，服务器只转发信令，不经手画面数据
-- **服务器不知道验证码**：验证在被控端用挑战-应答完成
+- **服务器不知道验证码**：验证用 SPAKE2 口令认证完成，信令服务器和网络上的监听者拿到全部消息也无法离线穷举验证码；协商出的会话密钥再绑定双方 WebRTC 的 DTLS 指纹，即使信令服务器被控制，也无法在验证通过后替换连接劫持会话
 - 纯 JavaScript：Electron 45 + `@nut-tree-fork/nut-js`（注入键鼠），信令服务器用 Node + `ws`
 
 ## 功能
@@ -12,7 +12,7 @@
 |---|---|
 | 设备 ID | 9 位数字，首次连上服务器时分配，设备密钥保存在本机，之后 ID 不变 |
 | 验证方式 | 仅临时验证码 / 仅固定密码 / 两者都可；临时验证码 8 位，可设为每次远控结束后自动刷新 |
-| 安全 | 同一次连接最多试 5 次；同一设备 10 分钟内错 10 次锁 10 分钟；可开启「需要本机确认」（30 秒不处理自动拒绝） |
+| 安全 | 同一次连接最多试 5 次；同一设备 10 分钟内错 10 次锁 10 分钟；不论来自哪个设备，10 分钟内累计错 20 次暂停接受连接 10 分钟；固定密码区分大小写；可开启「需要本机确认」（30 秒不处理自动拒绝）；关闭「允许他人远程协助」立即断开所有被控会话 |
 | 远程控制 | 鼠标（移动/按键/滚轮）、键盘（含 ⌘/Ctrl 跨平台互换）、Ctrl+Alt+Del、Win/Cmd 等快捷键菜单 |
 | 画面 | 多显示器切换、流畅/均衡/高清三档画质、适应窗口/原始大小、全屏，实时显示延迟、码率、分辨率、帧率、P2P/中继 |
 | 剪贴板 | 双向文本同步（可关闭） |
@@ -79,6 +79,8 @@ EASYDESK_USER_DATA=/tmp/ed-b npx electron .
 | `EASYDESK_SHOW_HOST=1` | 显示被控端的 host 窗口（调试） |
 | `EASYDESK_DOWNLOAD_DIR` | 接收文件的保存目录（默认系统「下载」目录） |
 
+`FAKE_*`、`AUTO_ACCEPT`、`SHOW_HOST`、`DOWNLOAD_DIR` 这几个测试开关只在开发运行（`npm start` / `npx electron .`）时生效，打包后的安装包会忽略。`EASYDESK_SERVER` 在安装包里仍然有效，主界面「本机」页和设置里会标明「由环境变量锁定」。
+
 ## 部署信令服务器
 
 服务器只转发很小的 JSON 消息，1 核 512MB 的云服务器就够用。
@@ -90,7 +92,12 @@ EASYDESK_USER_DATA=/tmp/ed-b npx electron .
 | `DATA_FILE` | `./data/devices.json` | 设备存档（只存设备密钥的 sha256） |
 | `ICE_SERVERS` | Google、腾讯的公共 STUN | JSON 数组，原样下发给客户端 |
 | `TURN_URL` / `TURN_USER` / `TURN_PASS` | 空 | 配了就追加一个 TURN 服务器 |
-| `TRUST_PROXY=1` | 关 | 在反向代理后面时按 `X-Forwarded-For` 取真实 IP 限流 |
+| `TRUST_PROXY=1` | 关 | 在反向代理后面时取真实 IP 限流：只在直连方是本机/内网地址（即你的反代）时读 `X-Forwarded-For`，并取**最后一个**地址 |
+| `NEW_ID_PER_IP_PER_HOUR` | `20` | 每个 IP 每小时最多分配多少个新设备 ID |
+| `MAX_CONN_PER_IP` / `MAX_CONNECTIONS` | `200` / `20000` | 单 IP 并发连接数、总连接数上限 |
+| `DEVICE_TTL_DAYS` | `180` | 超过这么多天没上线的设备记录会被清理（0 = 不清理） |
+
+服务器还会对每个连接限速（每秒 50 条消息，超出断开）、限制 presence 查询频率；已建立的远控会话在一端信令短暂掉线时保留 30 秒，期间重连不影响远控。
 
 健康检查：`GET /health`。
 
@@ -110,7 +117,7 @@ docker run -d --name easydesk-server --restart=always \
 ```bash
 cd server && npm ci --omit=dev
 PORT=7788 DATA_FILE=/var/lib/easydesk/devices.json node index.js
-# 建议用 systemd 或 pm2 守护；需要 wss 时用 Nginx/Caddy 反代（记得开 TRUST_PROXY=1）
+# 建议用 systemd 或 pm2 守护；公网部署请用 Nginx/Caddy 反代成 wss（记得开 TRUST_PROXY=1）
 ```
 
 Nginx 反代 wss 的关键配置：
@@ -121,12 +128,15 @@ location / {
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    # 用 $remote_addr 覆盖，不要用 $proxy_add_x_forwarded_for（后者保留客户端自己填的值）
+    proxy_set_header X-Forwarded-For $remote_addr;
     proxy_read_timeout 120s;
 }
 ```
 
-客户端在「菜单 → 设置 → 信令服务器地址」里填 `wss://你的域名`。
+客户端在「菜单 → 设置 → 信令服务器地址」里填 `wss://你的域名`。用了反代时，把服务端的 `HOST` 设成 `127.0.0.1`（或用防火墙只允许反代访问 7788），不要让 7788 直接暴露在公网。
+
+客户端连非本机、非局域网的 `ws://` 地址时，「本机」页会标「未加密」。验证码本身不会因此泄露（SPAKE2），但设备名、在线状态等信令内容是明文，公网部署请用 `wss://`。
 
 ### 配置 TURN（跨运营商、公司网络必备）
 
@@ -154,29 +164,40 @@ max-port=65535
 1. **屏幕录制**（系统设置 → 隐私与安全性 → 屏幕录制）：没有它伙伴只能看到桌面背景或黑屏。授权后通常需要重启应用。
 2. **辅助功能**（系统设置 → 隐私与安全性 → 辅助功能）：没有它无法注入鼠标键盘，控制端会收到提示。
 
-只作为控制端使用时不需要任何权限。Windows 不需要额外授权，但系统限制程序模拟 Ctrl+Alt+Del，这个组合键会被忽略并提示。
+只作为控制端使用时不需要任何权限。
+
+**升级或重新安装后**：未签名构建每次打包的签名都不同，系统里「屏幕录制」「辅助功能」的开关看起来还开着，实际已失效。请在这两个列表里选中「易连远程」点「−」删掉，再重新添加授权。
+
+## Windows 注意事项
+
+- 系统限制程序模拟 Ctrl+Alt+Del，这个组合键会被忽略并提示。
+- 安装包按用户安装、以普通权限运行。被控端弹出 UAC 授权框（安全桌面）、锁屏，或前台是「以管理员身份运行」的程序（任务管理器、安装程序等）时，Windows 会静默丢弃模拟的键鼠输入，画面也可能暂停。会话建立时控制端会收到提示；需要操作这类窗口时，请让对方手动处理，或右键「以管理员身份运行」易连远程。
+- 控制端是 Windows 时，Win 键、Alt+Tab 会作用在本机；Alt+F4 会弹出「要断开远程控制吗」确认框。要发给对方，请用工具栏「快捷键」菜单。
 
 ## 测试
 
 ```bash
-npm test        # 单元测试（keymap、proof 计算、临时码字符集、配置原子写、坐标换算、文件名清理）+ 服务端 33 条用例
+npm test        # 单元测试（keymap、SPAKE2 认证与 DTLS 指纹绑定、临时码字符集、配置原子写、坐标换算、文件名清理）+ 服务端 43 条用例
 npm run e2e     # 端到端：信令服务器(8877) + 两个 Electron 实例完整走一遍
 ```
 
-e2e 的流程：A 打开允许远程协助 → B 输入 A 的 ID 连接 → 先输错验证码看到「还可以尝试 4 次」→ 输对码 → 等 `video.videoWidth > 0` → 在画面上移动、点击、滚轮、按键，检查 A 的 `input-log.jsonl` 里坐标在 0..1 → 快捷键菜单发组合键 → 剪贴板双向同步 → 发文件到 A 的下载目录（含重名）→ 断开后 A 的临时码已刷新、B 的历史设备里有 A → A 关闭允许后再连显示「对方未开启远程协助」→ 重新允许后点「重新连接」→ A 在悬浮条上断开 → 不能连接本机。全程收集所有窗口的 console error 和主进程 stderr，有报错就算失败。关键步骤截图保存在 `test/screenshots/e2e-*.png`。
+e2e 的流程：A 打开允许远程协助 → B 输入 A 的 ID 连接 → 先输错验证码看到「还可以尝试 4 次」→ 输对码 → 等 `video.videoWidth > 0` → 在画面上移动、点击、双击、滚轮、按键，检查 A 的 `input-log.jsonl` 里坐标在 0..1、双击带连击次数 → 快捷键菜单发组合键 → 剪贴板双向同步 → 发文件到 A 的下载目录（含重名）→ 断开后 A 的临时码已刷新、B 的历史设备里有 A → A 关闭允许后再连显示「对方未开启远程协助」→ 重新允许后点「重新连接」（粘贴整段分享文字自动提取验证码）→ A 在悬浮条上断开 → 再连上后 A 关闭允许，进行中的会话立即结束 → 不能连接本机。全程收集所有窗口的 console error 和主进程 stderr，有报错就算失败。关键步骤截图保存在 `test/screenshots/e2e-*.png`。
 
 e2e 会短暂弹出 Electron 窗口，被控端用 FAKE 模式，不需要真实权限，也不会改动系统剪贴板（测试里对剪贴板打了桩）。
 
 ## 打包
 
 ```bash
-npm run dist:mac      # dist/EasyDesk-<版本>-mac-arm64.dmg 和 -mac-x64.dmg（未签名）
+npm run dist:mac      # dist/EasyDesk-<版本>-mac-arm64.dmg 和 -mac-x64.dmg（ad-hoc 签名，打包后自动 codesign --verify --deep --strict 检查）
 npm run dist:win      # dist/EasyDesk-<版本>-win-x64.exe（NSIS 安装包）
 npm run dist:win:zip  # dist/EasyDesk-<版本>-win-x64.zip（免安装版，在 Mac 上也能打）
 ```
 
 - 配置在 `package.json` 的 `build` 字段：appId `dev.prompt2app.easydesk`，mac 开了 hardenedRuntime，entitlements 在 `build/entitlements.mac.plist`，Info.plist 写了屏幕录制、辅助功能的用途说明；nut-js 的原生库通过 `asarUnpack` 放在 asar 外
-- 未签名的 dmg 第一次打开时要在 Finder 里右键 →「打开」；正式发布需要配置 Apple Developer ID 签名和公证（设置 `CSC_LINK`、`CSC_KEY_PASSWORD`，并去掉 `mac.identity: null`）
+- 没有开发者证书时 `mac.identity` 为 `"-"`，对整个 app 做 ad-hoc 签名（否则 Apple Silicon 上会提示「已损坏」）。从网上下载的 dmg 第一次打开会被 Gatekeeper 拦截：
+  - Intel / Apple Silicon 都可以：先打开一次，再到「系统设置 → 隐私与安全性」底部点「仍要打开」
+  - 或在终端执行 `xattr -cr /Applications/易连远程.app` 去掉隔离属性后再打开
+- 正式发布需要 Apple Developer ID 签名和公证：设置 `CSC_LINK`、`CSC_KEY_PASSWORD`，把 `mac.identity` 删掉（或改成证书名），并配置 notarize
 - 在 Apple Silicon 的 Mac 上打 NSIS 安装包需要 Rosetta 2（electron-builder 自带的 makensis 是 x86_64 程序）；没装 Rosetta 时可以用 `dist:win:zip` 或 GitHub Actions
 - `.github/workflows/release.yml`：推 `v*` 标签或手动触发后，先跑测试，再在 `macos-latest` / `windows-latest` 上分别打包，产物上传到 Release
 

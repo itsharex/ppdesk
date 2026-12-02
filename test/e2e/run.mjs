@@ -271,6 +271,7 @@ async function main() {
   await viewer.mouse.up({ button: 'left' });
   await viewer.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.5, { button: 'right' });
   await viewer.mouse.wheel(0, 120);
+  await viewer.mouse.dblclick(box.x + box.width * 0.5, box.y + box.height * 0.5);
   await viewer.keyboard.press('KeyA');
   await viewer.keyboard.down('Shift');
   await viewer.keyboard.press('Digit1');
@@ -286,7 +287,8 @@ async function main() {
       has((e) => e.t === 'wh') &&
       has((e) => e.t === 'kd' && e.code === 'KeyA') &&
       has((e) => e.t === 'ku' && e.code === 'KeyA') &&
-      has((e) => e.t === 'kd' && e.code === 'ShiftLeft');
+      has((e) => e.t === 'kd' && e.code === 'ShiftLeft') &&
+      has((e) => e.t === 'md' && e.b === 0 && e.n === 2); // 双击的第二次按下带连击次数
     return ok ? all : null;
   }, 'input-log 出现 mm/md/mu/wh/kd/ku', 10000);
   const mms = evts.filter((e) => e.t === 'mm');
@@ -386,6 +388,15 @@ async function main() {
   const codeA2 = readConfig(DIR_A).tempCode;
   await viewer2.click('#btn-reconnect');
   await viewer2.waitForSelector('#code-input', { state: 'visible', timeout: 15000 });
+  // 粘贴整段分享文字时自动提取验证码
+  await viewer2.evaluate((text) => {
+    const input = document.getElementById('code-input');
+    input.focus();
+    const dt = new DataTransfer();
+    dt.setData('text/plain', text);
+    input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, `我的易连远程设备 ID：${fmt(idA)}，验证码：${codeA2}`);
+  assert((await viewer2.inputValue('#code-input')) === codeA2, '粘贴分享文字应自动提取验证码');
   await viewer2.fill('#code-input', codeA2);
   await waitFor(() => viewer2.isEnabled('#code-submit'), '提交按钮可用', 5000);
   await viewer2.click('#code-submit');
@@ -405,6 +416,23 @@ async function main() {
   const c2 = viewer2.waitForEvent('close', { timeout: 5000 });
   await viewer2.click('#card-ended [data-action="close"]');
   await c2;
+
+  stepLog('进行中的会话里 A 关闭「允许远程协助」，会话立即结束');
+  const v3Promise = B.app.waitForEvent('window', { timeout: 15000 });
+  await B.main.locator('#recent-list .recent-item', { hasText: fmt(idA) }).first().click();
+  const viewer3 = await v3Promise;
+  await viewer3.waitForSelector('#code-input', { state: 'visible', timeout: 15000 });
+  await viewer3.fill('#code-input', readConfig(DIR_A).tempCode);
+  await waitFor(() => viewer3.isEnabled('#code-submit'), '提交按钮可用', 5000);
+  await viewer3.click('#code-submit');
+  await waitFor(() => viewer3.evaluate(() => document.getElementById('video').videoWidth > 0), '第三次连接收到画面', 30000);
+  await A.main.click('.allow-switch .switch');
+  await waitFor(() => readConfig(DIR_A).allowRemote === false, 'A 的 allowRemote=false');
+  await waitFor(async () => /对方已关闭远程协助/.test((await viewer3.textContent('#card-ended')) || ''), 'viewer 显示「对方已关闭远程协助」', 10000);
+  await waitFor(() => windowsOf(A, 'host').length === 0, 'A 的 host 窗口关闭', 10000);
+  const c3 = viewer3.waitForEvent('close', { timeout: 5000 });
+  await viewer3.click('#card-ended [data-action="close"]');
+  await c3;
 
   stepLog('同一 ID 连本机应被拒绝');
   const self = await A.main.evaluate((id) => window.easydesk.connect(id), idA);

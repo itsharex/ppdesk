@@ -35,6 +35,12 @@ function defaults() {
   };
 }
 
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch (_) { /* ignore */ }
+}
+
 class Store {
   /**
    * @param {string} dir userData 目录
@@ -77,13 +83,35 @@ class Store {
   }
 
   save() {
+    const text = JSON.stringify(this.data, null, 2);
+    const tmp = this.file + '.' + process.pid + '.tmp';
     try {
       fs.mkdirSync(this.dir, { recursive: true });
-      const tmp = this.file + '.' + process.pid + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 });
-      fs.renameSync(tmp, this.file);
+      fs.writeFileSync(tmp, text, { mode: 0o600 });
     } catch (e) {
       this.log('保存配置失败：', e.message);
+      return;
+    }
+    // Windows 上目标文件被杀毒软件 / 搜索索引临时占用时 rename 会报 EPERM/EBUSY/EACCES：稍等重试几次
+    for (let i = 0; ; i++) {
+      try {
+        fs.renameSync(tmp, this.file);
+        return;
+      } catch (e) {
+        const retryable = e.code === 'EPERM' || e.code === 'EBUSY' || e.code === 'EACCES';
+        if (retryable && i < 5) {
+          sleepSync(30 * (i + 1));
+          continue;
+        }
+        this.log('替换配置文件失败，改为直接写入：', e.message);
+        try {
+          fs.writeFileSync(this.file, text, { mode: 0o600 });
+        } catch (e2) {
+          this.log('保存配置失败：', e2.message);
+        }
+        try { fs.rmSync(tmp, { force: true }); } catch (_) { /* ignore */ }
+        return;
+      }
     }
   }
 

@@ -31,6 +31,7 @@
     closing: false,
     connected: false,
     lastClip: null,
+    clipTooBig: null,
     clipBusy: false,
     fake: null,              // 假屏幕动画句柄
     timers: { connect: null, disconnect: null, ping: null, clip: null },
@@ -276,6 +277,7 @@
       case 'mu':
         if (msg.b !== 0 && msg.b !== 1 && msg.b !== 2) return;
         evt.b = msg.b;
+        if (msg.t === 'md' && (msg.n === 2 || msg.n === 3)) evt.n = msg.n;
         break;
       case 'wh':
         evt.dx = isFinite(msg.dx) ? Number(msg.dx) : 0;
@@ -363,17 +365,65 @@
       ED.readClipboard().then(function (text) {
         state.clipBusy = false;
         if (typeof text !== 'string' || state.lastClip === null) return;
-        if (text === state.lastClip) return;
-        state.lastClip = text;
-        if (!text || R.byteLength(text) > R.CLIP_MAX) return;
-        R.sendJson(state.ctrl, { t: 'clip', text: text });
+        if (text === state.lastClip || !text) return;
+        if (!R.clipFits(text)) {
+          if (state.clipTooBig !== text) toast('对方剪贴板内容过大（超过 ' + R.formatBytes(R.CLIP_MAX) + '），未同步');
+          state.clipTooBig = text;
+          return;
+        }
+        // 发送成功后才记为已同步，失败的下次轮询还会再试
+        if (R.sendJson(state.ctrl, { t: 'clip', text: text })) state.lastClip = text;
       }).catch(function () { state.clipBusy = false; });
     }, CLIP_POLL);
   }
 
   // ---------------------------------------------------------------- 文件接收
 
-  var fileRx = { cur: null, chain: Promise.resolve() };
+  // 接收端背压：把 16KB 分片攒成约 1MB 再交给主进程写盘（减少 IPC 次数）；
+  // 待写入数据超过 RX_HIGH 时让发送端暂停（file-pause），降到 RX_LOW 以下再继续（file-resume）
+  var RX_BATCH = 1024 * 1024 - R.CHUNK_SIZE;
+  var RX_HIGH = 8 * 1024 * 1024;
+  var RX_LOW = 2 * 1024 * 1024;
+  var fileRx = { cur: null, chain: Promise.resolve(), inflight: 0, paused: false };
+
+  function checkRxPressure() {
+    if (!fileRx.paused && fileRx.inflight > RX_HIGH) {
+      fileRx.paused = true;
+      R.sendJson(state.file, { t: 'file-pause' });
+    } else if (fileRx.paused && fileRx.inflight < RX_LOW) {
+      fileRx.paused = false;
+      R.sendJson(state.file, { t: 'file-resume' });
+    }
+  }
+
+  function flushParts(f) {
+    if (!f.parts.length) return;
+    var parts = f.parts;
+    var len = f.partsLen;
+    f.parts = [];
+    f.partsLen = 0;
+    var merged;
+    if (parts.length === 1) {
+      merged = parts[0];
+    } else {
+      var u = new Uint8Array(len);
+      var off = 0;
+      parts.forEach(function (p) { u.set(new Uint8Array(p), off); off += p.byteLength; });
+      merged = u.buffer;
+    }
+    fileRx.chain = fileRx.chain.then(function () { return writeChunk(f, merged); }).then(function () {
+      fileRx.inflight -= len;
+      checkRxPressure();
+    });
+  }
+
+  function pushPart(f, buf) {
+    f.parts.push(buf);
+    f.partsLen += buf.byteLength;
+    fileRx.inflight += buf.byteLength;
+    if (f.partsLen >= RX_BATCH) flushParts(f);
+    checkRxPressure();
+  }
 
   function onFileMessage(ev) {
     var data = ev.data;
@@ -387,9 +437,10 @@
     var f = fileRx.cur;
     if (!f) return;
     if (data instanceof Blob) {
+      flushParts(f);
       fileRx.chain = fileRx.chain.then(function () { return data.arrayBuffer(); }).then(function (buf) { return writeChunk(f, buf); });
     } else if (data instanceof ArrayBuffer) {
-      fileRx.chain = fileRx.chain.then(function () { return writeChunk(f, data); });
+      pushPart(f, data);
     }
   }
 
@@ -405,7 +456,7 @@
   function startFile(msg) {
     if (typeof msg.id !== 'string' || typeof msg.name !== 'string' || !(msg.size >= 0)) return;
     if (fileRx.cur) abortCurrentFile();
-    var f = { id: msg.id, name: msg.name, size: Number(msg.size), received: 0, ok: false, failed: null };
+    var f = { id: msg.id, name: msg.name, size: Number(msg.size), received: 0, ok: false, failed: null, parts: [], partsLen: 0 };
     fileRx.cur = f;
     log('开始接收文件', f.name, R.formatBytes(f.size));
     fileRx.chain = fileRx.chain.then(function () {
@@ -422,6 +473,7 @@
     var f = fileRx.cur;
     if (!f || f.id !== msg.id) return;
     fileRx.cur = null;
+    flushParts(f);
     fileRx.chain = fileRx.chain.then(function () {
       if (f.ok && !f.failed && f.received !== f.size) f.failed = '文件不完整';
       if (!f.ok || f.failed) {
@@ -445,6 +497,10 @@
     if (!f) return;
     fileRx.cur = null;
     f.failed = '传输中断';
+    fileRx.inflight -= f.partsLen;
+    f.parts = [];
+    f.partsLen = 0;
+    checkRxPressure();
     fileRx.chain = fileRx.chain.then(function () {
       if (f.ok) ED.saveFileAbort(f.id);
     });

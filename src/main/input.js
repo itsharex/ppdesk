@@ -6,7 +6,7 @@ const { app, screen, systemPreferences } = require('electron');
 const keymap = require('./keymap');
 const displays = require('./displays');
 
-const FAKE_INPUT = process.env.EASYDESK_FAKE_INPUT === '1';
+const FAKE_INPUT = require('./devflags').FAKE_INPUT;
 const HOST_PLATFORM = process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'linux';
 
 let nut = null;
@@ -43,12 +43,30 @@ function fakeLog(entry) {
   }
 }
 
+// mac 双击：nut-js 的 pressButton/releaseButton（libnut mouseToggle）生成的事件 clickState 恒为 1，
+// 系统认不出双击。libnut 的 mouseClick(button, true) 会发一对 clickState=2 的按下/抬起。
+let libnutMac = null;
+let libnutMacTried = false;
+function loadLibnutMac() {
+  if (libnutMacTried) return libnutMac;
+  libnutMacTried = true;
+  try {
+    // eslint-disable-next-line global-require
+    const l = require('@nut-tree-fork/libnut-darwin');
+    if (typeof l.mouseClick === 'function') libnutMac = l;
+  } catch (e) {
+    console.error('[input] libnut-darwin 加载失败：', e && e.message);
+  }
+  return libnutMac;
+}
+const BUTTON_NAMES = ['left', 'middle', 'right'];
+
 // ---- 每会话状态：按下的键、按下的鼠标键、已提示过的错误 ----
 const sessions = new Map(); // connId -> { keys: Map<code, keyValue>, buttons: Set<number>, warned: Set<string> }
 function sess(connId) {
   let s = sessions.get(connId);
   if (!s) {
-    s = { keys: new Map(), buttons: new Set(), warned: new Set() };
+    s = { keys: new Map(), buttons: new Set(), warned: new Set(), dblDone: new Set() };
     sessions.set(connId, s);
   }
   return s;
@@ -163,6 +181,16 @@ function handle(evt, ctx) {
     case 'md':
     case 'mu': {
       const btn = [n.Button.LEFT, n.Button.MIDDLE, n.Button.RIGHT][evt.b];
+      if (process.platform === 'darwin' && evt.t === 'md' && evt.n >= 2 && loadLibnutMac()) {
+        // 第二次按下：直接发一次 clickState=2 的完整点击，随后的抬起跳过
+        s.dblDone.add(evt.b);
+        enqueue({ connId, onError, fn: () => libnutMac.mouseClick(BUTTON_NAMES[evt.b], true) });
+        return;
+      }
+      if (evt.t === 'mu' && s.dblDone.has(evt.b)) {
+        s.dblDone.delete(evt.b);
+        return;
+      }
       if (evt.t === 'md') {
         s.buttons.add(evt.b);
         enqueue({ connId, onError, fn: () => n.mouse.pressButton(btn) });
@@ -230,7 +258,7 @@ function handleFake(evt, ctx, s) {
     case 'mu':
       if (evt.t === 'md') s.buttons.add(evt.b);
       else s.buttons.delete(evt.b);
-      fakeLog(Object.assign(base, { b: evt.b }));
+      fakeLog(Object.assign(base, { b: evt.b }, evt.n ? { n: evt.n } : {}));
       return;
     case 'wh':
       fakeLog(Object.assign(base, { dx: evt.dx, dy: evt.dy }));
@@ -268,6 +296,7 @@ function releaseAll(connId) {
   const buttons = Array.from(s.buttons);
   s.keys.clear();
   s.buttons.clear();
+  s.dblDone.clear();
   if (FAKE_INPUT) {
     fakeLog({ connId, t: 'release-all', keys: keys.map(String), buttons });
     return;
