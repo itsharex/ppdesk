@@ -48,6 +48,11 @@
 ## Rust 版路线（用户 2026-12-02 定）
 
 - **第三阶段（M3）：控制端原生收流与显示。** 控制端不再用 WebView（WKWebView / WebView2）的 WebRTC 播放画面，改成 Rust 自己收流、硬件解码（mac VideoToolbox、Windows Media Foundation / D3D11）、直接渲染：收到一帧立即显示，自己控制接收缓冲（实测 WebView 的 jitter buffer 在有丢包重传时会多等约一个 RTT，约 190ms），参考 Parsec 的做法。目标是端到端延迟质的下降。界面（工具栏、菜单）仍可用 WebView 叠加。
+- **参考项目 CrossDesk**（github.com/kunkundi/crossdesk，C++，GPL-3.0）：定位与 PP远程几乎相同（9 位 ID + 密码、自建服务器、P2P/TURN）。**GPL 有传染性，只看设计、文档和功能，不复制代码**（与 RustDesk AGPL 同样处理）。0.1.8 发布后派任务只读它的文档与公开设计，整理参考报告，重点三块：
+  1. 低延迟方案：自研传输层 MiniRTC、H.265/AV1 硬件编解码、原生解码显示（对应上面的 M3）。
+  2. Windows 服务模式：登录前远控、绕开 UAC 弹窗与管理员程序无法操作的问题（见下文「Windows 安装与运行」第 7 条）。
+  3. Agent / MCP：让 AI 通过 MCP 观察和操作远程电脑、人可随时接管，和 prompt2app 的 AI 定位契合。
+- **候选功能（参考 CrossDesk，待排期）**：局域网 IP 直连（不经服务器，IP + 端口 + 密码）、可信设备（密码之外校验设备密钥）、浏览器当控制端、桌面墙（多设备预览 / 群控 / 批量发文件）、手机控制端（已在计划内）。
 
 ## 被控端最小化后卡死（0.1.7，2026-12-02 用户实测复现）
 
