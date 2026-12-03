@@ -417,3 +417,45 @@ test('起步先用 VP8：首帧后画面平静 2 秒换 AV1；一开始就在滚
   assert.deepEqual([r.done, r.why], [true, 'timeout']);
   assert.equal(R.codecWarmStep(null, null, t0).done, false, '没有采样');
 });
+
+test('抓屏极慢（对方没有显示器）：动鼠标时连续 4 秒平均采集 ≤ 2.5fps 才判定；不动鼠标、抓屏正常、锁屏抓不到都不算', () => {
+  const run = (samples) => {
+    let s = R.createSlowCapture();
+    const out = [];
+    for (const x of samples) {
+      const r = R.slowCaptureStep(s, { dt: 1, ...x });
+      s = r.state;
+      out.push(r.slow);
+    }
+    return out;
+  };
+  // win188 现场：每帧约 630ms + CPU 节流，约 0.8–1.6fps
+  const slow = [{ cap: 1, moves: 30 }, { cap: 0, moves: 30 }, { cap: 2, moves: 30 }, { cap: 1, moves: 30 }];
+  assert.deepEqual(run(slow), [false, false, false, true]);
+  // 继续慢：窗口滑动，下一秒还是 true
+  assert.deepEqual(run([...slow, { cap: 1, moves: 25 }]).slice(-1), [true]);
+  // 只有 3 秒
+  assert.deepEqual(run(slow.slice(0, 3)), [false, false, false]);
+  // 中间有一秒没动鼠标（静止画面本来就不出帧）：重新计
+  assert.deepEqual(run([slow[0], slow[1], { cap: 0, moves: 0 }, slow[2], slow[3]]), [false, false, false, false, false]);
+  // 鼠标移动太少
+  assert.deepEqual(run(slow.map((x) => ({ ...x, moves: 4 }))), [false, false, false, false]);
+  // 抓屏正常：动鼠标时 20–60fps
+  assert.deepEqual(run(slow.map(() => ({ cap: 30, moves: 30 }))), [false, false, false, false]);
+  // 某一秒正常（> 5fps）就重新计
+  assert.deepEqual(run([slow[0], slow[1], { cap: 12, moves: 30 }, slow[2], slow[3]]), [false, false, false, false, false]);
+  // 锁屏 / UAC 安全桌面：一帧都抓不到，不算「没有显示器」
+  assert.deepEqual(run(slow.map((x) => ({ ...x, cap: 0 }))), [false, false, false, false]);
+  // 4 秒平均 3fps（> 2.5）不算
+  assert.deepEqual(run(slow.map((x) => ({ ...x, cap: 3 }))), [false, false, false, false]);
+  // 采样无效（重新抓屏期间）不改变状态
+  const st = { secs: 2, frames: 2, dt: 2 };
+  assert.equal(R.slowCaptureStep(st, { cap: null, dt: 1, moves: 30 }).state, st);
+  assert.equal(R.slowCaptureStep(st, null).state, st);
+  // dt 不是 1 秒：按每秒移动次数算
+  assert.equal(R.slowCaptureStep(null, { cap: 1, dt: 2, moves: 8 }).state.secs, 0, '每秒 4 次不算在动');
+  // 控制端提示
+  assert.match(R.slowCaptureText(1.2), /每秒约 1 帧/);
+  assert.match(R.slowCaptureText(0.4), /每秒约 1 帧/);
+  assert.match(R.slowCaptureText(), /没有接显示器/);
+});

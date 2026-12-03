@@ -54,6 +54,10 @@
     codecRetry: null,        // AV1 太慢已退回 VP8：什么时候再试 AV1（codecRetryStep）；null = 没退回
     firstCap: true,          // 首帧前压低编码器码率上限（R.FIRST_FRAME_BPS），第一次 perfTick 恢复
     codecWarm: null,         // 起步先用 VP8 出首帧、之后换 AV1（codecWarmStep）；null = 不在起步阶段
+    moveCount: 0,            // 收到的鼠标移动次数（判断抓屏极慢用，slowCaptureStep）
+    movePrev: 0,
+    slowCap: null,           // 抓屏极慢的计数（对方没有显示器 / 显示器已关闭）
+    slowCapSent: false,      // 已告诉控制端（每会话一次）
     codecNoSwitch: false,    // 对方没协商 VP8 / AV1、切换失败：本会话不再切换编码器
     av1Since: 0,             // 本次开始用 AV1 的时间（算退回间隔）
     lastRetryWait: 0,        // 上次退回 VP8 后等了多久再试 AV1（再退回时翻倍）
@@ -467,6 +471,8 @@
       var cur = R.pickVideoStats(await pc.getStats(), 'outbound');
       var prev = state.perfPrev;
       state.perfPrev = cur;
+      var moves = state.moveCount - state.movePrev;
+      state.movePrev = state.moveCount;
       var hist = state.targetHist;
       var bweDrop = R.bweDropped(hist, cur.target);
       if (cur.target > 0) { hist.push(cur.target); if (hist.length > R.BWE_DROP.WINDOW) hist.shift(); }
@@ -482,6 +488,7 @@
       var q = R.QUALITY[state.quality] || {};
       var sample = { cap: r.cap, enc: r.enc, qp: r.qp, codec: r.codec, busy: busy, encMs: r.encMs, kbPerFrame: r.kbPerFrame,
         pixels: cur.width && cur.height ? cur.width * cur.height : (sz.w || 0) * (sz.h || 0), maxFps: q.maxFramerate || 0, bweDrop: bweDrop };
+      checkSlowCapture(r, moves);
       if (!state.codecNoSwitch && r.codec) {
         var av1 = 'video/av1';
         var tier = R.tierCodec(state.quality);
@@ -538,6 +545,19 @@
     } finally {
       state.perfBusy = false;
     }
+  }
+
+  /**
+   * 抓屏极慢（对方没有显示器 / 显示器已关闭：Chromium DXGI 每帧等 500ms 再退 GDI，约 1fps）：对方在动鼠标而采集只有 1–2fps，
+   * 告诉控制端（每会话一次；旧版控制端不认识这条消息，忽略）。见 rtc-common SLOW_CAPTURE
+   */
+  function checkSlowCapture(r, moves) {
+    var sc = R.slowCaptureStep(state.slowCap, { cap: r.cap, dt: r.dt, moves: moves });
+    state.slowCap = sc.state;
+    if (!sc.slow || state.slowCapSent) return;
+    state.slowCapSent = true;
+    log('抓屏极慢：对方移动鼠标时采集只有 ' + sc.fps.toFixed(1) + 'fps（可能没有接显示器或显示器已关闭；Chromium 每帧先等 DXGI 500ms 再退 GDI），已提示控制端');
+    R.sendJson(state.ctrl, { t: 'cap-slow', fps: Math.round(sc.fps * 10) / 10 });
   }
 
   // ---------------------------------------------------------------- 弱网自适应码率
@@ -812,6 +832,7 @@
           if (msg.q < state.mmSeq) return;
           state.mmSeq = msg.q;
         }
+        state.moveCount++;
         evt.x = Math.min(1, Math.max(0, Number(msg.x)));
         evt.y = Math.min(1, Math.max(0, Number(msg.y)));
         break;

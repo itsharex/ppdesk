@@ -174,3 +174,12 @@ gwin 4 核无 GPU：快速滚动 AV1 1080p CPU 满（18fps），VP8 1080p 码率
 - `--force-fieldtrials=WebRTC-LocalIPPermissionCheck/Disabled/`：无效（仍只有 2 个）
 
 修法：`src/main/permissions.js` 的 `allowCheck` 对本应用控制端页面放行 media 的「视频检查」（只检查，不放行请求）。另外 `summarizeIce` 在「同一网段，或本机有 TUN 网卡且公网出口相同」却选中非局域网 host ⇄ host 时标「绕公网，未走局域网」，提示在代理里把局域网设直连或关 TUN（只凭公网出口相同不提示，运营商级 NAT 下不相干的两家也可能出口相同）。
+
+## 被控端没有显示器时 Electron 版抓屏约 1fps（2026-12-03 win188）
+
+现场：win188 没插显示器（GTX 1050 Ti + GameViewer 虚拟显卡，系统报 1 个 2560×1440 显示器），Electron 被控端怎么动都只有约 1fps。Chromium 详细日志（desktop_capture 模块）：
+- 每抓一帧：重新初始化 DXGI 桌面复制（adapter 1/2 `Cannot initialize any DxgiOutputDuplicator`，约 70ms）→ `Failed to capture 1 frames within 500 milliseconds` → `DxgiDuplicatorController failed to capture desktop, error code Duplication failed` → 这一帧退回 GDI。失败算「临时错误」，FallbackDesktopCapturerWrapper 下一帧还先试 DXGI。
+- `last_capture_duration` ≈ 630ms；抓屏 CPU 上限 50%，`capture_period` ≈ 1270ms → 约 0.8fps。
+- `DesktopCaptureOptions: allow_wgc_screen_capturer: 0`。Windows 版 Electron 45 二进制里没有能打开 WGC 抓整屏、或关掉 DXGI 的特性名 / 命令行开关（只有 `WebRtcAllowWgcUsingTexture`、`WebRtcWgcRequireBorder`），Chromium 层改不了。Rust 版自己抓屏，可以「DXGI 1 秒无帧改 GDI」（feat/rust 8312836），Electron 版做不到。
+
+做法：只检测、提示。画面里带系统指针，对方移动鼠标时画面一定在变；被控端每秒采样，连续 4 秒每秒收到 ≥ 5 次鼠标移动、平均采集帧率在 (0.3, 2.5] 之间，就给控制端发 `{t:'cap-slow', fps}`（每会话一次），控制端提示「对方可能没有接显示器，或显示器已关闭 / 休眠」。某一秒采集 > 5fps 重新计；一帧都抓不到（锁屏 / UAC 安全桌面）不算。旧版控制端不认识这条消息，忽略。

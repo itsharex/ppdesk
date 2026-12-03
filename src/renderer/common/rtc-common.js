@@ -421,6 +421,49 @@
     return { state: next, done: !!why, why: why };
   }
 
+  // ---------------------------------------------------------------- 抓屏极慢（对方没有显示器 / 显示器已关闭）
+  //
+  // win188（没插显示器，只有 GameViewer 虚拟显卡）实测：Chromium 每抓一帧先初始化 DXGI 桌面复制（约 70ms），
+  // 再等 500ms 还拿不到帧（dxgi_duplicator_controller「Failed to capture 1 frames within 500 milliseconds」）才退回 GDI，
+  // 每帧约 630ms，加上抓屏 CPU 上限 50% 的节流，实际约 1fps，怎么动都一样。Chromium 这版没有能关 DXGI 或改用 WGC 抓整屏的开关
+  // （Windows 版 Electron 45 里找不到 AllowWgcScreenCapturer 一类特性，DesktopCaptureOptions allow_wgc_screen_capturer 固定 0），
+  // 只能检测出来告诉控制端。
+  // 判断：画面里带系统指针，对方在移动鼠标时画面一定在变；连续 MOVE_SECS 秒每秒都收到 ≥ MIN_MOVES 次鼠标移动，
+  // 这几秒平均采集帧率仍在 (MIN_FPS, MAX_FPS] 之间就算「抓屏极慢」。某一秒移动时采集 > RESET_FPS 说明抓屏正常，重新计；
+  // 平均 ≤ MIN_FPS（锁屏 / UAC 安全桌面抓不到）不算。
+  var SLOW_CAPTURE = { MIN_MOVES: 5, MOVE_SECS: 4, MAX_FPS: 2.5, MIN_FPS: 0.3, RESET_FPS: 5 };
+
+  function createSlowCapture() {
+    return { secs: 0, frames: 0, dt: 0 };
+  }
+
+  /**
+   * 纯函数：每秒一次。sample: {cap: 采集 fps, dt: 秒, moves: 这段时间收到的鼠标移动次数}。
+   * 返回 {state, slow: 是否判定抓屏极慢, fps: 判定时的平均采集帧率}
+   */
+  function slowCaptureStep(state, sample) {
+    var s = state || createSlowCapture();
+    var S = SLOW_CAPTURE;
+    if (!sample || !(sample.dt > 0) || sample.cap == null || !isFinite(sample.cap)) return { state: s, slow: false, fps: 0 };
+    var movesPerSec = (Number(sample.moves) || 0) / sample.dt;
+    if (movesPerSec < S.MIN_MOVES) return { state: createSlowCapture(), slow: false, fps: 0 }; // 没在动鼠标：不判断
+    if (sample.cap > S.RESET_FPS) return { state: createSlowCapture(), slow: false, fps: 0 };
+    var next = { secs: s.secs + 1, frames: s.frames + sample.cap * sample.dt, dt: s.dt + sample.dt };
+    if (next.secs < S.MOVE_SECS) return { state: next, slow: false, fps: 0 };
+    var fps = next.frames / next.dt;
+    var slow = fps > S.MIN_FPS && fps <= S.MAX_FPS;
+    // 窗口往前滑：保留最近 MOVE_SECS-1 秒的平均
+    var keep = (S.MOVE_SECS - 1) / S.MOVE_SECS;
+    return { state: { secs: S.MOVE_SECS - 1, frames: next.frames * keep, dt: next.dt * keep }, slow: slow, fps: fps };
+  }
+
+  /** 控制端提示文字（被控端发来 {t:'cap-slow', fps}） */
+  function slowCaptureText(fps) {
+    var n = Math.max(1, Math.round(Number(fps) || 1));
+    return '对方电脑抓屏很慢（每秒约 ' + n + ' 帧），画面会很卡：对方可能没有接显示器，或显示器已关闭 / 休眠。' +
+      '给对方接上显示器并保持开着（或用 HDMI 显卡欺骗器、虚拟显示器）后会恢复流畅';
+  }
+
   /** 源尺寸 w×h 在画质档 level、清晰度 clarity 下的 scaleResolutionDownBy（≥1） */
   function encodeScale(w, h, level, clarity) {
     if (!(w > 0) || !(h > 0)) return 1;
@@ -1469,6 +1512,10 @@
     autoResAt: autoResAt,
     codecRetryWait: codecRetryWait,
     CODEC_WARM: CODEC_WARM,
+    SLOW_CAPTURE: SLOW_CAPTURE,
+    createSlowCapture: createSlowCapture,
+    slowCaptureStep: slowCaptureStep,
+    slowCaptureText: slowCaptureText,
     createCodecWarm: createCodecWarm,
     codecWarmStep: codecWarmStep,
     isQuiet: isQuiet,

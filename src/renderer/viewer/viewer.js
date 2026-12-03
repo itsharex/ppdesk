@@ -48,6 +48,7 @@
     sessionPromise: null,
     peerId: query.peerId || '',
     hostName: '',
+    capSlowShown: false,     // 已提示「对方抓屏极慢」（被控端 cap-slow）
     hostPlatform: '',
     hasChallenge: false,
     verifying: false,
@@ -592,6 +593,13 @@
         case 'toast': if (msg.msg) toast(String(msg.msg), 4000); break;
         case 'abr': if (typeof msg.bitrate === 'number' && typeof msg.ceiling === 'number') onAbr(msg); break;
         case 'res-auto': onAutoRes(msg); break;
+        case 'cap-slow':
+          if (!st.capSlowShown) {
+            st.capSlowShown = true;
+            vlog('对方抓屏极慢', msg.fps, 'fps');
+            toast(R.slowCaptureText(msg.fps), 15000);
+          }
+          break;
         case 'cur': onRemoteCursor(msg); break;
         case 'cur-caps': onCursorCaps(msg); break;
         case 'res-list': onResList(msg); break;
