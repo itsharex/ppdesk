@@ -782,7 +782,8 @@ function registerIpc() {
   });
 
   // 分辨率：displayId 为当前显示器 id；w/h 为要改成的分辨率（必须在 resList 列出的档里）
-  handle('host:resList', ['host'], (r, e, displayId) => {
+  // 会话刚结束、host 窗口正在关时 resList 定时器（100ms 去抖）可能还会发一次：给「不支持」而不是抛错
+  handleSoft('host:resList', ['host'], { supported: false, reason: 'unsupported' }, (r, e, displayId) => {
     assert(isStr(displayId, 64));
     return sm.hostResList(r.sess, displayId);
   });
