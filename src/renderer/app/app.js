@@ -84,6 +84,7 @@
       requireConfirm: false,
       launchAtLogin: false,
       defaultQuality: 'balanced',
+      overlayShow: true,
       activeSessions: qs.get('sessions') === '1' ? [
         { connId: 'mock-1', role: 'controller', peerId: '612408337', peerName: '财务部-王会计', startedAt: now - 754e3 },
         { connId: 'mock-2', role: 'host', peerId: '508113920', peerName: 'IT 支持-小李', startedAt: now - 95e3 }
@@ -122,7 +123,7 @@
       },
       async setSettings(p) {
         await wait();
-        ['deviceName', 'refreshAfterSession', 'requireConfirm', 'serverUrl', 'launchAtLogin', 'defaultQuality'].forEach((k) => { if (p && k in p) state[k] = p[k]; });
+        ['deviceName', 'refreshAfterSession', 'requireConfirm', 'serverUrl', 'launchAtLogin', 'defaultQuality', 'overlayShow'].forEach((k) => { if (p && k in p) state[k] = p[k]; });
         emit();
       },
       async connect(targetId) {
@@ -1007,6 +1008,8 @@
       ['smooth', 'balanced', 'hd'].map((q) => '<button type="button" data-q="' + q + '">' + QUALITY_LABEL[q] + '</button>').join('') + '</div></div>' +
       '<div class="form-row form-inline"><div><span class="form-label">开机自动启动</span><div class="form-help" style="margin-top:0">登录系统后在后台运行，随时可被协助</div></div>' +
       '<span class="switch"><input type="checkbox" id="st-login"><span class="slider"></span></span></div>' +
+      '<div class="form-row form-inline"><div><span class="form-label">被远程控制时显示顶部提示条</span><div class="form-help" style="margin-top:0">关闭后，有人连进来时仍会完整显示 3 秒，之后只在' + (((state && state.platform) || api.platform) === 'mac' ? '菜单栏' : '托盘') + '图标上显示「远控中」</div></div>' +
+      '<span class="switch"><input type="checkbox" id="st-overlay"><span class="slider"></span></span></div>' +
       '<div class="form-error" id="st-err"></div>' +
       '<div class="form-row"><span class="form-label">关于</span>' + aboutHtml(false) + '</div>' +
       '</div>');
@@ -1019,6 +1022,7 @@
       $('#st-server', body).nextElementSibling.textContent = '当前为 ws:// 明文连接（非本机/局域网地址），建议服务器配置 TLS 后改用 wss://';
     }
     $('#st-login', body).checked = !!s.launchAtLogin;
+    $('#st-overlay', body).checked = s.overlayShow !== false;
     const seg = $('#st-quality', body);
     const drawSeg = () => $$('button', seg).forEach((b) => b.classList.toggle('on', b.dataset.q === quality));
     drawSeg();
@@ -1031,12 +1035,14 @@
           const name = $('#st-name', body).value.trim();
           const server = $('#st-server', body).value.trim();
           const login = $('#st-login', body).checked;
+          const overlayShow = $('#st-overlay', body).checked;
           if (!name) { err.textContent = '设备名称不能为空'; $('#st-name', body).classList.add('invalid'); return false; }
           if (!/^wss?:\/\/[^\s/]+/i.test(server)) { err.textContent = '服务器地址需以 ws:// 或 wss:// 开头'; $('#st-server', body).classList.add('invalid'); return false; }
           const partial = {};
           if (name !== s.deviceName) partial.deviceName = name;
           if (server !== s.serverUrl) partial.serverUrl = server;
           if (login !== !!s.launchAtLogin) partial.launchAtLogin = login;
+          if (overlayShow !== (s.overlayShow !== false)) partial.overlayShow = overlayShow;
           if (quality !== s.defaultQuality) partial.defaultQuality = quality;
           if (Object.keys(partial).length && await safe(api.setSettings(partial)) === FAIL) return false;
           toast('设置已保存');

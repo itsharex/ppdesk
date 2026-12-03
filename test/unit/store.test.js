@@ -155,3 +155,23 @@ test('早期版本保存的默认地址 ws://127.0.0.1:7788 会迁移到新的�
   fs.writeFileSync(path.join(dir2, 'config.json'), JSON.stringify({ serverUrl: 'wss://my.example.com' }));
   assert.equal(new Store(dir2, quiet).get('serverUrl'), 'wss://my.example.com');
 });
+
+test('悬浮条设置：默认显示、没有记住的位置；读回时校验位置', () => {
+  const dir = tmpDir();
+  const s = new Store(dir, quiet);
+  assert.equal(s.get('overlayShow'), true);
+  assert.equal(s.get('overlayPos'), null);
+  const pos = { cx: 30, y: 300, side: 'left', display: { x: 0, y: 0, width: 1440, height: 900 } };
+  s.set({ overlayShow: false, overlayPos: pos });
+  const s2 = new Store(dir, quiet);
+  assert.equal(s2.get('overlayShow'), false);
+  assert.deepEqual(s2.get('overlayPos'), pos);
+  // 配置被改坏：不合法的值回到默认
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+  raw.overlayShow = 'no';
+  raw.overlayPos = { cx: 'x', y: 1, side: 'left', display: pos.display };
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(raw));
+  const s3 = new Store(dir, quiet);
+  assert.equal(s3.get('overlayShow'), true);
+  assert.equal(s3.get('overlayPos'), null);
+});

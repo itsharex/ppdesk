@@ -8,9 +8,9 @@
 </head>
 <body>
   <!-- 平时缩成的小标签（窗口也真的缩小）：鼠标移上去主进程把窗口放大成完整条 -->
+  <!-- 小标签鼠标点击穿透（不挡本机操作），停留约 0.6 秒才展开 -->
   <div id="mini" class="mini" aria-hidden="true">
     <span class="rec"></span>
-    <span class="mini-label">远控中</span>
     <span id="mini-count" class="mini-count"></span>
     <span id="mini-timer" class="mini-timer">00:00:00</span>
   </div>
@@ -21,6 +21,7 @@
     <span id="text" class="text"></span>
     <button id="next" class="nav" title="下一个会话" aria-label="下一个会话"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
     <span id="timer" class="timer">00:00:00</span>
+    <button id="hide" class="icon-btn" aria-label="隐藏提示条"><svg viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M10.6 5.1A10.4 10.4 0 0 1 12 5c6 0 9.5 7 9.5 7a17 17 0 0 1-2.8 3.6"/><path d="M6.6 6.6C3.9 8.4 2.5 12 2.5 12S6 19 12 19a9.6 9.6 0 0 0 5.4-1.6"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg></button>
     <button id="disconnect" class="btn">断开</button>
     <button id="disconnect-all" class="btn all">全部断开</button>
   </div>

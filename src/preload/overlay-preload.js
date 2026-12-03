@@ -12,4 +12,7 @@ contextBridge.exposeInMainWorld('ppdesk', {
   },
   getSessions: () => ipcRenderer.invoke('overlay:getSessions'),
   disconnect: (target) => ipcRenderer.send('overlay:disconnect', target === undefined ? 'all' : target),
+  // 隐藏提示条：本次远控期间不再显示，托盘 / 菜单栏图标显示「远控中」，可从那里重新打开
+  hide: () => ipcRenderer.send('overlay:hide'),
+  platform: process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'linux',
 });

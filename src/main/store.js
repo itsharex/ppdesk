@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { sanitizeSaved: sanitizeOverlayPos } = require('./overlay-logic');
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const DEFAULT_SERVER = 'wss://desk.prompt2app.dev';
@@ -32,6 +33,8 @@ function defaults() {
     serverUrl: DEFAULT_SERVER,
     launchAtLogin: false,
     defaultQuality: 'balanced',
+    overlayShow: true, // 被远程控制时显示顶部提示条（关掉后会话开始时仍完整显示 3 秒）
+    overlayPos: null, // 用户拖动后的提示条位置（overlay-logic.js toSaved），换了显示器就不用
     devices: [],
   };
 }
@@ -78,6 +81,8 @@ class Store {
       if (typeof raw.serverUrl === 'string' && /^wss?:\/\//i.test(raw.serverUrl) && !LEGACY_DEFAULT_SERVERS.includes(raw.serverUrl)) d.serverUrl = raw.serverUrl;
       if (typeof raw.launchAtLogin === 'boolean') d.launchAtLogin = raw.launchAtLogin;
       if (QUALITIES.includes(raw.defaultQuality)) d.defaultQuality = raw.defaultQuality;
+      if (typeof raw.overlayShow === 'boolean') d.overlayShow = raw.overlayShow;
+      d.overlayPos = sanitizeOverlayPos(raw.overlayPos);
       if (Array.isArray(raw.devices)) d.devices = raw.devices.map(sanitizeDevice).filter(Boolean).slice(0, MAX_DEVICES);
     }
     this.data = d;

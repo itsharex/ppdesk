@@ -198,8 +198,25 @@ function setCursor(inst, pt) {
     globalThis.__e2eCursor = p;
   }, pt);
 }
-const isMini = (b) => b && b.width <= 170 && b.height <= 32;
+const isMini = (b) => b && b.width <= 120 && b.height <= 24;
 const isFull = (b) => b && b.width >= 240 && b.height >= 40;
+// 悬浮条窗口的完整状态：位置大小、是否显示、不透明度
+function overlayInfo(inst) {
+  return inst.app.evaluate(({ BrowserWindow, screen }) => {
+    const w = BrowserWindow.getAllWindows().find((x) => !x.isDestroyed() && x.webContents.getURL().includes('/overlay/'));
+    if (!w) return null;
+    return { bounds: w.getBounds(), visible: w.isVisible(), opacity: w.getOpacity(), wa: screen.getPrimaryDisplay().workArea };
+  });
+}
+// 托盘 / 菜单栏（tray.js 的测试接口）
+const TRAY_FILE = path.join(ROOT, 'src', 'main', 'tray.js');
+function traySnap(inst) {
+  return inst.app.evaluate((_e, f) => process.mainModule.require(f).debugSnapshot(), TRAY_FILE);
+}
+function trayClick(inst, label) {
+  return inst.app.evaluate((_e, [f, l]) => process.mainModule.require(f).debugClick(l), [TRAY_FILE, label]);
+}
+const trayLabels = (t) => (t ? t.items.map((i) => i.label) : []);
 
 // 控制端工具栏
 const toolbarCollapsed = (page) => page.evaluate(() => document.getElementById('toolbar-wrap').classList.contains('collapsed'));
@@ -460,38 +477,76 @@ async function main() {
   await waitFor(async () => ((await overlay.textContent('body')) || '').includes(fmt(idB)), '悬浮条显示控制端 ID');
   await shot(overlay, '05-host-overlay');
 
-  stepLog('被控端悬浮条：约 3 秒后缩成小标签，悬停展开，离开 2 秒缩回');
+  stepLog('被控端悬浮条：完整显示 3 秒后缩成半透明小标签（默认在顶部偏右），掠过不展开，停留 0.6 秒展开，离开 1 秒缩回');
   const fullB = await overlayBounds(A);
   assert(isFull(fullB), '刚开始被控时悬浮条应完整显示：' + JSON.stringify(fullB));
+  {
+    const t = await traySnap(A);
+    assert(t && t.remote, '被控时托盘进入「远控中」状态：' + JSON.stringify(t));
+    assert(t.tooltip.includes(fmt(idB)) && /正在远程控制本机/.test(t.tooltip), '托盘提示写明谁在控制：' + t.tooltip);
+    assert(trayLabels(t).includes('显示提示条') && trayLabels(t).includes('断开所有远控'), '托盘菜单有「显示提示条」「断开所有远控」：' + trayLabels(t));
+    if (process.platform === 'darwin') assert(t.title === '远控中', 'mac 菜单栏显示「远控中」：' + t.title);
+  }
+  const t0 = Date.now();
   const miniB = await waitFor(async () => {
     const b = await overlayBounds(A);
     return isMini(b) ? b : null;
-  }, '悬浮条窗口缩成小标签（窗口尺寸真的变小）', 8000);
-  assert(Math.abs(miniB.x + miniB.width / 2 - (fullB.x + fullB.width / 2)) <= 2, '小标签仍在屏幕顶部正中');
+  }, '悬浮条窗口缩成小标签（窗口尺寸真的变小）', 8000, 100);
+  const introMs = Date.now() - t0;
+  const ovInfo = await overlayInfo(A);
+  const wa0 = ovInfo.wa;
+  assert(miniB.y === wa0.y + 4, '小标签在屏幕顶部：' + JSON.stringify(miniB));
+  assert(miniB.x + miniB.width === wa0.x + wa0.width - 160, '默认在顶部偏右（右边留出窗口按钮）：' + JSON.stringify({ miniB, wa0 }));
+  assert(fullB.x + fullB.width === miniB.x + miniB.width, '偏右时完整条往左展开，右边缘与小标签对齐：' + JSON.stringify({ fullB, miniB }));
+  assert(Math.abs(ovInfo.opacity - 0.75) < 0.02, '小标签不悬停时半透明：' + ovInfo.opacity);
   await waitFor(() => overlay.evaluate(() => getComputedStyle(document.getElementById('mini')).display === 'flex' && getComputedStyle(document.getElementById('bar')).visibility === 'hidden'), '小标签形态的样式');
   await sleep(200);
   await shot(overlay, '05b-host-overlay-mini');
-  log(`悬浮条 ${fullB.width}x${fullB.height} → 小标签 ${miniB.width}x${miniB.height}`);
-  await setCursor(A, { x: miniB.x + miniB.width / 2, y: miniB.y + miniB.height / 2 });
-  await waitFor(async () => isFull(await overlayBounds(A)), '鼠标悬停小标签后展开成完整条', 3000, 50);
-  await overlay.waitForSelector('#disconnect', { state: 'visible', timeout: 3000 });
+  log(`悬浮条 ${fullB.width}x${fullB.height} → 小标签 ${miniB.width}x${miniB.height}（约 ${introMs}ms 后缩）`);
+  const miniCenter = { x: miniB.x + miniB.width / 2, y: miniB.y + miniB.height / 2 };
+  // 掠过：停 300ms 就离开，不展开
+  await setCursor(A, miniCenter);
+  await sleep(300);
   await setCursor(A, null);
-  await sleep(1200);
-  assert(isFull(await overlayBounds(A)), '鼠标离开不到 2 秒不应缩回');
-  await waitFor(async () => isMini(await overlayBounds(A)), '鼠标离开约 2 秒后缩回小标签', 4000, 100);
+  await sleep(700);
+  assert(isMini(await overlayBounds(A)), '鼠标短暂掠过小标签不应展开');
+  // 停留：悬停时先变不透明，约 0.6 秒后展开
+  await setCursor(A, miniCenter);
+  await waitFor(async () => (await overlayInfo(A)).opacity === 1, '悬停时小标签恢复不透明', 1000, 50);
+  await sleep(250);
+  assert(isMini(await overlayBounds(A)), '停留不到 0.6 秒不应展开');
+  await waitFor(async () => isFull(await overlayBounds(A)), '鼠标停留后展开成完整条', 2000, 50);
+  await overlay.waitForSelector('#disconnect', { state: 'visible', timeout: 3000 });
+  await overlay.waitForSelector('#hide', { state: 'visible', timeout: 3000 });
+  await shot(overlay, '05c-host-overlay-full');
+  await setCursor(A, null);
+  await sleep(500);
+  assert(isFull(await overlayBounds(A)), '鼠标离开不到 1 秒不应缩回');
+  await waitFor(async () => isMini(await overlayBounds(A)), '鼠标离开约 1 秒后缩回小标签', 2500, 100);
 
-  stepLog('被控端悬浮条：拖到屏幕左边缘附近自动贴边，展开时也靠左');
+  stepLog('被控端悬浮条：展开后拖到屏幕左边缘附近自动贴边，位置存到配置');
+  await setCursor(A, miniCenter);
+  await waitFor(async () => isFull(await overlayBounds(A)), '停留展开', 3000, 50);
   const waA = await A.app.evaluate(({ BrowserWindow, screen }) => {
     const w = BrowserWindow.getAllWindows().find((x) => !x.isDestroyed() && x.webContents.getURL().includes('/overlay/'));
     const b = w.getBounds();
     const wa = screen.getDisplayMatching(b).workArea;
-    w.setPosition(wa.x + 15, b.y + 30); // 模拟用户拖动
+    w.setPosition(wa.x + 15, b.y + 30); // 模拟用户拖动（光标跟着走）
+    globalThis.__e2eCursor = { x: wa.x + 15 + 20, y: b.y + 30 + 10 };
     return wa;
   });
+  const fullSnap = await waitFor(async () => {
+    const b = await overlayBounds(A);
+    return b && b.x === waA.x && isFull(b) ? b : null;
+  }, '完整条贴到左边缘', 3000, 100);
+  await setCursor(A, null);
   const snapped = await waitFor(async () => {
     const b = await overlayBounds(A);
     return b && b.x === waA.x && isMini(b) ? b : null;
-  }, '小标签贴到左边缘', 3000, 100);
+  }, '离开后缩成的小标签也在左边缘', 3000, 100);
+  assert(snapped.y === fullSnap.y, '小标签与完整条同一高度');
+  const savedPos = await waitFor(() => readConfig(DIR_A).overlayPos, '拖动后的位置存到配置 overlayPos', 3000);
+  assert(savedPos.side === 'left' && savedPos.y === snapped.y, '存下贴左边的位置：' + JSON.stringify(savedPos));
   await setCursor(A, { x: snapped.x + 10, y: snapped.y + 10 });
   const fullLeft = await waitFor(async () => {
     const b = await overlayBounds(A);
@@ -904,12 +959,18 @@ async function main() {
     30000
   );
 
-  stepLog('A 在悬浮条上点「断开」，B 显示对方已结束');
+  stepLog('新会话沿用上次拖到的位置（左边缘），A 在悬浮条上点「断开」，B 显示对方已结束');
   const ov = await waitFor(() => windowsOf(A, 'overlay')[0], 'A 的悬浮条', 10000);
+  const ovFull2 = await waitFor(async () => {
+    const b = await overlayBounds(A);
+    return isFull(b) ? b : null;
+  }, '新会话开始时完整显示', 5000, 50);
+  assert(ovFull2.x === waA.x && ovFull2.y === snapped.y, '新会话的完整条在上次拖到的位置：' + JSON.stringify(ovFull2));
   const ovMini = await waitFor(async () => {
     const b = await overlayBounds(A);
     return isMini(b) ? b : null;
   }, '悬浮条缩成小标签', 8000);
+  assert(ovMini.x === waA.x && ovMini.y === snapped.y, '小标签沿用上次的位置：' + JSON.stringify(ovMini));
   await setCursor(A, { x: ovMini.x + ovMini.width / 2, y: ovMini.y + ovMini.height / 2 });
   await ov.waitForSelector('#disconnect', { state: 'visible' });
   await ov.click('#disconnect');
@@ -921,7 +982,7 @@ async function main() {
   await viewer2.click('#card-ended [data-action="close"]');
   await c2;
 
-  stepLog('进行中的会话里 A 关闭「允许远程协助」，会话立即结束');
+  stepLog('第三次连接（先测隐藏提示条，再在会话进行中关闭「允许远程协助」）');
   const v3Promise = B.app.waitForEvent('window', { timeout: 15000 });
   await B.main.locator('#recent-list .recent-item', { hasText: fmt(idA) }).first().click();
   const viewer3 = await v3Promise;
@@ -930,10 +991,46 @@ async function main() {
   await waitFor(() => viewer3.isEnabled('#code-submit'), '提交按钮可用', 5000);
   await viewer3.click('#code-submit');
   await waitFor(() => viewer3.evaluate(() => document.getElementById('video').videoWidth > 0), '第三次连接收到画面', 30000);
+
+  stepLog('悬浮条点「隐藏」：提示条消失，托盘仍是「远控中」；托盘「显示提示条」恢复');
+  {
+    const ov3 = await waitFor(() => windowsOf(A, 'overlay')[0], 'A 的悬浮条', 10000);
+    // 鼠标停在悬浮条上（上次拖到的左边缘）：3 秒介绍结束后也保持展开
+    await setCursor(A, { x: waA.x + 10, y: snapped.y + 10 });
+    await ov3.waitForSelector('#hide', { state: 'visible', timeout: 5000 });
+    const tip = await ov3.getAttribute('#hide', 'title');
+    assert(/本次远控期间不再显示/.test(tip || ''), '「隐藏」按钮有说明：' + tip);
+    await ov3.click('#hide');
+    await waitFor(async () => (await overlayInfo(A)).visible === false, '点「隐藏」后提示条消失', 3000, 50);
+    const t = await waitFor(async () => {
+      const x = await traySnap(A);
+      return x && x.remote ? x : null;
+    }, '托盘仍是「远控中」', 3000);
+    assert(t.items.some((i) => i.label.includes(fmt(idB)) && /正在远程控制本机/.test(i.label)), '托盘菜单列出谁在控制：' + trayLabels(t));
+    // 隐藏后鼠标一直停在原位置、等过 3 秒也不出现
+    await sleep(3200);
+    assert((await overlayInfo(A)).visible === false, '隐藏后不会因为鼠标经过或时间到了又出现');
+    await setCursor(A, null);
+    assert(await trayClick(A, '显示提示条'), '托盘菜单点「显示提示条」');
+    await waitFor(async () => {
+      const i = await overlayInfo(A);
+      return i.visible && isFull(i.bounds);
+    }, '托盘「显示提示条」后完整显示', 3000, 50);
+    await waitFor(async () => {
+      const i = await overlayInfo(A);
+      return i.visible && isMini(i.bounds);
+    }, '约 3 秒后缩成小标签（不再隐藏）', 6000, 100);
+  }
+
+  stepLog('进行中的会话里 A 关闭「允许远程协助」，会话立即结束，托盘恢复正常');
   await A.main.click('.allow-switch .switch');
   await waitFor(() => readConfig(DIR_A).allowRemote === false, 'A 的 allowRemote=false');
   await waitFor(async () => /对方已关闭远程协助/.test((await viewer3.textContent('#card-ended')) || ''), 'viewer 显示「对方已关闭远程协助」', 10000);
   await waitFor(() => windowsOf(A, 'host').length === 0, 'A 的 host 窗口关闭', 10000);
+  await waitFor(async () => {
+    const t = await traySnap(A);
+    return t && !t.remote && !trayLabels(t).includes('断开所有远控') && (process.platform !== 'darwin' || t.title === '');
+  }, '会话结束后托盘恢复正常', 5000);
   const c3 = viewer3.waitForEvent('close', { timeout: 5000 });
   await viewer3.click('#card-ended [data-action="close"]');
   await c3;
@@ -1063,16 +1160,59 @@ async function main() {
     await waitFor(() => windowsOf(A, 'host').length === 0, 'A 的 host 窗口关闭', 10000);
   }
 
-  stepLog('去掉中间人后正常连接不受影响，两端都核对通过 DTLS 证书');
+  stepLog('A 在设置里关掉「被远程控制时显示顶部提示条」');
+  await A.main.click('#btn-menu');
+  await A.main.locator('.menu-item', { hasText: '设置' }).first().click();
+  await A.main.waitForSelector('#st-overlay', { state: 'attached', timeout: 5000 });
+  assert(await A.main.isChecked('#st-overlay'), '默认显示顶部提示条');
+  await A.main.locator('.switch', { has: A.main.locator('#st-overlay') }).click();
+  assert(!(await A.main.isChecked('#st-overlay')), '开关已关');
+  await sleep(300); // 等开关动画
+  await shot(A.main, '11-settings-overlay-off');
+  await A.main.locator('.modal-foot button', { hasText: '保存' }).click();
+  await waitFor(() => readConfig(DIR_A).overlayShow === false, 'A 的配置 overlayShow=false');
+
+  stepLog('去掉中间人后正常连接不受影响，两端都核对通过 DTLS 证书；提示条关闭时开始仍完整显示 3 秒再隐藏，托盘「断开所有远控」');
   const okLogsA = (readAppLog(DIR_A).match(/DTLS 远端证书核对通过/g) || []).length;
+  // 后台每 50ms 看一次悬浮条：记下第一次显示（完整条）和之后隐藏的时间
+  const seen = { shownAt: 0, fullAt: 0, hiddenAt: 0, stop: false };
+  const watcher = (async () => {
+    while (!seen.stop && !seen.hiddenAt) {
+      const i = await overlayInfo(A).catch(() => null);
+      const now = Date.now();
+      if (i && i.visible && !seen.shownAt) seen.shownAt = now;
+      if (i && i.visible && isFull(i.bounds) && !seen.fullAt) seen.fullAt = now;
+      if (seen.shownAt && i && !i.visible) seen.hiddenAt = now;
+      await sleep(50);
+    }
+  })();
   const vOk = await connectAgain();
   await waitFor(() => vOk.evaluate(() => document.getElementById('video').videoWidth > 0), '恢复后收到画面', 30000);
   await waitFor(() => (readAppLog(DIR_A).match(/DTLS 远端证书核对通过/g) || []).length > okLogsA, 'A 记录 DTLS 证书核对通过', 5000);
+  {
+    await waitFor(() => seen.hiddenAt, '关了提示条：完整显示后自动隐藏', 10000, 100);
+    seen.stop = true;
+    await watcher;
+    const shownMs = seen.hiddenAt - seen.shownAt;
+    log(`提示条关闭：有人连进来时完整显示 ${shownMs}ms 后隐藏`);
+    assert(seen.fullAt && seen.fullAt - seen.shownAt < 300, '关了提示条：有人连进来时仍完整显示（不是小标签）');
+    assert(shownMs >= 2700 && shownMs <= 4500, '完整显示约 3 秒后才隐藏：' + shownMs);
+    await sleep(1000);
+    assert((await overlayInfo(A)).visible === false, '隐藏后不再出现');
+    const t = await traySnap(A);
+    assert(t && t.remote, '隐藏后托盘仍是「远控中」');
+  }
   const cOk = vOk.waitForEvent('close', { timeout: 10000 });
-  await showToolbar(vOk);
-  await vOk.click('#btn-disconnect');
-  await cOk;
+  assert(await trayClick(A, '断开所有远控'), '托盘菜单点「断开所有远控」');
+  await waitFor(async () => /对方已结束远程控制/.test((await vOk.textContent('#card-ended')) || ''), 'viewer 显示「对方已结束远程控制」', 10000);
   await waitFor(() => windowsOf(A, 'host').length === 0, 'A 的 host 窗口关闭', 10000);
+  await waitFor(async () => {
+    const t = await traySnap(A);
+    return t && !t.remote;
+  }, '会话结束后托盘恢复正常', 5000);
+  await vOk.click('#card-ended [data-action="close"]');
+  await cOk;
+  await A.main.evaluate(() => window.ppdesk.setSettings({ overlayShow: true }));
 
   stepLog('同一 ID 连本机应被拒绝');
   const self = await A.main.evaluate((id) => window.ppdesk.connect(id), idA);

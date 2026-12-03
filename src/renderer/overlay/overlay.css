@@ -1,5 +1,5 @@
 /* PP远程 — 被控端顶部悬浮条（透明无边框窗口，可拖动）
- * 平时窗口缩成约 132×28 的小标签（.mini），鼠标移上去主进程把窗口放大成完整条（.bar），
+ * 平时窗口缩成约 96×22 的小标签（.mini，半透明、点击穿透），鼠标停留约 0.6 秒主进程把窗口放大成完整条（.bar），
  * 两种形态按窗口宽度切换（见文末 @media），不靠透明遮挡，窗口外的区域不拦截鼠标。 */
 * { box-sizing: border-box; }
 html, body {
@@ -17,9 +17,9 @@ body { display: flex; align-items: center; justify-content: center; padding: 4px
   align-items: center;
   gap: 8px;
   max-width: 100%;
-  height: 38px;
-  padding: 0 6px 0 14px;
-  border-radius: 19px;
+  height: 34px;
+  padding: 0 5px 0 13px;
+  border-radius: 17px;
   background: rgba(24, 24, 28, .9);
   border: 1px solid rgba(255, 255, 255, .12);
   color: #f2f2f7;
@@ -47,6 +47,8 @@ body { display: flex; align-items: center; justify-content: center; padding: 4px
 }
 .text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .text b { font-weight: 600; font-variant-numeric: tabular-nums; }
+/* 名字太长时只截断名字，「正在远程控制本机」始终完整（完整名字在 title 里） */
+.text .name { display: inline-block; max-width: 150px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 .timer { flex: none; color: #aeaeb2; font-variant-numeric: tabular-nums; font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
 .timer::before { content: "·"; margin-right: 8px; color: #636366; font-family: inherit; }
 button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
@@ -62,12 +64,24 @@ button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
 }
 .nav:hover { background: rgba(255, 255, 255, .14); }
 .nav svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.icon-btn {
+  flex: none;
+  width: 24px; height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: #c7c7cc;
+  display: flex; align-items: center; justify-content: center;
+}
+.icon-btn:hover { background: rgba(255, 255, 255, .14); color: #fff; }
+.icon-btn svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
 .btn {
   flex: none;
-  height: 26px;
-  padding: 0 12px;
+  height: 24px;
+  padding: 0 11px;
   border: 0;
-  border-radius: 13px;
+  border-radius: 12px;
   background: #ff453a;
   color: #fff;
   font-weight: 600;
@@ -83,11 +97,11 @@ button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
   display: none;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 5px;
   width: 100%;
   height: 100%;
-  padding: 0 10px;
-  border-radius: 14px;
+  padding: 0 8px;
+  border-radius: 11px;
   background: rgba(24, 24, 28, .86);
   border: 1px solid rgba(255, 255, 255, .14);
   color: #f2f2f7;
@@ -95,17 +109,16 @@ button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
   -webkit-app-region: drag;
   cursor: default;
 }
-.mini .rec { width: 7px; height: 7px; box-shadow: 0 0 0 2px rgba(255, 69, 58, .28); }
-.mini-label { font-size: 12px; font-weight: 600; letter-spacing: .5px; }
+.mini .rec { width: 6px; height: 6px; box-shadow: 0 0 0 2px rgba(255, 69, 58, .28); }
 .mini-count {
-  padding: 2px 5px;
+  padding: 1px 5px;
   border-radius: 7px;
   background: #1f6fff;
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 600;
 }
 .mini-count:empty { display: none; }
-.mini-timer { color: #c7c7cc; font: 11.5px "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+.mini-timer { color: #e5e5ea; font: 11px "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
 .mini.hidden { visibility: hidden; }
 
 /* 窗口缩成小标签时：只显示 .mini；完整条移出文档流、隐藏（仍可量出完整宽度） */

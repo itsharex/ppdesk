@@ -2,7 +2,8 @@
  * PP远程 PPDesk — 被控端悬浮条
  * 单会话：「设备 123 456 789（名字）正在远程控制本机 · 00:12:34 [断开]」
  * 多会话：显示数量，可用 ‹ › 切换查看每个会话，支持单个断开与全部断开。
- * 平时缩成小标签「● 远控中 00:12:34」；展开/缩回由主进程按鼠标位置改窗口大小（session-manager.js），
+ * 平时缩成小标签「● 00:12:34」；展开/缩回由主进程按鼠标位置改窗口大小（overlay-window.js），
+ * 「隐藏」按钮让本次远控期间不再显示（托盘 / 菜单栏图标提示「远控中」，可从那里重新打开）。
  * 这里只按窗口宽度切换样式，并提供 __ppOverlayMeasure() 让主进程量出完整条需要的宽度。
  */
 (function () {
@@ -50,11 +51,10 @@
     $('count').textContent = sessions.length + ' 个会话';
     $('mini-count').textContent = multi ? String(sessions.length) : '';
     var who = '设备 <b>' + R.escapeHtml(R.formatId(s.peerId) || '未知') + '</b>' +
-      (s.peerName ? '（' + R.escapeHtml(s.peerName) + '）' : '');
-    $('text').innerHTML = who + ' 正在远程控制本机';
+      (s.peerName ? '（<span class="name">' + R.escapeHtml(s.peerName) + '</span>）' : ' ');
+    $('text').innerHTML = who + '正在远程控制本机';
     $('text').title = (R.formatId(s.peerId) || '') + (s.peerName ? '（' + s.peerName + '）' : '') + ' 正在远程控制本机';
     $('disconnect').title = '断开 ' + (R.formatId(s.peerId) || '该设备') + ' 的远程控制';
-    $('mini').title = (multi ? sessions.length + ' 台设备' : '设备 ' + (R.formatId(s.peerId) || '未知')) + ' 正在远程控制本机（鼠标移上来查看、断开）';
     tick();
   }
 
@@ -107,6 +107,12 @@
     $('disconnect').disabled = true;
     try { ED.disconnect(s.connId); } catch (e) { console.error(e); }
     setTimeout(function () { $('disconnect').disabled = false; }, 800);
+  });
+  // 托盘叫法：mac 是「菜单栏」，Windows 是「任务栏右下角托盘」
+  var trayName = ED && ED.platform === 'mac' ? '菜单栏' : '任务栏右下角托盘';
+  $('hide').title = '隐藏提示条：本次远控期间不再显示，' + trayName + '的 PP远程 图标会显示「远控中」，可在它的菜单里重新显示或断开';
+  $('hide').addEventListener('click', function () {
+    try { ED.hide(); } catch (e) { console.error(e); }
   });
   $('disconnect-all').addEventListener('click', function () {
     try { ED.disconnect('all'); } catch (e) { console.error(e); }

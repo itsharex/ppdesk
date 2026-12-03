@@ -205,6 +205,8 @@ function buildState() {
     requireConfirm: store.get('requireConfirm'),
     launchAtLogin: store.get('launchAtLogin'),
     defaultQuality: store.get('defaultQuality'),
+    overlayShow: store.get('overlayShow') !== false,
+    overlayHidden: sm ? sm.isOverlayHidden() : false,
     activeSessions: sm ? sm.getActiveSessions() : [],
     hostLockedUntil: sm && sm.getHostLock() ? sm.getHostLock().until : 0,
     version: app.getVersion(),
@@ -564,6 +566,10 @@ function registerIpc() {
       assert(QUALITIES.includes(partial.defaultQuality));
       patch.defaultQuality = partial.defaultQuality;
     }
+    if (partial.overlayShow !== undefined) {
+      assert(isBool(partial.overlayShow));
+      patch.overlayShow = partial.overlayShow;
+    }
     const prevUrl = store.get('serverUrl');
     const prevName = store.get('deviceName');
     store.set(patch);
@@ -574,6 +580,7 @@ function registerIpc() {
       signaling.restart();
     }
     if (patch.launchAtLogin !== undefined) applyLoginItem(patch.launchAtLogin);
+    if (patch.overlayShow !== undefined) sm.onOverlaySettingChanged(patch.overlayShow);
     pushState();
   });
 
@@ -652,7 +659,8 @@ function registerIpc() {
   });
 
   // 剪贴板：DTLS 远端证书核对通过前不读（不把本机剪贴板发给未确认的对端）也不写
-  handle('clip:read', ['viewer', 'host'], (r) => {
+  // 被控端断开时 host 页面的剪贴板轮询可能正好撞上会话结束（角色已注销）：返回 null（暂时读不到），不在 stderr 报错
+  handleSoft('clip:read', ['viewer', 'host'], null, (r) => {
     if (!sm.peerVerified(r.sess)) return null;
     // 读剪贴板是同步调用，会卡住整个主进程（信令、认证、其它会话都停）。
     // Windows 远程桌面开着剪贴板重定向时，剪贴板内容由 rdpclip 延迟提供，远程桌面客户端不响应时一次读取能卡几十秒；
@@ -817,6 +825,8 @@ function registerIpc() {
   on('overlay:disconnect', ['overlay'], (r, e, target) => {
     if (target === 'all' || isStr(target, 128)) sm.overlayDisconnect(target);
   });
+
+  on('overlay:hide', ['overlay'], () => sm.overlayHide());
 }
 
 // ---------- 安全加固 ----------
@@ -998,6 +1008,8 @@ app.whenReady().then(() => {
       setAllowRemote: (v) => setAllowRemote(!!v),
       quit: quitApp,
       rdpToConsole,
+      showOverlay: () => sm.overlayShow(),
+      disconnectAllHosts: () => sm.overlayDisconnect('all'),
     });
     tray.update(buildState());
   } catch (e) {
