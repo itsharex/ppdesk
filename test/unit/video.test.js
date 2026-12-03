@@ -565,3 +565,39 @@ test('抓屏极慢：鼠标移动次数取「收到的」和「指针真正动�
   }
   assert.equal(slow, true);
 });
+
+test('画面刚停下时临时提高采集帧率下限（补刷新帧让糊帧变清楚）；没动过、没有显示器的 1fps 抓屏不触发', () => {
+  const B = R.REFRESH_BOOST;
+  const run = (caps, t0 = 0) => {
+    let s = R.createRefreshBoost();
+    return caps.map((cap, i) => {
+      const r = R.refreshBoostStep(s, cap, t0 + i * 1000);
+      s = r.state;
+      return (r.on ? 'on' : 'off') + (r.changed ? '*' : '');
+    });
+  };
+  // 拖窗口 3 秒后停下：停下那一秒开（改一次约束），MS 后撤（再改一次）
+  const secs = B.MS / 1000;
+  const out = run([30, 35, 30, 1, ...Array(secs + 1).fill(1)]);
+  assert.deepEqual(out.slice(0, 4), ['off', 'off', 'off', 'on*']);
+  assert.equal(out.filter((x) => x.endsWith('*')).length, 2, '只改两次约束');
+  assert.equal(out.at(-1), 'off');
+  assert.equal(out.indexOf('off*'), 3 + secs);
+  // 开着期间刷新帧 5fps：不算在动，也不算停下，不续期
+  assert.deepEqual(run([30, 1, B.FPS, B.FPS]).slice(1), ['on*', 'on', 'on']);
+  // 开着时又动起来：续期，不撤也不重改约束；再停下后从那时起再算 MS
+  const again = run([30, 1, 30, 30, 1, ...Array(secs).fill(1)]);
+  assert.deepEqual(again.slice(0, 5), ['off', 'on*', 'on', 'on', 'on']);
+  assert.equal(again.at(-1), 'off*', '最后一次停下后 MS 才撤');
+  // 一直静止 / 只有光标小变化：不开
+  assert.ok(run([1, 1, 2, 1, 0, 1]).every((x) => x === 'off'));
+  // 没有显示器（DXGI 每帧等 500ms，约 1fps）一直在动鼠标：采集到不了 MOVING_CAP，不开
+  assert.ok(run([1, 2, 1, 1, 2, 1, 1]).every((x) => x === 'off'));
+  // 慢慢变化（3–11fps）不算停下
+  assert.ok(run([30, 8, 6, 4, 3]).every((x) => x === 'off'));
+  // 采样无效（重新抓屏期间）不改变状态
+  const st = { moving: true, until: 0 };
+  assert.equal(R.refreshBoostStep(st, null, 0).state, st);
+  assert.equal(R.refreshBoostStep(st, NaN, 0).changed, false);
+  assert.equal(R.refreshBoostStep(null, 1, 0).on, false);
+});

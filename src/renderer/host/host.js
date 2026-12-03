@@ -60,6 +60,7 @@
     cursorPrevSlow: 0,       // 上次 perfTick 时的 cursorCount（指针真正动了的次数，见 slowCaptureMoves）
     slowCap: null,           // 抓屏极慢的计数（对方没有显示器 / 显示器已关闭）
     slowCapSent: false,      // 已告诉控制端（每会话一次）
+    refreshBoost: null,      // 画面刚停下时临时提高采集帧率下限，让编码器尽快把糊帧补清楚（R.refreshBoostStep）
     codecNoSwitch: false,    // 对方没协商 VP8 / AV1、切换失败：本会话不再切换编码器
     av1Since: 0,             // 本次开始用 AV1 的时间（算退回间隔）
     lastRetryWait: 0,        // 上次退回 VP8 后等了多久再试 AV1（再退回时翻倍）
@@ -270,6 +271,13 @@
     return stream;
   }
 
+  /** 采集帧率约束：上限按画质档；画面刚停下时加下限补刷新帧（R.refreshBoostStep） */
+  function captureConstraints(q) {
+    var fr = { max: q.maxFramerate };
+    if (state.refreshBoost && state.refreshBoost.until > 0) fr.min = Math.min(R.REFRESH_BOOST.FPS, q.maxFramerate);
+    return { frameRate: fr };
+  }
+
   /** 采集轨道的实际尺寸（取不到时用显示器尺寸） */
   function trackSize(track, display) {
     var s = track && track.getSettings ? track.getSettings() : {};
@@ -297,7 +305,7 @@
       // 三档都按屏幕内容编码（见 rtc-common CONTENT_HINT）：0.1.8 流畅档用 motion，WebRTC 会自己把 720p 降到 480p / 360p
       try { track.contentHint = R.CONTENT_HINT; } catch (e) { /* ignore */ }
       if (!ED.isFakeScreen && track.applyConstraints) {
-        track.applyConstraints({ frameRate: { max: q.maxFramerate } }).catch(function () { /* 部分采集源不支持 */ });
+        track.applyConstraints(captureConstraints(q)).catch(function () { /* 部分采集源不支持 */ });
       }
     }
     var sender = state.sender;
@@ -494,6 +502,11 @@
         pixels: cur.width && cur.height ? cur.width * cur.height : (sz.w || 0) * (sz.h || 0), maxFps: q.maxFramerate || 0, bweDrop: bweDrop,
         limit: R.limitReason(prev, cur), ramp: !state.connectedAt || Date.now() - state.connectedAt < R.AUTO_RES.RAMP_MS };
       checkSlowCapture(r, moves);
+      var rb = R.refreshBoostStep(state.refreshBoost, r.cap, Date.now());
+      state.refreshBoost = rb.state;
+      if (rb.changed && q.maxFramerate && state.track && state.track.applyConstraints && !ED.isFakeScreen) {
+        state.track.applyConstraints(captureConstraints(q)).catch(function () { /* 部分采集源不支持 */ });
+      }
       if (!state.codecNoSwitch && r.codec) {
         var av1 = 'video/av1';
         var tier = R.tierCodec(state.quality);

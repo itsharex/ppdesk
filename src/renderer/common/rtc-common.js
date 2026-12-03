@@ -516,6 +516,42 @@
     return Math.max(0, Math.min(a, b));
   }
 
+  // 画面刚停下（滚动 / 拖窗口结束）时最后几帧常是码率不够时编出来的高 QP 糊帧。Chromium 抓屏画面不变就不出新帧，
+  // 只靠约 1fps 的刷新帧，编码器要很久才把它补清楚（gwin 均衡档限 250K 实测：停下后 QP 196→40 约 16 秒，期间一直糊）。
+  // 0.1.9 没这个问题是碰巧：被控端提示条一直在跳秒和闪红点，屏幕一直在变，采集一直 30fps+；0.1.10 提示条缩成小标签后
+  // 静止时只剩 ~1fps。做法：刚动过（采集 ≥ MOVING_CAP）、停下来（采集 < STILL_CAP）后 MS 毫秒内把采集帧率下限提到 FPS
+  // （applyConstraints frameRate.min，Chromium 按它补刷新帧），同条件约 7 秒变清楚，不限码率时 1–2 秒；之后撤掉，
+  // 静止时不多耗 CPU / 流量。没有显示器、抓屏约 1fps 的机器采集到不了 MOVING_CAP，不会触发，不影响 slowCaptureStep。
+  // 不用 frameRate.min = 0（WebRTC 零赫兹屏幕共享）：它在带宽不够时按最高帧率一直重复编码，4 核机器上 CPU 吃满。
+  var REFRESH_BOOST = { FPS: 5, MOVING_CAP: 12, STILL_CAP: 3, MS: 10000 };
+
+  function createRefreshBoost() {
+    return { moving: false, until: 0 };
+  }
+
+  /**
+   * 纯函数：每秒一次。cap: 这一秒采集帧率；now: 毫秒。
+   * 返回 {state, on: 现在该不该提高采集下限, changed: on 和上次比变了没有（变了才 applyConstraints）}。
+   * 动着的时候已开着就一直续期（不来回改约束），停下后 MS 才撤。
+   */
+  function refreshBoostStep(state, cap, now) {
+    var s = state || createRefreshBoost();
+    var B = REFRESH_BOOST;
+    var wasOn = s.until > 0;
+    if (cap == null || !isFinite(cap)) return { state: s, on: wasOn, changed: false };
+    var next = { moving: s.moving, until: s.until };
+    if (cap >= B.MOVING_CAP) {
+      next.moving = true;
+      if (next.until) next.until = now + B.MS;
+    } else if (cap < B.STILL_CAP && s.moving) {
+      next.moving = false;
+      next.until = now + B.MS;
+    }
+    if (next.until && now >= next.until) next.until = 0;
+    var on = next.until > 0;
+    return { state: next, on: on, changed: on !== wasOn };
+  }
+
   /** 控制端提示文字（被控端发来 {t:'cap-slow', fps}） */
   function slowCaptureText(fps) {
     var n = Math.max(1, Math.round(Number(fps) || 1));
@@ -1588,6 +1624,9 @@
     SLOW_CAPTURE: SLOW_CAPTURE,
     createSlowCapture: createSlowCapture,
     slowCaptureStep: slowCaptureStep,
+    REFRESH_BOOST: REFRESH_BOOST,
+    createRefreshBoost: createRefreshBoost,
+    refreshBoostStep: refreshBoostStep,
     slowCaptureText: slowCaptureText,
     slowCaptureMoves: slowCaptureMoves,
     lanEnd: lanEnd,
