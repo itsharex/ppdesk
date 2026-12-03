@@ -168,3 +168,40 @@ test('启动时清理超过 TTL 未上线的设备', async () => {
     assert.equal(srv.store.has('223456789'), true);
   });
 });
+
+test('整台服务器会话上限：满了返回 server-full（带提示文字），会话结束后又能连', async () => {
+  const message = '官方免费服务器人数已满，请自建服务器';
+  await withServer({ maxTotalSessions: 2, serverFullMessage: message }, async (srv, mk) => {
+    const a = await mk();
+    const b = await mk();
+    const hosts = [await mk(), await mk(), await mk()];
+    a.send({ type: 'connect', targetId: hosts[0].id, connId: 'full1' });
+    await hosts[0].next('incoming');
+    b.send({ type: 'connect', targetId: hosts[1].id, connId: 'full2' });
+    await hosts[1].next('incoming');
+
+    b.send({ type: 'connect', targetId: hosts[2].id, connId: 'full3' });
+    const err = await b.next('connect-error');
+    assert.equal(err.connId, 'full3');
+    assert.equal(err.reason, 'server-full');
+    assert.equal(err.message, message);
+    await hosts[2].none('incoming');
+
+    a.send({ type: 'bye', connId: 'full1' });
+    await hosts[0].next('bye');
+    b.send({ type: 'connect', targetId: hosts[2].id, connId: 'full4' });
+    await hosts[2].next('incoming');
+  });
+});
+
+test('默认不限整台服务器会话数', async () => {
+  await withServer({}, async (srv, mk) => {
+    const ctrl = await mk();
+    for (let i = 0; i < 4; i++) {
+      const host = await mk();
+      ctrl.send({ type: 'connect', targetId: host.id, connId: 'nolimit' + i });
+      await host.next('incoming');
+    }
+    await ctrl.none('connect-error');
+  });
+});

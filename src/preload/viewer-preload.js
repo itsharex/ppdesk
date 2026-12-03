@@ -29,6 +29,8 @@ contextBridge.exposeInMainWorld('ppdesk', {
   verifyDtls: (certs) => ipcRenderer.invoke('session:verifyDtls', certs),
   readClipboard: () => ipcRenderer.invoke('clip:read'),
   writeClipboard: (text) => ipcRenderer.invoke('clip:write', text),
+  // 公共服务器人数已满时打开自建服务器教程（地址由主进程固定）
+  openSelfHostGuide: () => ipcRenderer.send('viewer:openSelfHostGuide'),
   setFullScreen: (v) => ipcRenderer.send('viewer:setFullScreen', !!v),
   isFullScreen: () => ipcRenderer.invoke('viewer:isFullScreen'),
   onWindowFocus: (cb) => subscribe('viewer:focus', cb),

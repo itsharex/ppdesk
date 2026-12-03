@@ -186,6 +186,7 @@
       insecure: ['连接存在安全风险，已中止', '对方的身份或加密指纹校验失败，可能有人在中间拦截或篡改连接。\n请确认网络和信令服务器可信后再试。'],
       'host-disabled': ['对方已关闭远程协助', '对方关闭了「允许他人远程协助」，本次远程控制已结束。'],
       'too-many-sessions': ['同时控制的设备过多', '请先断开一些正在进行的远程控制后再试。'],
+      'server-full': ['免费服务器使用人数已满', '官方免费服务器同时使用的人数已达上限，请稍后再试。\n也可以自己搭建服务器（免费开源，一条命令部署），搭好后在主界面「设置 → 信令服务器地址」里填入自己的地址。'],
       busy: ['对方正忙', '对方同时被远程控制的会话已达上限，请稍后再试。'],
       'host-disconnected': ['对方已结束远程控制', '对方在悬浮条上点击了「断开」。'],
       'host-crashed': ['对方会话异常退出', '请重新连接。'],
@@ -226,6 +227,7 @@
     $('ended-icon').innerHTML = normalEnd ? ICONS.info : ICONS.error;
     $('ended-icon').classList.toggle('info', normalEnd);
     $('btn-reconnect').style.display = info.retry ? '' : 'none';
+    $('btn-selfhost').style.display = reason === 'server-full' && ED.openSelfHostGuide ? '' : 'none';
     updateTitle(wasStreaming ? '已断开' : info.title);
     if (st.fullscreen) setFullScreen(false);
   }
@@ -1661,6 +1663,8 @@
       try { ED.close(st.phase === 'ended' ? 'ended' : 'user-cancel'); } catch (err) { /* ignore */ }
     } else if (act.dataset.action === 'reconnect') {
       reconnect();
+    } else if (act.dataset.action === 'selfhost') {
+      try { ED.openSelfHostGuide(); } catch (err) { /* ignore */ }
     }
   });
 
@@ -1864,7 +1868,7 @@
         onRemoteIce(data.candidate);
         break;
       case 'connect-error':
-        end(data.reason || 'offline', { fromPeer: true });
+        end(data.reason || 'offline', { fromPeer: true, detail: typeof data.message === 'string' ? data.message.slice(0, 300) : '' });
         break;
       case 'bye':
         end(data.reason || 'peer-closed', { fromPeer: true });

@@ -461,7 +461,11 @@ class SessionManager extends EventEmitter {
     const c = this.controllers.get(msg.connId);
     if (!c || c.state === 'ended') return;
     const reason = strOr(msg.reason, 32, 'invalid');
-    this._deliverViewer(c, { kind: 'connect-error', reason });
+    const out = { kind: 'connect-error', reason };
+    // 服务器附带的提示文字（如公共服务器人数已满时的说明），界面直接显示
+    const message = strOr(msg.message, 300).trim();
+    if (message) out.message = message;
+    this._deliverViewer(c, out);
     this._endController(c, reason, false);
   }
 

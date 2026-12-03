@@ -121,3 +121,12 @@ test('滑动窗口限流', () => {
   l.prune(5000);
   assert.equal(l.hits.size, 0);
 });
+
+test('loadConfig：MAX_TOTAL_SESSIONS / SERVER_FULL_MESSAGE', () => {
+  const { loadConfig } = require('../lib/config');
+  const quiet = { warn() {}, log() {}, info() {}, error() {} };
+  assert.equal(loadConfig({}, quiet).maxTotalSessions, 0);
+  const c = loadConfig({ MAX_TOTAL_SESSIONS: '20', SERVER_FULL_MESSAGE: '  满了  ' }, quiet);
+  assert.equal(c.maxTotalSessions, 20);
+  assert.equal(c.serverFullMessage, '满了');
+});

@@ -476,6 +476,8 @@ function on(channel, roles, fn) {
 
 // app:openExternal 允许打开的站点
 const EXTERNAL_HOSTS = new Set(['github.com']);
+// 公共服务器人数已满时，控制端窗口里「自建服务器教程」按钮打开的固定地址（渲染进程不能传入网址）
+const SELF_HOST_GUIDE_URL = 'https://github.com/prompt2app/ppdesk/tree/main/deploy';
 
 class ArgError extends Error {}
 function assert(cond, msg) {
@@ -714,6 +716,10 @@ function registerIpc() {
 
   on('viewer:ended', ['viewer'], (r, e, reason) => {
     sm.viewerEnded(r.sess, isStr(reason, 64) ? reason : 'closed');
+  });
+
+  on('viewer:openSelfHostGuide', ['viewer'], () => {
+    shell.openExternal(SELF_HOST_GUIDE_URL).catch(() => {});
   });
 
   on('viewer:setCaptureKeys', ['viewer'], (r, e, v) => {

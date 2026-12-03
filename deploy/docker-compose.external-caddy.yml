@@ -24,6 +24,8 @@ services:
       TURNS_PORT: ${TURNS_PORT:-5349}
       TURN_SECRET: ${TURN_SECRET:?请在 .env 里设置 TURN_SECRET（openssl rand -hex 32）}
       TURN_TTL: ${TURN_TTL:-86400}
+      MAX_TOTAL_SESSIONS: ${MAX_TOTAL_SESSIONS:-0}   # 整台服务器同时进行的远程会话上限，0 = 不限
+      SERVER_FULL_MESSAGE: ${SERVER_FULL_MESSAGE:-}  # 满额时给控制端的提示（可不填，客户端有默认文案）
     volumes:
       - signal-data:/data
 

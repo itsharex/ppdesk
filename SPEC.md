@@ -84,7 +84,7 @@ ppdesk/
 | `registered` | `deviceId`, `deviceKey`, `iceServers`, `iceTtl?`（TURN_SECRET 临时凭证的有效秒数；静态凭证时不带） |
 | `ice-servers` | `iceServers`, `iceTtl?`（对 `ice-refresh` 的回复，内容同 registered） |
 | `incoming` | `connId`, `from`(控制端 ID), `fromName`, `fromPlatform` |
-| `connect-error` | `connId`, `reason`: `'offline'\|'self'\|'rate-limited'\|'invalid'\|'too-many-sessions'` |
+| `connect-error` | `connId`, `reason`: `'offline'\|'self'\|'rate-limited'\|'invalid'\|'too-many-sessions'\|'server-full'`，可选 `message`（服务器给用户的提示文字，客户端原样显示）。`server-full`：整台服务器同时进行的会话数达到 `MAX_TOTAL_SESSIONS`（公共服务器用来控制中转流量费，默认 0 不限） |
 | `signal` / `bye` | 如上 |
 | `presence` | `online: {[id]: boolean}` |
 | `kicked` | — |

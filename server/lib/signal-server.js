@@ -80,6 +80,9 @@ function createSignalServer(opts = {}) {
     msgBurst: opts.msgBurst ?? MSG_BURST,
     offlineGraceMs: opts.offlineGraceMs ?? OFFLINE_GRACE_MS,
     deviceTtlDays: opts.deviceTtlDays ?? DEVICE_TTL_DAYS,
+    // 整台服务器同时存在的远程会话上限（含未建立的；0 = 不限）。公共免费服务器用它控制中转流量费
+    maxTotalSessions: opts.maxTotalSessions ?? 0,
+    serverFullMessage: opts.serverFullMessage || '',
   };
   const store = new DeviceStore(opts.dataFile || './data/devices.json', log);
   const ipLimiter = new SlidingWindowLimiter(CONNECT_PER_IP_PER_MIN, 60 * 1000);
@@ -307,6 +310,12 @@ function createSignalServer(opts = {}) {
     if (targetId === client.deviceId) return fail('self');
     const target = online.get(targetId);
     if (!target) return fail('offline');
+    if (limits.maxTotalSessions > 0 && sessions.size >= limits.maxTotalSessions) {
+      log.warn(`[connect] 服务器会话已满（${sessions.size}/${limits.maxTotalSessions}），拒绝 ${client.deviceId}`);
+      const out = { type: 'connect-error', connId, reason: 'server-full' };
+      if (limits.serverFullMessage) out.message = limits.serverFullMessage;
+      return send(client, out);
+    }
     const count = sessionCountAsController(client.deviceId);
     if (count.total >= MAX_SESSIONS_PER_CONTROLLER) return fail('too-many-sessions');
     if (count.pending >= MAX_PENDING_PER_CONTROLLER) return fail('rate-limited');

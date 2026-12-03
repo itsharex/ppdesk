@@ -142,6 +142,8 @@ function loadConfig(env = process.env, log = console) {
     maxConnPerIp: intEnv(env.MAX_CONN_PER_IP, 200),
     maxConnections: intEnv(env.MAX_CONNECTIONS, 20000),
     deviceTtlDays: intEnv(env.DEVICE_TTL_DAYS, 180),
+    maxTotalSessions: intEnv(env.MAX_TOTAL_SESSIONS, 0),
+    serverFullMessage: (env.SERVER_FULL_MESSAGE || '').trim().slice(0, 300),
   };
 }
 
