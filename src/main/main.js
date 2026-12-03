@@ -58,6 +58,7 @@ const { createTray } = require('./tray');
 const cursorShape = require('./cursor-shape');
 const devflags = require('./devflags');
 const permissions = require('./permissions');
+const { contextMenuItems } = require('./overlay-logic');
 const resolution = require('./resolution');
 const { createProvider: createResolutionProvider } = require('./resolution-providers');
 
@@ -615,6 +616,11 @@ function registerIpc() {
     store.updateDevice(id, { remark: remark.trim().slice(0, 64) });
   });
 
+  handle('app:clearDevicePassword', ['app'], (r, e, id) => {
+    assert(isDeviceId(id));
+    store.clearDevicePassword(id);
+  });
+
   handle('app:removeDevice', ['app'], (r, e, id) => {
     assert(isDeviceId(id));
     store.removeDevice(id);
@@ -705,9 +711,9 @@ function registerIpc() {
   // ===== viewer =====
   handle('viewer:getSession', ['viewer'], (r) => sm.viewerGetSession(r.sess));
 
-  on('viewer:submitCode', ['viewer'], (r, e, code) => {
+  on('viewer:submitCode', ['viewer'], (r, e, code, remember) => {
     if (!isStr(code, 64) || !code.trim()) return;
-    sm.viewerSubmitCode(r.sess, code);
+    sm.viewerSubmitCode(r.sess, code, remember === true);
   });
 
   on('viewer:close', ['viewer'], (r, e, reason) => {
@@ -782,7 +788,8 @@ function registerIpc() {
   });
 
   // 分辨率：displayId 为当前显示器 id；w/h 为要改成的分辨率（必须在 resList 列出的档里）
-  handle('host:resList', ['host'], (r, e, displayId) => {
+  // 会话刚结束、host 窗口正在关时 resList 定时器（100ms 去抖）可能还会发一次：给「不支持」而不是抛错
+  handleSoft('host:resList', ['host'], { supported: false, reason: 'unsupported' }, (r, e, displayId) => {
     assert(isStr(displayId, 64));
     return sm.hostResList(r.sess, displayId);
   });
@@ -845,6 +852,24 @@ function registerIpc() {
   });
 
   on('overlay:hide', ['overlay'], () => sm.overlayHide());
+
+  // 右键提示条：原生菜单「隐藏提示条 / 断开」。隐藏仍走 overlayHide（远程输入刚发生时会被拒绝并说明原因，
+  // 控制端不能借右键替本机用户隐藏）；托盘图标不在时不给「隐藏」
+  on('overlay:contextMenu', ['overlay'], (r, e, target) => {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    if (!win || win.isDestroyed()) return;
+    const connId = isStr(target, 128) ? target : null;
+    const items = contextMenuItems({
+      canHide: !!tray && tray.alive(),
+      connId,
+      sessionCount: sm.getOverlaySessions().length,
+    }).map((it) => ({
+      label: it.label,
+      click: () => (it.id === 'hide' ? sm.overlayHide() : sm.overlayDisconnect(it.target)),
+    }));
+    if (!items.length) return;
+    Menu.buildFromTemplate(items).popup({ window: win });
+  });
 }
 
 // ---------- 安全加固 ----------
@@ -922,7 +947,7 @@ app.on('will-quit', () => {
 app.whenReady().then(() => {
   require('./filelog').init(app.getPath('userData'));
   store = new Store(app.getPath('userData'), {
-    safeStorage,
+    safeStorage: devflags.FAKE_SAFESTORAGE ? devflags.fakeSafeStorage : safeStorage,
     log: (...a) => log('[store]', ...a),
   });
   log('userData:', app.getPath('userData'), isFakeScreen() ? '(FAKE_SCREEN)' : '');

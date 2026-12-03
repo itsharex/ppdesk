@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('ppdesk', {
   setDeviceFavorite: (id, fav) => ipcRenderer.invoke('app:setDeviceFavorite', id, fav),
   setDeviceRemark: (id, remark) => ipcRenderer.invoke('app:setDeviceRemark', id, remark),
   removeDevice: (id) => ipcRenderer.invoke('app:removeDevice', id),
+  clearDevicePassword: (id) => ipcRenderer.invoke('app:clearDevicePassword', id),
   copyText: (text) => ipcRenderer.invoke('app:copyText', text),
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
   checkPermissions: () => ipcRenderer.invoke('app:checkPermissions'),

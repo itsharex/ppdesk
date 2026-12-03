@@ -37,6 +37,9 @@
       <input id="code-input" class="code-input" type="text" maxlength="32" spellcheck="false"
              autocomplete="off" autocapitalize="characters" placeholder="8 位验证码" aria-describedby="auth-error">
       <div class="field-hint">临时验证码不区分大小写；也可以输入对方的固定密码（固定密码区分大小写）</div>
+      <label class="remember-pw" title="只保存对方的固定密码（系统加密），临时验证码每次会变，不保存。可在设备列表「更多」里清除">
+        <input type="checkbox" id="remember-pw" checked> 记住密码（下次自动连接）
+      </label>
       <div class="auth-error" id="auth-error" role="alert"></div>
       <div class="card-actions">
         <button type="button" class="btn ghost" data-action="close">取消</button>

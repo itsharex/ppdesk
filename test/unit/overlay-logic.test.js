@@ -265,3 +265,16 @@ test('sameAnchor：位置没变不写配置', () => {
   assert.equal(L.sameAnchor({ cx: 10, y: 20, side: 'left' }, { cx: 10, y: 20, side: 'center' }), false);
   assert.equal(L.sameAnchor(null, { cx: 10, y: 20, side: 'left' }), false);
 });
+
+test('右键菜单：托盘在才给隐藏；有当前会话才给断开此会话；多个会话才给全部断开', () => {
+  const ids = (o) => L.contextMenuItems(o).map((i) => i.id);
+  assert.deepEqual(ids({ canHide: true, connId: 'c1', sessionCount: 1 }), ['hide', 'disconnect']);
+  assert.deepEqual(ids({ canHide: false, connId: 'c1', sessionCount: 1 }), ['disconnect'], '没有托盘图标不能隐藏（隐藏后找不回来）');
+  assert.deepEqual(ids({ canHide: true, connId: 'c1', sessionCount: 2 }), ['hide', 'disconnect', 'disconnect-all']);
+  assert.deepEqual(ids({ canHide: false, connId: '', sessionCount: 0 }), []);
+  assert.deepEqual(ids({ canHide: true, connId: null, sessionCount: 1 }), ['hide']);
+  const items = L.contextMenuItems({ canHide: true, connId: 'c9', sessionCount: 3 });
+  assert.equal(items.find((i) => i.id === 'disconnect').target, 'c9');
+  assert.equal(items.find((i) => i.id === 'disconnect-all').target, 'all');
+  assert.equal(items[0].label, '隐藏提示条（本次远控期间）');
+});

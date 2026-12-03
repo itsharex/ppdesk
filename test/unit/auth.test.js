@@ -102,3 +102,37 @@ test('DTLS 指纹：提取、MAC 绑定会话密钥，替换指纹或换密钥�
   assert.equal(auth.fingerprintMac(r.key, 'offer', 'v=0\r\n'), null, '没有指纹的 SDP');
   assert.ok(!auth.verifyFingerprintMac(r.key, 'offer', 'v=0\r\n', mac));
 });
+
+test('记住密码：只有固定密码（via=fixed）且勾了记住才保存；没勾清除；matched 与 via 不一致不保存', () => {
+  const D = (o) => auth.rememberDecision(o);
+  assert.equal(D({ remember: true, via: 'fixed', matched: 'fixed' }), 'save');
+  assert.equal(D({ remember: true, via: 'fixed' }), 'save', '0.1.9 及更早被控端没有 matched，via 已被 confirm 认证，照样能存');
+  assert.equal(D({ remember: true, via: 'temp', matched: 'temp' }), 'keep', '临时验证码不存');
+  assert.equal(D({ remember: true, via: 'temp' }), 'keep');
+  assert.equal(D({ remember: true, via: 'fixed', matched: 'temp' }), 'keep', '不一致时保守不存');
+  assert.equal(D({ remember: true, via: 'fixed', matched: null }), 'keep');
+  assert.equal(D({ remember: false, via: 'fixed', matched: 'fixed' }), 'clear', '没勾：清除以前保存的');
+  assert.equal(D({ via: 'fixed' }), 'clear');
+});
+
+test('记住密码：自动认证只回应 fixed 份额；对方没开固定密码不自动试', () => {
+  const host = auth.hostStart([{ type: 'temp', code: 'ABCD2345' }, { type: 'fixed', code: 'secret-pw' }]);
+  assert.deepEqual(auth.fixedOnly(host.ys), { fixed: host.ys.fixed });
+  assert.equal(auth.fixedOnly({ temp: host.ys.temp }), null);
+  assert.equal(auth.fixedOnly(null), null);
+  // 用保存的固定密码只回应 fixed：被控端按 fixed 认证通过，via = fixed
+  const ctx = ctxOf(auth.newNonce());
+  const r = auth.viewerRespond(auth.fixedOnly(host.ys), 'secret-pw', ctx);
+  assert.deepEqual(Object.keys(r.msg.xs), ['fixed']);
+  const v = auth.hostVerify(host.secrets, r.msg, ctx);
+  assert.equal(v.ok, true);
+  assert.equal(v.type, 'fixed');
+  assert.ok(auth.viewerFinish(r.keys, 'fixed', auth.hostConfirm(v.key)));
+  // 对方改了固定密码：保存的旧密码失败
+  const host2 = auth.hostStart([{ type: 'temp', code: 'ABCD2345' }, { type: 'fixed', code: 'new-pw' }]);
+  const r2 = auth.viewerRespond(auth.fixedOnly(host2.ys), 'secret-pw', ctx);
+  assert.equal(auth.hostVerify(host2.secrets, r2.msg, ctx).ok, false);
+  // 保存的密码碰巧等于临时码也不会用临时码通过（只回应 fixed）
+  const r3 = auth.viewerRespond(auth.fixedOnly(host.ys), 'ABCD2345', ctx);
+  assert.equal(auth.hostVerify(host.secrets, r3.msg, ctx).ok, false);
+});

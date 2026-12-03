@@ -375,8 +375,9 @@ async function main() {
     PPDESK_FAKE_RESOLUTION: '1',
     PPDESK_DOWNLOAD_DIR: DL_A,
     PPDESK_NO_NOTIFY: '1', // 「提示条已隐藏」不弹真的系统通知（内容记在托盘测试接口里）
+    PPDESK_FAKE_SAFESTORAGE: '1', // 不碰系统钥匙串（固定密码 / 记住的密码）
   });
-  const B = await launch('B', DIR_B, { PPDESK_DOWNLOAD_DIR: DL_B });
+  const B = await launch('B', DIR_B, { PPDESK_DOWNLOAD_DIR: DL_B, PPDESK_FAKE_SAFESTORAGE: '1' });
 
   // 等两边都注册上
   const idA = await waitFor(async () => {
@@ -1268,6 +1269,110 @@ async function main() {
   await vOk.click('#card-ended [data-action="close"]');
   await cOk;
   await A.main.evaluate(() => window.ppdesk.setSettings({ overlayShow: true }));
+
+  // ---- 控制端「记住密码」 ----
+  const pwDevB = () => (readConfig(DIR_B).devices || []).find((d) => d.id === idA) || {};
+  /** 从最近连接点 A，返回 viewer 页面 */
+  async function openFromRecent() {
+    const p = B.app.waitForEvent('window', { timeout: 15000 });
+    await B.main.locator('#recent-list .recent-item', { hasText: fmt(idA) }).first().click();
+    const v = await p;
+    await v.waitForLoadState('domcontentloaded');
+    return v;
+  }
+  async function hostHangup(v) {
+    const c = v.waitForEvent('close', { timeout: 10000 });
+    assert(await trayClick(A, '断开所有远控'), '托盘菜单点「断开所有远控」');
+    await waitFor(async () => /对方已结束远程控制/.test((await v.textContent('#card-ended')) || ''), 'viewer 显示「对方已结束远程控制」', 10000);
+    await waitFor(() => windowsOf(A, 'host').length === 0, 'A 的 host 窗口关闭', 10000);
+    await v.click('#card-ended [data-action="close"]');
+    await c;
+  }
+  const FIXED1 = 'Fixed-Pw-9x';
+  const FIXED2 = 'Fixed-Pw-10y';
+
+  stepLog('记住密码：前面几次用临时验证码（默认勾着「记住密码」）都没有保存');
+  assert(pwDevB().id === idA && !pwDevB().savedPw, '临时验证码不保存：' + JSON.stringify(pwDevB()));
+
+  stepLog('记住密码：A 开固定密码，B 输入固定密码（默认勾选记住）→ 加密保存，日志和配置里没有明文');
+  await A.main.evaluate(() => window.ppdesk.setVerifyMode('both'));
+  assert((await A.main.evaluate((pw) => window.ppdesk.setFixedPassword(pw), FIXED1)).ok, 'A 设置固定密码');
+  let vp = await openFromRecent();
+  await vp.waitForSelector('#code-input', { state: 'visible', timeout: 15000 });
+  assert(await vp.isChecked('#remember-pw'), '「记住密码（下次自动连接）」默认勾选');
+  assert(/记住密码（下次自动连接）/.test(await vp.textContent('label.remember-pw')), '勾选框文字');
+  await vp.fill('#code-input', FIXED1);
+  await waitFor(() => vp.isEnabled('#code-submit'), '提交按钮可用', 5000);
+  await shot(vp, '22-viewer-remember-pw');
+  await vp.click('#code-submit');
+  await waitFor(() => vp.evaluate(() => document.getElementById('video').videoWidth > 0), '固定密码连接收到画面', 30000);
+  await waitFor(() => /^enc:/.test(pwDevB().savedPw || ''), 'B 的历史设备里保存了加密的密码', 5000);
+  assert(!fs.readFileSync(path.join(DIR_B, 'config.json'), 'utf8').includes(FIXED1), 'B 配置文件里没有明文密码');
+  assert(!readAppLog(DIR_B).includes(FIXED1), 'B 日志里没有明文密码');
+  assert(/已保存对方的固定密码（加密）/.test(readAppLog(DIR_B)), 'B 日志记录已保存');
+  {
+    const list = await B.main.evaluate(() => window.ppdesk.getDevices());
+    const d = list.find((x) => x.id === idA);
+    assert(d && d.savedPassword === true && !('savedPw' in d), '设备列表只告诉界面「有保存的密码」，不给密文：' + JSON.stringify(d));
+  }
+  await hostHangup(vp);
+
+  stepLog('记住密码：再次连接自动用保存的密码，不弹验证框');
+  vp = await openFromRecent();
+  const sawAuth = { v: false };
+  const authWatch = (async () => {
+    while (!sawAuth.stop) {
+      const on = await vp.evaluate(() => document.body.classList.contains('state-auth')).catch(() => false);
+      if (on) sawAuth.v = true;
+      await sleep(50);
+    }
+  })();
+  await waitFor(() => vp.evaluate(() => document.getElementById('video').videoWidth > 0), '自动认证后收到画面', 30000);
+  sawAuth.stop = true;
+  await authWatch;
+  assert(!sawAuth.v, '保存了密码时不应出现验证框');
+  assert(/使用保存的密码自动认证/.test(readAppLog(DIR_B)), 'B 日志记录自动认证');
+  await hostHangup(vp);
+
+  stepLog('记住密码：A 改了固定密码 → B 弹验证框提示「保存的密码已失效」并清除；不勾记住时不保存');
+  assert((await A.main.evaluate((pw) => window.ppdesk.setFixedPassword(pw), FIXED2)).ok, 'A 修改固定密码');
+  vp = await openFromRecent();
+  await vp.waitForSelector('#code-input', { state: 'visible', timeout: 20000 });
+  await waitFor(async () => /保存的密码已失效/.test((await vp.textContent('#auth-error')) || ''), '提示「保存的密码已失效」', 10000);
+  await waitFor(() => !pwDevB().savedPw, 'B 清除了失效的密码', 5000);
+  await shot(vp, '23-viewer-saved-pw-invalid');
+  await vp.uncheck('#remember-pw');
+  await vp.fill('#code-input', FIXED2);
+  await waitFor(() => vp.isEnabled('#code-submit'), '提交按钮可用', 5000);
+  await vp.click('#code-submit');
+  await waitFor(() => vp.evaluate(() => document.getElementById('video').videoWidth > 0), '新固定密码连接收到画面', 30000);
+  await sleep(500);
+  assert(!pwDevB().savedPw, '没勾「记住密码」不保存');
+  await hostHangup(vp);
+
+  stepLog('记住密码：设备列表「清除保存的密码」');
+  vp = await openFromRecent();
+  await vp.waitForSelector('#code-input', { state: 'visible', timeout: 15000 });
+  await vp.fill('#code-input', FIXED2);
+  await waitFor(() => vp.isEnabled('#code-submit'), '提交按钮可用', 5000);
+  await vp.click('#code-submit');
+  await waitFor(() => vp.evaluate(() => document.getElementById('video').videoWidth > 0), '收到画面', 30000);
+  await waitFor(() => /^enc:/.test(pwDevB().savedPw || ''), '再次保存', 5000);
+  await hostHangup(vp);
+  await B.main.bringToFront();
+  {
+    // 设备页「更多」菜单
+    await B.main.locator('.nav-item[data-page="all"]').click();
+    const card = B.main.locator('.device-card', { hasText: fmt(idA) }).first();
+    await card.waitFor({ state: 'visible', timeout: 10000 });
+    await waitFor(async () => (await card.locator('.dc-saved-pw').count()) > 0, '设备卡片显示已记住密码的标记', 5000);
+    await card.locator('.more-btn').click();
+    await B.main.locator('text=清除保存的密码').first().click();
+    await waitFor(() => !pwDevB().savedPw, '「清除保存的密码」后配置里没有了', 5000);
+    await waitFor(async () => (await B.main.locator('.device-card', { hasText: fmt(idA) }).first().locator('.dc-saved-pw').count()) === 0, '卡片上的标记消失', 5000);
+    await B.main.locator('.nav-item[data-page="assist"]').click();
+  }
+  await A.main.evaluate(() => window.ppdesk.setVerifyMode('temp'));
 
   stepLog('同一 ID 连本机应被拒绝');
   const self = await A.main.evaluate((id) => window.ppdesk.connect(id), idA);

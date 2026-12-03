@@ -309,6 +309,10 @@ class SessionManager extends EventEmitter {
       nonce: null,
       ys: null, // 被控端 SPAKE2 份额
       pakeKeys: null, // 提交验证码后按验证方式算出的候选会话密钥
+      autoTried: false, // 这个会话已经用保存的密码自动试过（只试一次）
+      autoAuth: false, // 当前这次认证用的是保存的密码
+      rememberPw: false, // 手动输入时勾了「记住密码」
+      pendingPw: null, // 勾了记住时，等认证结果期间暂存的密码（只在内存里）
       key: null, // 认证通过后确定的会话密钥（用于校验 DTLS 指纹）
       peerFps: null, // 对方 offer 里经 fmac 认证的 DTLS 指纹（只认第一份 offer）
       dtlsOk: false, // 连接建立后渲染进程已用 getStats 核对过 DTLS 远端证书
@@ -330,6 +334,9 @@ class SessionManager extends EventEmitter {
     c.nonce = null;
     c.ys = null;
     c.pakeKeys = null;
+    c.autoTried = false; // 「重新连接」时照样先用保存的密码
+    c.autoAuth = false;
+    c.pendingPw = null;
     c.key = null;
     c.peerFps = null;
     c.dtlsOk = false;
@@ -483,12 +490,23 @@ class SessionManager extends EventEmitter {
         const pf = validPeerPlatform(data.hostPlatform);
         if (pf) c.peerPlatform = pf;
         if (c.state === 'connecting') c.state = 'auth';
+        // 记住了这台设备的固定密码：第一次 challenge 自动用它认证（每个会话只试一次），viewer 不弹输入框
+        let autoPw = '';
+        const fixedYs = c.autoTried ? null : auth.fixedOnly(c.ys);
+        if (fixedYs) autoPw = this.store.getDevicePassword(c.peerId);
+        c.autoAuth = !!autoPw;
+        if (autoPw) c.autoTried = true;
         this._deliverViewer(c, {
           kind: 'challenge',
           nonce: data.nonce,
           hostName: c.peerName,
           hostPlatform: c.peerPlatform,
+          autoAuth: c.autoAuth,
         });
+        if (autoPw) {
+          this.log('使用保存的密码自动认证', c.connId);
+          this._respondCode(c, autoPw, fixedYs);
+        }
         return;
       }
       case 'auth-result': {
@@ -497,6 +515,14 @@ class SessionManager extends EventEmitter {
           out.reason = strOr(data.reason, 32, 'bad-code');
           if (Number.isFinite(data.remaining)) out.remaining = data.remaining;
           c.pakeKeys = null;
+          c.pendingPw = null;
+          // 保存的密码不对了（对方改了密码 / 关了固定密码）：清除，viewer 照常弹验证框并提示
+          if (c.autoAuth && out.reason === 'bad-code') {
+            this.log('保存的密码已失效，已清除', c.connId);
+            if (this.store.clearDevicePassword(c.peerId)) this.emit('devices');
+            out.savedInvalid = true;
+          }
+          c.autoAuth = false;
         } else {
           if (c.state !== 'auth') return;
           // 被控端必须证明自己也知道验证码（SPAKE2 确认值），否则可能是冒充的被控端
@@ -511,6 +537,9 @@ class SessionManager extends EventEmitter {
           c.key = key;
           c.state = 'active';
           c.startedAt = Date.now();
+          if (!c.autoAuth) out.pwSaved = this._rememberPassword(c, data);
+          out.autoAuth = !!c.autoAuth;
+          c.pendingPw = null;
           this._changed();
         }
         this._deliverViewer(c, out);
@@ -558,10 +587,39 @@ class SessionManager extends EventEmitter {
     for (const d of q) this._deliverViewer(c, d);
   }
 
-  viewerSubmitCode(c, code) {
+  /**
+   * 手动输入验证码认证成功后：勾了「记住密码」且这次匹配的是固定密码 → 加密保存；没勾 → 清除以前保存的。
+   * 返回是否保存了。密码只在内存里等结果（c.pendingPw），不进日志
+   */
+  _rememberPassword(c, data) {
+    const decision = auth.rememberDecision({ remember: c.rememberPw, via: data.via, matched: data.matched });
+    if (decision === 'clear') {
+      if (this.store.clearDevicePassword(c.peerId)) this.emit('devices');
+      return false;
+    }
+    if (decision !== 'save' || !c.pendingPw) return false;
+    // 第一次连接时设备还不在历史里（viewer 收到 ok 后才 remember），先记上
+    if (!this.store.getDevices().some((d) => d.id === c.peerId)) {
+      this.store.upsertDevice({ id: c.peerId, name: c.peerName, platform: c.peerPlatform });
+    }
+    const ok = this.store.setDevicePassword(c.peerId, c.pendingPw);
+    this.log(ok ? '已保存对方的固定密码（加密）' : '系统加密不可用，不保存密码', c.connId);
+    if (ok) this.emit('devices');
+    return ok;
+  }
+
+  viewerSubmitCode(c, code, remember) {
+    if (c.state !== 'auth' || !c.nonce) return;
+    c.autoAuth = false;
+    c.rememberPw = remember === true;
+    c.pendingPw = c.rememberPw ? code : null;
+    this._respondCode(c, code, c.ys);
+  }
+
+  _respondCode(c, code, ys) {
     if (c.state !== 'auth' || !c.nonce) return;
     const ctx = { nonce: c.nonce, hostId: c.peerId, viewerId: this.store.get('deviceId') || '' };
-    const r = auth.viewerRespond(c.ys, code, ctx);
+    const r = auth.viewerRespond(ys, code, ctx);
     c.nonce = null; // 每个 challenge 只提交一次，失败后被控端会发新的
     // 对方没有可用的验证方式（如仅固定密码但未设置）时也发一次空的 auth，让对方按失败处理并提示
     c.pakeKeys = r ? r.keys : null;
@@ -866,7 +924,8 @@ class SessionManager extends EventEmitter {
     h.state = 'active';
     h.key = result.key;
     h.startedAt = Date.now();
-    this._sendSignal(h.connId, { kind: 'auth-result', ok: true, via: result.type, confirm: auth.hostConfirm(result.key) });
+    // matched：这次匹配的是固定密码还是临时验证码（控制端只记住固定密码，见 docs/protocol.md）；与 via 相同
+    this._sendSignal(h.connId, { kind: 'auth-result', ok: true, via: result.type, matched: result.type, confirm: auth.hostConfirm(result.key) });
     // 告诉服务器会话已建立（不再计入控制端「未完成会话」上限；信令短暂掉线时保留）
     this.signaling.send({ type: 'session-active', connId: h.connId });
     this._createHostWindow(h);
@@ -1403,6 +1462,7 @@ class SessionManager extends EventEmitter {
       remark: d.remark,
       favorite: d.favorite,
       lastConnectedAt: d.lastConnectedAt,
+      savedPassword: !!d.savedPw, // 只告诉界面有没有，密码本身不出主进程
       online: online && Object.prototype.hasOwnProperty.call(this.presence, d.id) ? this.presence[d.id] : null,
     }));
   }

@@ -233,9 +233,24 @@ function restoreAnchor(saved, displays, primary) {
   return { anchor: defaultAnchor(primary.workArea), restored: false };
 }
 
+/**
+ * 右键提示条的菜单项（只给动作名，main.js 负责接到 overlayHide / overlayDisconnect）。
+ * - 托盘图标不在时不给「隐藏」：隐藏后本机用户得能从托盘找回来
+ * - 当前展开的会话有 connId 才给「断开此远程控制」
+ * - 同时有多个会话才给「全部断开」
+ */
+function contextMenuItems({ canHide, connId, sessionCount }) {
+  const items = [];
+  if (canHide) items.push({ id: 'hide', label: '隐藏提示条（本次远控期间）' });
+  if (typeof connId === 'string' && connId) items.push({ id: 'disconnect', label: '断开此远程控制', target: connId });
+  if ((sessionCount | 0) > 1) items.push({ id: 'disconnect-all', label: '全部断开', target: 'all' });
+  return items;
+}
+
 module.exports = {
   MINI_W, MINI_W_MULTI, MINI_H, FULL_W, FULL_MIN_W, FULL_MAX_W, FULL_H, TOP_GAP,
   INTRO_MS, HOVER_MS, LEAVE_MS, SNAP_PX, MINI_OPACITY, RIGHT_MARGIN,
   rectContains, initialState, onReady, onNewSession, hide, show, applySetting, tick, view,
   defaultAnchor, miniWidth, fullWidth, expandAlign, boundsFor, anchorFromBounds, sameAnchor, toSaved, sanitizeSaved, restoreAnchor,
+  contextMenuItems,
 };

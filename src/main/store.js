@@ -217,6 +217,62 @@ class Store {
     return true;
   }
 
+  // ---- 控制端「记住密码」：对方的固定密码，safeStorage 加密后存在历史设备里（不可用就不存，绝不明文） ----
+
+  /** 能不能保存密码：safeStorage 可用，且不是 Linux 上没有钥匙串时的 basic_text（等于明文） */
+  canSavePasswords() {
+    const ss = this.safeStorage;
+    try {
+      if (!ss || !ss.isEncryptionAvailable()) return false;
+      if (typeof ss.getSelectedStorageBackend === 'function' && ss.getSelectedStorageBackend() === 'basic_text') return false;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /** 保存某台设备的密码；设备不在历史里或加密不可用返回 false（不保存） */
+  setDevicePassword(id, pw) {
+    const d = this.data.devices.find((x) => x.id === id);
+    if (!d || typeof pw !== 'string' || !pw || pw.length > 64 || !this.canSavePasswords()) return false;
+    try {
+      d.savedPw = 'enc:' + this.safeStorage.encryptString(pw).toString('base64');
+    } catch (e) {
+      this.log('保存设备密码：加密失败', e.message);
+      return false;
+    }
+    this.save();
+    return true;
+  }
+
+  /** 解密保存的密码；没有、或解密失败（换了系统账户 / 钥匙串）返回 ''（解密失败顺带清掉） */
+  getDevicePassword(id) {
+    const d = this.data.devices.find((x) => x.id === id);
+    if (!d || !d.savedPw || !this.safeStorage) return '';
+    try {
+      const pw = this.safeStorage.decryptString(Buffer.from(d.savedPw.slice(4), 'base64'));
+      if (typeof pw === 'string' && pw) return pw;
+    } catch (e) {
+      this.log('保存的设备密码解密失败，已清除', e.message);
+    }
+    delete d.savedPw;
+    this.save();
+    return '';
+  }
+
+  hasDevicePassword(id) {
+    const d = this.data.devices.find((x) => x.id === id);
+    return !!(d && d.savedPw);
+  }
+
+  clearDevicePassword(id) {
+    const d = this.data.devices.find((x) => x.id === id);
+    if (!d || !d.savedPw) return false;
+    delete d.savedPw;
+    this.save();
+    return true;
+  }
+
   removeDevice(id) {
     const before = this.data.devices.length;
     this.data.devices = this.data.devices.filter((x) => x.id !== id);
@@ -233,6 +289,8 @@ function sanitizeDevice(d) {
     remark: typeof d.remark === 'string' ? d.remark.slice(0, 64) : '',
     favorite: d.favorite === true,
     lastConnectedAt: Number.isFinite(d.lastConnectedAt) ? d.lastConnectedAt : 0,
+    // 只认 safeStorage 加密过的（enc:base64）；其它形式一律丢弃
+    ...(typeof d.savedPw === 'string' && /^enc:[A-Za-z0-9+/]{4,4096}={0,2}$/.test(d.savedPw) ? { savedPw: d.savedPw } : {}),
   };
 }
 

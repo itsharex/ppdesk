@@ -11,7 +11,7 @@
 // 消息（经服务器转发，服务器不解析）：
 //   challenge: { nonce, ys: { temp?: Yhex, fixed?: Yhex } }   被控端为每种可用验证方式各生成一个 Y
 //   auth:      { xs: { t: Xhex }, tags: { t: hex } }          控制端对每种方式各生成 X，并附确认值
-//   auth-result ok: { via: t, confirm: hex }                   被控端确认值，控制端校验
+//   auth-result ok: { via: t, matched: t, confirm: hex }       被控端确认值，控制端校验（matched 0.1.10 起，同 via）
 //   offer / answer 附 fmac = HMAC(K, 'fp|' + role + '|' + 指纹)
 const crypto = require('crypto');
 
@@ -203,6 +203,27 @@ function viewerFinish(keys, via, confirm) {
   return safeEqualHex(confirm, hostConfirm(keys[via])) ? keys[via] : null;
 }
 
+// ---------------------------------------------------------------- 控制端「记住密码」（0.1.10，协议见 docs/protocol.md）
+
+/**
+ * 认证成功后要不要保存 / 清除这台设备的密码。只保存固定密码（临时验证码每次会变）：
+ * - via：auth-result 里被 confirm 认证过的验证方式（viewerFinish 用 keys[via] 校验，改不了）
+ * - matched：0.1.10 起被控端显式给出的同一个值；有且与 via 不一致就不保存（保守）
+ * - remember：用户在验证框里勾没勾「记住密码」；没勾就清除以前保存的
+ * 返回 'save' | 'clear' | 'keep'
+ */
+function rememberDecision({ remember, via, matched }) {
+  if (remember !== true) return 'clear';
+  if (matched !== undefined && matched !== via) return 'keep';
+  return via === 'fixed' ? 'save' : 'keep';
+}
+
+/** 用保存的密码自动认证时只回应 fixed 份额（不拿它去碰临时码）；对方没开固定密码返回 null（不自动试，免得白白消耗失败次数） */
+function fixedOnly(ys) {
+  if (!ys || typeof ys !== 'object' || typeof ys.fixed !== 'string') return null;
+  return { fixed: ys.fixed };
+}
+
 // ---------------------------------------------------------------- DTLS 指纹绑定
 
 /** 从 SDP 中提取 DTLS 指纹，规整后排序拼接；没有指纹返回 '' */
@@ -345,6 +366,8 @@ module.exports = {
   hostConfirm,
   viewerRespond,
   viewerFinish,
+  rememberDecision,
+  fixedOnly,
   sdpFingerprints,
   fingerprintMac,
   verifyFingerprintMac,

@@ -52,6 +52,7 @@
     hostPlatform: '',
     hasChallenge: false,
     verifying: false,
+    autoAuth: false,         // 主进程正在用保存的密码自动认证（不弹验证框）
     pc: null,
     iceQueue: null,
     earlyIce: [],
@@ -329,7 +330,8 @@
     setAuthMsg('');
     refreshSubmit();
     try {
-      ED.submitCode(code);
+      var rp = $('remember-pw');
+      ED.submitCode(code, !!(rp && rp.checked));
     } catch (err) {
       st.verifying = false;
       st.hasChallenge = true;
@@ -350,7 +352,19 @@
     if (typeof data.hostPlatform === 'string') st.hostPlatform = data.hostPlatform;
     $('tb-peer-name').textContent = peerLabel();
     renderKeysMenu();
-    if (st.phase === 'connecting') {
+    if (data.autoAuth) {
+      // 主进程正在用保存的密码自动认证：不弹输入框，显示等待；失败时会收到 auth-result（savedInvalid）和新的 challenge
+      st.hasChallenge = false;
+      st.verifying = true;
+      st.autoAuth = true;
+      setPhase('waiting');
+      $('waiting-title').textContent = '正在使用保存的密码连接…';
+      $('waiting-sub').textContent = st.hostName || R.formatId(st.peerId);
+      updateTitle('连接中');
+      setTimer('verify', function () { if (st.verifying) end('verify-timeout'); }, VERIFY_TIMEOUT);
+      return;
+    }
+    if (st.phase === 'connecting' || st.phase === 'waiting') {
       setPhase('auth');
       $('auth-host-name').textContent = st.hostName || '远程设备';
       $('auth-platform-icon').innerHTML = ICONS[st.hostPlatform] || ICONS.other;
@@ -381,11 +395,19 @@
       return;
     }
     var reason = data.reason;
+    var wasAuto = st.autoAuth;
+    st.autoAuth = false;
     if (reason === 'bad-code') {
       var remaining = Number(data.remaining);
       if (isFinite(remaining) && remaining <= 0) { end('too-many', { fromPeer: true }); return; }
-      if (st.phase !== 'auth') setPhase('auth');
-      setAuthMsg(isFinite(remaining) ? '验证码错误，还可以尝试 ' + remaining + ' 次' : '验证码错误，请重新输入');
+      if (st.phase !== 'auth') {
+        setPhase('auth');
+        $('auth-host-name').textContent = st.hostName || '远程设备';
+        $('auth-platform-icon').innerHTML = ICONS[st.hostPlatform] || ICONS.other;
+        updateTitle('输入验证码');
+      }
+      if (data.savedInvalid || wasAuto) setAuthMsg('保存的密码已失效（对方可能改了密码），已清除，请重新输入');
+      else setAuthMsg(isFinite(remaining) ? '验证码错误，还可以尝试 ' + remaining + ' 次' : '验证码错误，请重新输入');
       refreshSubmit();
       codeInput.focus();
       codeInput.select();
@@ -1856,10 +1878,11 @@
     if (!data || typeof data !== 'object') return;
     switch (data.kind) {
       case 'challenge':
-        if (st.phase === 'connecting' || st.phase === 'auth') onChallenge(data);
+        if (st.phase === 'connecting' || st.phase === 'auth' || (st.phase === 'waiting' && st.autoAuth)) onChallenge(data);
         break;
       case 'auth-result':
-        if (st.phase === 'auth' || st.phase === 'connecting') onAuthResult(data);
+        // 用保存的密码自动认证时 viewer 停在「等待」页
+        if (st.phase === 'auth' || st.phase === 'connecting' || (st.phase === 'waiting' && st.autoAuth)) onAuthResult(data);
         break;
       case 'offer':
         onOffer(data).catch(function (e) { console.error(e); });
