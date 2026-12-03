@@ -58,6 +58,7 @@ const { createTray } = require('./tray');
 const cursorShape = require('./cursor-shape');
 const devflags = require('./devflags');
 const permissions = require('./permissions');
+const { contextMenuItems } = require('./overlay-logic');
 const resolution = require('./resolution');
 const { createProvider: createResolutionProvider } = require('./resolution-providers');
 
@@ -846,11 +847,14 @@ function registerIpc() {
     const win = BrowserWindow.fromWebContents(e.sender);
     if (!win || win.isDestroyed()) return;
     const connId = isStr(target, 128) ? target : null;
-    const canHide = !!tray && tray.alive();
-    const items = [];
-    if (canHide) items.push({ label: '隐藏提示条（本次远控期间）', click: () => sm.overlayHide() });
-    if (connId) items.push({ label: '断开此远程控制', click: () => sm.overlayDisconnect(connId) });
-    if (sm.getOverlaySessions().length > 1) items.push({ label: '全部断开', click: () => sm.overlayDisconnect('all') });
+    const items = contextMenuItems({
+      canHide: !!tray && tray.alive(),
+      connId,
+      sessionCount: sm.getOverlaySessions().length,
+    }).map((it) => ({
+      label: it.label,
+      click: () => (it.id === 'hide' ? sm.overlayHide() : sm.overlayDisconnect(it.target)),
+    }));
     if (!items.length) return;
     Menu.buildFromTemplate(items).popup({ window: win });
   });
