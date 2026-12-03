@@ -34,6 +34,27 @@ function trayInfo(state) {
 }
 
 /**
+ * 悬浮条隐藏时的系统通知：PP远程 仍在被远程控制，去哪里找图标重新显示 / 断开。
+ * @param state main.js buildState()（不在远控中时不发）
+ * @param platform process.platform
+ * @param why 'user' 点了「隐藏」/ 'setting' 设置关了顶部提示条
+ */
+function hiddenNotice(state, { platform, why } = {}) {
+  const info = trayInfo(state || {});
+  if (!info.remote) return null;
+  const hosts = (state.activeSessions || []).filter((s) => s && s.role === 'host');
+  const whoText = hosts.length === 1 ? `${who(hosts[0])} 仍在远程控制本机` : `${hosts.length} 台设备仍在远程控制本机`;
+  const where = platform === 'darwin'
+    ? '菜单栏的 PP远程 图标（显示「远控中」）'
+    : '任务栏右下角托盘的 PP远程 图标（带红点；看不到时点「^」展开）';
+  const reason = why === 'setting' ? '按设置，顶部提示条已自动隐藏' : '顶部提示条已隐藏';
+  return {
+    title: 'PP远程 · 远控中',
+    body: `${whoText}。${reason}，可在${where}的菜单里重新显示提示条或断开。`,
+  };
+}
+
+/**
  * 在 BGRA 位图（w×h，预乘透明度，即 Electron nativeImage toBitmap / createFromBitmap 的格式）右下角画一个圆点，
  * 外面清出一圈透明边隔开原图标。
  * template=true（mac 模板图标）只用透明度，点画成黑色；否则画红点。
@@ -72,4 +93,4 @@ function drawBadge(buf, w, h, { template = false } = {}) {
   return buf;
 }
 
-module.exports = { trayInfo, drawBadge, formatId };
+module.exports = { trayInfo, drawBadge, formatId, hiddenNotice };

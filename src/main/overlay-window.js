@@ -8,6 +8,16 @@ const L = require('./overlay-logic');
 
 const POLL_MS = 120; // 轮询鼠标位置（小标签点击穿透、窗口小且透明，靠渲染进程 hover 不可靠）
 const MOVE_SETTLE_MS = 400; // 拖动停下这么久才算拖完（mac 的 moved 在拖动中会连续触发）
+const MOVE_TOLERANCE_PX = 2; // Windows 125% / 150% 缩放下 setBounds 后 getBounds 常差 1px：这么点差别算我们自己移动的
+const READY_FALLBACK_MS = 2000; // ready-to-show 迟迟不来（机器很慢）也在这之后显示出来，再开始算 3 秒
+// 「隐藏」/ 关闭提示条前先等一下再看有没有远程输入：注入子进程报告「有远程输入」的消息和悬浮条的点击走不同的进程，
+// 等这一下确保先收到前者
+const REMOTE_CHECK_DELAY_MS = 150;
+const NOTICE_MS = 4000;
+
+// 程序退出时允许关闭悬浮条窗口（平时拦住 Alt+F4 / Cmd+W，见 _create 的 close 事件）
+let appQuitting = false;
+app.on('before-quit', () => { appQuitting = true; });
 
 class HostOverlay {
   /**
@@ -19,6 +29,9 @@ class HostOverlay {
    *  getSessions()         当前悬浮条要显示的会话
    *  onWindow(wcId|null, prevWcId) 窗口创建 / 关闭时登记 IPC 角色
    *  onChange()            显示 / 隐藏变化（托盘更新提示）
+   *  onHidden(why)         提示条刚被隐藏（'user' 点了隐藏 / 'setting' 设置关了提示条）：托盘 / 菜单栏发一条系统通知
+   *  canHide()             能不能隐藏：托盘 / 菜单栏图标不在（创建失败）时不能，否则隐藏后哪里都看不到「远控中」
+   *  remoteBusy()          刚有远程输入（控制端在操作鼠标键盘）：这时的「隐藏」可能是控制端替本机用户点的，不接受
    */
   constructor(opts) {
     this.opts = opts;
@@ -52,31 +65,83 @@ class HostOverlay {
     this._create(list);
   }
 
-  /** 「隐藏」：本次远控期间不显示（托盘 / 菜单栏仍提示「远控中」） */
+  /**
+   * 悬浮条上点「隐藏」：本次远控期间不显示（托盘 / 菜单栏仍提示「远控中」）。
+   * 只认本机用户：点之前刚有远程输入（控制端在动鼠标键盘）就不隐藏，完整显示并说明原因——
+   * 控制端看得到也点得到这个按钮，不能让它一键把远控提示藏起来。
+   */
   hide() {
     const ov = this.ov;
-    if (!ov) return;
-    ov.st = L.hide(ov.st);
-    this._apply(ov);
+    if (!ov || !this._canHide()) return;
+    setTimeout(() => {
+      if (this.ov !== ov) return;
+      if (this._remoteBusy()) {
+        this.opts.log('悬浮条：点「隐藏」时刚有远程输入，可能是控制端点的，不隐藏');
+        this._remind(ov, '对方正在操作这台电脑，不能替你隐藏提示条');
+        return;
+      }
+      ov.st = L.hide(ov.st);
+      ov.hideWhy = 'user';
+      this._apply(ov);
+    }, REMOTE_CHECK_DELAY_MS);
   }
 
-  /** 托盘「显示提示条」 */
+  /** 托盘「显示提示条」（窗口被意外关掉了也重新建） */
   show() {
+    if (!this.ov) {
+      this.update(this.opts.getSessions());
+      return;
+    }
     const ov = this.ov;
-    if (!ov) return;
     ov.st = L.show(ov.st, Date.now());
     this._apply(ov, true);
   }
 
-  /** 设置「被远程控制时显示顶部提示条」改了：会话进行中立即生效 */
+  /** 设置「被远程控制时显示顶部提示条」改了：会话进行中立即生效（不能隐藏时只记下设置，不隐藏） */
   applySetting(showSetting) {
     const ov = this.ov;
     if (!ov) return;
-    ov.st = L.applySetting(ov.st, !!showSetting);
+    ov.st = L.applySetting(ov.st, !!showSetting || !this._canHide());
+    ov.hideWhy = 'setting';
     this._apply(ov);
   }
 
+  /** 刚有远程输入（主进程设置页关提示条前也用这个判断） */
+  remoteBusy() {
+    return this._remoteBusy();
+  }
+
   // ---------------------------------------------------------------- 内部
+
+  _canHide() {
+    try {
+      return !this.opts.canHide || !!this.opts.canHide();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  _remoteBusy() {
+    try {
+      return !!(this.opts.remoteBusy && this.opts.remoteBusy());
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /** 拒绝隐藏：完整显示 3 秒，文字处显示原因 */
+  async _remind(ov, msg) {
+    const win = this.win;
+    if (!win || win.isDestroyed() || this.ov !== ov) return;
+    try {
+      await win.webContents.executeJavaScript(`window.__ppOverlayNotice && window.__ppOverlayNotice(${JSON.stringify(msg)}, ${NOTICE_MS})`, false);
+    } catch (_) { /* ignore */ }
+    if (this.ov !== ov) return;
+    ov.st = L.onNewSession(ov.st, Date.now());
+    this._apply(ov, true);
+    // 提示文字消失后完整条可能变窄：重新量
+    setTimeout(() => { if (this.ov === ov && L.view(ov.st).expanded) this._apply(ov, true); }, NOTICE_MS + 100);
+  }
 
   _create(list) {
     const { store } = this.opts;
@@ -87,9 +152,12 @@ class HostOverlay {
       anchor = L.defaultAnchor(screen.getPrimaryDisplay().workArea);
     }
     const ov = {
-      st: L.initialState(Date.now(), { show: store.get('overlayShow') !== false }),
+      // 不能隐藏（没有托盘图标）时不管设置，照常显示小标签；3 秒从窗口真正显示时算起（onReady）
+      st: L.initialState(Date.now(), { show: store.get('overlayShow') !== false || !this._canHide(), waitReady: true }),
       count: list.length,
       measured: 0,
+      layout: null, // 已告诉渲染进程的排版（展开方向、能否隐藏），变了才重新告诉
+      hideWhy: 'setting',
       anchor,
       ready: false, // ready-to-show 之后才真正显示窗口
       shown: { visible: false, opacity: 1, clickThrough: false }, // 窗口当前实际的状态
@@ -124,15 +192,22 @@ class HostOverlay {
     try {
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     } catch (_) { /* ignore */ }
-    win.once('ready-to-show', () => {
-      if (win.isDestroyed() || this.ov !== ov) return;
+    // 「完整显示 3 秒」从用户真正看到时算起：在这之前 intro 不计时（L.tick 看 waitReady）
+    const onReady = () => {
+      if (win.isDestroyed() || this.ov !== ov || ov.ready) return;
       ov.ready = true;
-      // 「完整显示 3 秒」从用户真正看到时算起
-      if (ov.st.mode === 'intro') ov.st = L.onNewSession(ov.st, Date.now());
+      ov.st = L.onReady(ov.st, Date.now());
       this._apply(ov);
-    });
+    };
+    win.once('ready-to-show', onReady);
+    // 很慢的机器上 ready-to-show 迟迟不来：到时间也先显示出来（内容随后画上）
+    ov.readyTimer = setTimeout(() => {
+      if (!ov.ready) this.opts.log('悬浮条 ready-to-show 超时，先显示');
+      onReady();
+    }, READY_FALLBACK_MS);
     win.webContents.on('did-finish-load', () => {
       if (win.isDestroyed()) return;
+      ov.layout = null;
       win.webContents.send('overlay:sessions', this.opts.getSessions());
       // 按实际内容量一次完整条宽度
       setTimeout(() => this._apply(ov, true), 60);
@@ -142,11 +217,32 @@ class HostOverlay {
       clearTimeout(ov.moveTimer);
       ov.moveTimer = setTimeout(() => this._onMoved(win, ov), MOVE_SETTLE_MS);
     });
+    // 有会话时不让关：完整条被点过会拿到焦点，Alt+F4 / Cmd+W 会把它关掉，远控提示就没了。
+    // 我们自己关用 destroy()（不触发 close），程序退出时放行
+    win.on('close', (e) => {
+      if (!appQuitting && this.win === win && this.ov) {
+        e.preventDefault();
+        this.opts.log('悬浮条：拦下关闭窗口（会话还在）');
+      }
+    });
+    // Windows 关机 / 注销时不触发 before-quit：放行关闭，不挡系统
+    win.on('session-end', () => { appQuitting = true; });
     win.on('closed', () => {
       this.opts.onWindow(null, wcId);
       if (this.win === win) {
         this.win = null;
         this._stop();
+        // 还有会话却没了窗口（渲染进程崩溃之类）：重新建，完整显示 3 秒
+        if (!appQuitting) {
+          setImmediate(() => {
+            if (this.win || appQuitting) return;
+            const left = this.opts.getSessions();
+            if (left.length) {
+              this.opts.log('悬浮条窗口意外关闭，重新显示');
+              this._create(left);
+            }
+          });
+        }
       }
     });
     ov.poll = setInterval(() => this._tick(win, ov), POLL_MS);
@@ -175,6 +271,7 @@ class HostOverlay {
     if (!ov) return;
     clearInterval(ov.poll);
     clearTimeout(ov.moveTimer);
+    clearTimeout(ov.readyTimer);
     this.ov = null;
   }
 
@@ -198,12 +295,20 @@ class HostOverlay {
     if (!win || win.isDestroyed() || this.ov !== ov) return;
     ov.busy = true;
     try {
-      if (L.view(ov.st).expanded && (remeasure || !ov.measured)) {
-        const w = await Promise.race([
-          win.webContents.executeJavaScript('window.__ppOverlayMeasure ? window.__ppOverlayMeasure() : 0', false),
-          new Promise((r) => setTimeout(() => r(0), 500)),
-        ]).catch(() => 0);
-        if (Number(w) > 0) ov.measured = Number(w);
+      if (L.view(ov.st).expanded) {
+        // 排版（按钮放哪边、有没有「隐藏」按钮）先告诉渲染进程，再量宽度
+        const layout = { align: L.expandAlign(ov.anchor, this._workArea(ov)), canHide: this._canHide() };
+        const changed = !ov.layout || ov.layout.align !== layout.align || ov.layout.canHide !== layout.canHide;
+        if (changed || remeasure || !ov.measured) {
+          const w = await Promise.race([
+            win.webContents.executeJavaScript(`window.__ppOverlayPrepare ? window.__ppOverlayPrepare(${JSON.stringify(layout)}) : 0`, false),
+            new Promise((r) => setTimeout(() => r(0), 500)),
+          ]).catch(() => 0);
+          if (Number(w) > 0) {
+            ov.measured = Number(w);
+            ov.layout = layout;
+          }
+        }
       }
       if (win.isDestroyed() || this.ov !== ov) return;
       const v = L.view(ov.st); // 量宽度期间形态可能又变了
@@ -233,6 +338,10 @@ class HostOverlay {
       }
       ov.shown = { visible: v.visible, opacity: v.opacity, clickThrough: v.clickThrough };
       if (prev.visible !== v.visible) this.opts.onChange();
+      // 刚隐藏（显示过之后）：托盘 / 菜单栏发系统通知，告诉本机用户 PP远程 仍在被控、去哪里找
+      if (prev.visible && !v.visible && ov.st.mode === 'hidden' && this.opts.onHidden) {
+        try { this.opts.onHidden(ov.hideWhy); } catch (_) { /* ignore */ }
+      }
     } catch (e) {
       this.opts.log('悬浮条调整失败', e && e.message);
     } finally {
@@ -268,17 +377,23 @@ class HostOverlay {
     if (this.ov !== ov || win.isDestroyed()) return;
     const b = win.getBounds();
     const last = ov.lastSet;
-    if (last && b.x === last.x && b.y === last.y) return; // 我们自己 setBounds 引起的
+    // 我们自己 setBounds 引起的（Windows 分数缩放下差 1px 也算，否则会当成用户拖动写进配置，还可能来回挪）
+    if (last && Math.abs(b.x - last.x) <= MOVE_TOLERANCE_PX && Math.abs(b.y - last.y) <= MOVE_TOLERANCE_PX) return;
     let display;
     try {
       display = screen.getDisplayMatching(b);
     } catch (_) {
       return;
     }
-    ov.anchor = L.anchorFromBounds(b, display.workArea, L.view(ov.st).expanded);
+    const anchor = L.anchorFromBounds(b, display.workArea, L.view(ov.st).expanded);
+    const moved = !L.sameAnchor(anchor, ov.anchor);
+    ov.anchor = anchor;
     const nb = this._bounds(ov, L.view(ov.st).expanded);
     ov.lastSet = nb;
     if (nb.x !== b.x || nb.y !== b.y || nb.width !== b.width || nb.height !== b.height) win.setBounds(nb);
+    // 展开方向可能变了（拖到了屏幕另一侧）：按新方向重新排版
+    if (L.view(ov.st).expanded) this._apply(ov);
+    if (!moved) return; // 位置没变不写配置
     try {
       this.opts.store.set({ overlayPos: L.toSaved(ov.anchor, display.bounds) });
     } catch (e) {

@@ -2,7 +2,7 @@
 // 托盘 / 菜单栏「远控中」状态
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { trayInfo, drawBadge } = require('../../src/main/tray-state');
+const { trayInfo, drawBadge, hiddenNotice } = require('../../src/main/tray-state');
 
 const host = (id, name) => ({ connId: 'c' + id, role: 'host', peerId: id, peerName: name, startedAt: 1 });
 const ctrl = (id) => ({ connId: 'v' + id, role: 'controller', peerId: id, peerName: '', startedAt: 1 });
@@ -63,4 +63,19 @@ test('模板图标（mac）：圆点只用透明度，颜色为黑', () => {
   const c = px(buf, 16, 12, 12);
   assert.deepEqual(c, [0, 0, 0, 255]);
   assert.deepEqual(px(buf, 16, 2, 2), [0, 0, 0, 0]);
+});
+
+test('提示条隐藏时的系统通知：写明谁仍在控制、去哪里找图标（Windows 提到「^」），不在远控中不发', () => {
+  assert.equal(hiddenNotice({ activeSessions: [] }, { platform: 'win32', why: 'user' }), null);
+  assert.equal(hiddenNotice({ activeSessions: [ctrl('111222333')] }, { platform: 'win32' }), null);
+  const w = hiddenNotice({ activeSessions: [host('612408337', 'IT')] }, { platform: 'win32', why: 'user' });
+  assert.match(w.title, /远控中/);
+  assert.match(w.body, /设备 612 408 337（IT） 仍在远程控制本机/);
+  assert.match(w.body, /托盘/);
+  assert.match(w.body, /\^/);
+  assert.match(w.body, /断开/);
+  const m = hiddenNotice({ activeSessions: [host('612408337', ''), host('508113920', '')] }, { platform: 'darwin', why: 'setting' });
+  assert.match(m.body, /2 台设备仍在远程控制本机/);
+  assert.match(m.body, /菜单栏/);
+  assert.match(m.body, /按设置/);
 });

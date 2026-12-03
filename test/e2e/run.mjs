@@ -374,6 +374,7 @@ async function main() {
     PPDESK_FAKE_INPUT: '1',
     PPDESK_FAKE_RESOLUTION: '1',
     PPDESK_DOWNLOAD_DIR: DL_A,
+    PPDESK_NO_NOTIFY: '1', // 「提示条已隐藏」不弹真的系统通知（内容记在托盘测试接口里）
   });
   const B = await launch('B', DIR_B, { PPDESK_DOWNLOAD_DIR: DL_B });
 
@@ -518,6 +519,26 @@ async function main() {
   await waitFor(async () => isFull(await overlayBounds(A)), '鼠标停留后展开成完整条', 2000, 50);
   await overlay.waitForSelector('#disconnect', { state: 'visible', timeout: 3000 });
   await overlay.waitForSelector('#hide', { state: 'visible', timeout: 3000 });
+  {
+    // 展开后鼠标还停在原来小标签的位置：紧接着点下去不能正好点到「断开」「隐藏」（往左展开时按钮在最左边）
+    const fb = await overlayBounds(A);
+    const hit = await overlay.evaluate(([x, y]) => {
+      const el = document.elementFromPoint(x, y);
+      return el ? { tag: el.tagName, id: el.id, btn: !!el.closest('button'), cls: el.className } : null;
+    }, [miniCenter.x - fb.x, miniCenter.y - fb.y]);
+    assert(hit && !hit.btn, '原来小标签的位置（展开后鼠标所在处）不是按钮：' + JSON.stringify(hit));
+    for (const [x, y] of [[miniB.x + 4, miniCenter.y], [miniB.x + miniB.width - 4, miniCenter.y]]) {
+      const b2 = await overlay.evaluate(([px, py]) => { const el = document.elementFromPoint(px, py); return !!(el && el.closest('button')); }, [x - fb.x, y - fb.y]);
+      assert(!b2, '小标签范围内任何位置展开后都不是按钮：' + JSON.stringify({ x, y }));
+    }
+    // 会话进行中关不掉悬浮条窗口（模拟 Alt+F4 / Cmd+W）
+    await A.app.evaluate(({ BrowserWindow }) => {
+      const w = BrowserWindow.getAllWindows().find((x) => !x.isDestroyed() && x.webContents.getURL().includes('/overlay/'));
+      w.close();
+    });
+    await sleep(300);
+    assert(await overlayInfo(A), '会话进行中悬浮条窗口不能被关掉');
+  }
   await shot(overlay, '05c-host-overlay-full');
   await setCursor(A, null);
   await sleep(500);
@@ -1000,6 +1021,25 @@ async function main() {
     await ov3.waitForSelector('#hide', { state: 'visible', timeout: 5000 });
     const tip = await ov3.getAttribute('#hide', 'title');
     assert(/本次远控期间不再显示/.test(tip || ''), '「隐藏」按钮有说明：' + tip);
+    // 控制端正在操作（刚有远程输入）时点「隐藏」：可能是控制端替本机用户点的，不隐藏，完整条上说明原因
+    const vb3 = await viewer3.locator('#video').boundingBox();
+    const remoteWiggle = async () => {
+      for (let i = 0; i < 4; i++) await viewer3.mouse.move(vb3.x + vb3.width / 2 + i * 7, vb3.y + vb3.height / 2 + i * 5);
+    };
+    await remoteWiggle();
+    await ov3.click('#hide');
+    await sleep(600);
+    assert((await overlayInfo(A)).visible, '刚有远程输入时点「隐藏」不生效');
+    await waitFor(async () => /对方正在操作/.test((await ov3.textContent('#text')) || ''), '完整条说明不能替本机用户隐藏', 2000, 50);
+    await sleep(200);
+    await shot(ov3, '05d-host-overlay-hide-refused');
+    // 控制端在设置页关提示条同样不行
+    await remoteWiggle();
+    const rej = await A.main.evaluate(() => window.ppdesk.setSettings({ overlayShow: false }));
+    assert(rej && rej.ok === false && /对方正在操作/.test(rej.error || ''), '刚有远程输入时关不掉「显示顶部提示条」：' + JSON.stringify(rej));
+    assert(readConfig(DIR_A).overlayShow !== false, '配置没被改');
+    // 控制端停手 1.5 秒以上，本机用户点「隐藏」才生效
+    await sleep(1700);
     await ov3.click('#hide');
     await waitFor(async () => (await overlayInfo(A)).visible === false, '点「隐藏」后提示条消失', 3000, 50);
     const t = await waitFor(async () => {
@@ -1007,6 +1047,11 @@ async function main() {
       return x && x.remote ? x : null;
     }, '托盘仍是「远控中」', 3000);
     assert(t.items.some((i) => i.label.includes(fmt(idB)) && /正在远程控制本机/.test(i.label)), '托盘菜单列出谁在控制：' + trayLabels(t));
+    {
+      const n = t.notices[t.notices.length - 1];
+      assert(n && n.body.includes(fmt(idB)) && /仍在远程控制本机/.test(n.body) && /断开/.test(n.body), '隐藏时发系统通知说明仍在被控、去哪里找：' + JSON.stringify(n));
+      log('隐藏通知：' + n.body);
+    }
     // 隐藏后鼠标一直停在原位置、等过 3 秒也不出现
     await sleep(3200);
     assert((await overlayInfo(A)).visible === false, '隐藏后不会因为鼠标经过或时间到了又出现');

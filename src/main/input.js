@@ -16,6 +16,17 @@ const HOST_PLATFORM = core.HOST_PLATFORM;
 
 const axTrusted = () => process.platform !== 'darwin' || systemPreferences.isTrustedAccessibilityClient(false);
 
+// 最近一次远程输入（任一会话、任一通路）的时间：悬浮条「隐藏」/ 设置关提示条前据此判断是不是控制端在点（见 overlay-window.js）
+const REMOTE_BUSY_MS = 1500;
+let lastRemoteAt = 0;
+function noteRemoteInput() {
+  lastRemoteAt = Date.now();
+}
+/** 最近 ms 毫秒内有没有远程输入 */
+function recentRemoteInput(ms = REMOTE_BUSY_MS) {
+  return Date.now() - lastRemoteAt < ms;
+}
+
 const local = core.createInjector({
   fake: FAKE_INPUT,
   userDataDir: () => app.getPath('userData'),
@@ -36,6 +47,8 @@ function getUtility() {
       axTrusted,
       // 子进程崩溃时它记录的仍按着的键由主进程注入器抬起
       releaseHeld: (connId, codes, buttons, why) => local.releaseHeld(connId, codes, buttons, why),
+      // 子进程通路的输入不经主进程：子进程收到输入时报一声
+      onActivity: noteRemoteInput,
       log: (...a) => console.log(...a),
     });
   }
@@ -69,6 +82,8 @@ function displaysChanged() {
 
 /** 主进程通路：处理一个输入事件（参数已校验）。ctx：{ connId, displayId, fromPlatform, toast(msg) } */
 function handle(evt, ctx) {
+  // 控制端窗口失焦时自动发的「全部抬起」不算对方在操作（点不了任何东西）
+  if (evt.t !== 'release-all') noteRemoteInput();
   local.handle(evt, ctx);
 }
 
@@ -84,6 +99,7 @@ function endSession(connId) {
 
 module.exports = {
   handle,
+  recentRemoteInput,
   releaseAll,
   endSession,
   attachHost,

@@ -8,6 +8,7 @@
 //   mini   平时的小标签「● 00:12:34」：半透明、鼠标点击穿透（不挡本机操作）
 //   hidden 用户点了「隐藏」，或设置里关了「显示顶部提示条」：不显示，只靠托盘 / 菜单栏图标提示「远控中」
 // stayHidden：intro / full 结束后回到 hidden 而不是 mini（用户隐藏过，或设置关闭）。
+// waitReady：窗口还没真正显示出来（ready-to-show 之前），intro 的 3 秒不开始计时（onReady 时才开始）。
 
 const MINI_W = 96; // 小标签「● 00:12:34」
 const MINI_W_MULTI = 116; // 多个会话时多一个数量角标
@@ -41,8 +42,17 @@ function isRect(r) {
 
 // ---------------------------------------------------------------- 形态
 
-function initialState(now, { show = true } = {}) {
-  return { mode: 'intro', introUntil: now + INTRO_MS, hoverSince: 0, leaveSince: 0, stayHidden: !show };
+/**
+ * @param show       设置「被远程控制时显示顶部提示条」
+ * @param waitReady  窗口还没显示：3 秒等 onReady 时才开始算（加载慢时不会还没显示就过了 3 秒）
+ */
+function initialState(now, { show = true, waitReady = false } = {}) {
+  return { mode: 'intro', introUntil: now + INTRO_MS, hoverSince: 0, leaveSince: 0, stayHidden: !show, waitReady: !!waitReady };
+}
+
+/** 窗口真正显示出来了：「完整显示 3 秒」从现在开始算（不管之前的状态，保证本机用户至少看到 3 秒） */
+function onReady(st, now) {
+  return { ...st, mode: 'intro', introUntil: now + INTRO_MS, hoverSince: 0, leaveSince: 0, waitReady: false };
 }
 
 /** 新会话接入：不管是否隐藏都重新完整显示 3 秒（让本机用户知道又有人连进来了），之后回到原来的状态 */
@@ -74,7 +84,7 @@ function applySetting(st, showSetting) {
 function tick(st, now, inside) {
   switch (st.mode) {
     case 'intro':
-      if (now < st.introUntil) return st;
+      if (st.waitReady || now < st.introUntil) return st;
       // 3 秒到了：鼠标正停在上面就当作展开状态，离开后再缩
       if (inside) return { ...st, mode: 'full', leaveSince: 0 };
       return { ...st, mode: st.stayHidden ? 'hidden' : 'mini', hoverSince: 0, leaveSince: 0 };
@@ -120,27 +130,42 @@ function fullWidth(measured, wa) {
 }
 
 /**
- * 按锚点算窗口位置。贴边时靠边；不贴边时按小标签在屏幕的哪一段决定往哪边展开：
- * 右三分之一往左展开（右边缘不动），左三分之一往右展开，中间以小标签为中心——展开时尽量不盖住小标签之外更多的地方，也不越出屏幕。
+ * 展开方向：贴边时靠边；不贴边时按小标签在屏幕的哪一段：
+ * 右三分之一 'right'（往左展开，右边缘不动），左三分之一 'left'（往右展开），中间 'center'。
+ * 完整条按这个排版（overlay.js）：'right' 时按钮放到最左边，原来小标签的位置是计时和文字——
+ * 鼠标停在小标签上展开后紧接着点下去，不会正好点到「断开」「隐藏」。
+ */
+function expandAlign(anchor, wa) {
+  if (anchor.side === 'left' || anchor.side === 'right') return anchor.side;
+  const rel = (anchor.cx - wa.x) / wa.width;
+  if (rel > 2 / 3) return 'right';
+  if (rel < 1 / 3) return 'left';
+  return 'center';
+}
+
+/**
+ * 按锚点算窗口位置（展开方向见 expandAlign）：展开时尽量不盖住小标签之外更多的地方，也不越出屏幕。
  */
 function boundsFor(anchor, wa, width, height) {
   width = Math.min(width, wa.width);
   height = Math.min(height, wa.height);
   let x;
+  const align = expandAlign(anchor, wa);
   if (anchor.side === 'left') x = wa.x;
   else if (anchor.side === 'right') x = wa.x + wa.width - width;
-  else {
-    const rel = (anchor.cx - wa.x) / wa.width;
-    if (rel > 2 / 3) x = anchor.cx + MINI_W / 2 - width;
-    else if (rel < 1 / 3) x = anchor.cx - MINI_W / 2;
-    else x = anchor.cx - width / 2;
-  }
+  else if (align === 'right') x = anchor.cx + MINI_W / 2 - width;
+  else if (align === 'left') x = anchor.cx - MINI_W / 2;
+  else x = anchor.cx - width / 2;
   x = clamp(Math.round(x), wa.x, wa.x + wa.width - width);
   const y = clamp(Math.round(anchor.y), wa.y, wa.y + wa.height - height);
   return { x, y, width, height };
 }
 
-/** 拖动停下后：窗口当前位置 b 换算成锚点；离左/右边缘 SNAP_PX 以内就贴边 */
+/**
+ * 拖动停下后：窗口当前位置 b 换算成锚点；离左/右边缘 SNAP_PX 以内就贴边。
+ * wa 是 b 所在（重叠最多）的显示器工作区；锚点限制在这块屏幕里——条子跨在两块屏幕交界处时，
+ * 反推的小标签中心不会落到另一块屏幕上（否则按锚点找屏幕会跳到另一块屏幕的边上，存下的位置下次也会作废）。
+ */
 function anchorFromBounds(b, wa, expanded) {
   let side = 'center';
   if (b.x - wa.x <= SNAP_PX) side = 'left';
@@ -154,10 +179,17 @@ function anchorFromBounds(b, wa, expanded) {
     else if (rel < 1 / 3) cx = b.x + MINI_W / 2;
     else cx = b.x + b.width / 2;
   }
-  return { cx: Math.round(cx), y: Math.round(b.y), side };
+  cx = clamp(cx, wa.x + Math.min(MINI_W / 2, wa.width / 2), wa.x + wa.width - Math.min(MINI_W / 2, wa.width / 2));
+  const y = clamp(b.y, wa.y, Math.max(wa.y, wa.y + wa.height - MINI_H));
+  return { cx: Math.round(cx), y: Math.round(y), side };
 }
 
 // ---------------------------------------------------------------- 记住位置（store: overlayPos）
+
+/** 两个锚点是否相同（只在位置真的变了时才写配置） */
+function sameAnchor(a, b) {
+  return !!a && !!b && Math.round(a.cx) === Math.round(b.cx) && Math.round(a.y) === Math.round(b.y) && a.side === b.side;
+}
 
 /** 存到配置里的位置：锚点 + 当时所在显示器的范围（换了显示器 / 分辨率就作废） */
 function toSaved(anchor, displayBounds) {
@@ -204,6 +236,6 @@ function restoreAnchor(saved, displays, primary) {
 module.exports = {
   MINI_W, MINI_W_MULTI, MINI_H, FULL_W, FULL_MIN_W, FULL_MAX_W, FULL_H, TOP_GAP,
   INTRO_MS, HOVER_MS, LEAVE_MS, SNAP_PX, MINI_OPACITY, RIGHT_MARGIN,
-  rectContains, initialState, onNewSession, hide, show, applySetting, tick, view,
-  defaultAnchor, miniWidth, fullWidth, boundsFor, anchorFromBounds, toSaved, sanitizeSaved, restoreAnchor,
+  rectContains, initialState, onReady, onNewSession, hide, show, applySetting, tick, view,
+  defaultAnchor, miniWidth, fullWidth, expandAlign, boundsFor, anchorFromBounds, sameAnchor, toSaved, sanitizeSaved, restoreAnchor,
 };

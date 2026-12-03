@@ -186,7 +186,7 @@ window.ppdesk = {
   setVerifyMode('temp'|'fixed'|'both'): Promise<void>,
   refreshTempCode(): Promise<void>,
   setFixedPassword(pw: string): Promise<{ok, error?}>, // 6-32 位；空字符串 = 清除
-  setSettings(partial: {deviceName?, refreshAfterSession?, requireConfirm?, serverUrl?, launchAtLogin?, defaultQuality?, overlayShow?}): Promise<void>,
+  setSettings(partial: {deviceName?, refreshAfterSession?, requireConfirm?, serverUrl?, launchAtLogin?, defaultQuality?, overlayShow?}): Promise<void|{ok:false, error}>, // 控制端正在操作时关 overlayShow 返回 ok:false
   connect(targetId: string): Promise<{ok, error?}>,  // 打开 viewer 窗口；ID 去掉空格后需 9 位数字
   getDevices(): Promise<Device[]>,
   setDeviceFavorite(id, bool): Promise<void>,
@@ -261,11 +261,13 @@ window.ppdesk = {
 window.ppdesk = { onSessions(cb), getSessions(): Promise<[...]>, disconnect(connId|'all'): void, hide(): void, platform: 'mac'|'win'|'linux' }
 ```
 形态（主进程 `overlay-window.js` 按 `overlay-logic.js` 每 120ms 读鼠标位置推进，窗口真的缩放，不靠透明遮挡）：
-- **开始被控**：完整条显示 3 秒（从窗口真正显示时算起），之后缩成小标签。**新会话接入**、托盘点「显示提示条」也一样先完整显示 3 秒。
+- **开始被控**：完整条显示 3 秒（从窗口真正显示时算起：`ready-to-show` 之前不计时，2 秒内没等到也先显示再计时），之后缩成小标签。**新会话接入**、托盘点「显示提示条」也一样先完整显示 3 秒。
 - **小标签**：96×22（多会话 116×22，多一个数量角标），只有红点 + 计时「● 00:12:34」；不悬停时不透明度 0.75，**鼠标点击穿透**（`setIgnoreMouseEvents`，不挡本机操作）；鼠标停在上面先变不透明，停留 600ms 才展开（掠过不展开）。
-- **完整条**：高 42（条 34 + 留白），宽度按内容量（240~760，名字过长只截断名字）；鼠标离开 1 秒缩回。可拖动；拖到离左/右边缘 40px 内贴边。展开方向：贴边时靠边，否则小标签在屏幕右三分之一往左展开、左三分之一往右展开、中间居中——不越出屏幕，也不比需要的多盖。
+- **完整条**：高 42（条 34 + 留白），宽度按内容量（240~760，名字过长只截断名字）；鼠标离开 1 秒缩回。可拖动；拖到离左/右边缘 40px 内贴边。展开方向：贴边时靠边，否则小标签在屏幕右三分之一往左展开、左三分之一往右展开、中间居中——不越出屏幕，也不比需要的多盖。往左展开时按钮排到最左边，原来小标签的位置是计时和文字：鼠标停在小标签上展开后紧接着点下去，不会正好点到「断开」「隐藏」。拖动跨在两块屏幕交界处时，位置算在重叠多的那块屏幕上。会话进行中悬浮条窗口不能被关掉（Alt+F4 / Cmd+W 拦下；意外关闭会重建）。
 - **位置**：默认在主屏顶部偏右（小标签右边离工作区右边缘 160px）：顶部正中通常是标签页、标题、地址栏（mac 还有刘海），标签栏右侧多为空白拖动区；再往右留出 Windows 窗口右上角三个按钮（约 138px）。拖动后的位置连同所在显示器范围存到配置 `overlayPos`，下次会话沿用；那个显示器不在了或分辨率变了就回到默认位置。
-- **隐藏**：完整条上的「隐藏」按钮（眼睛图标，tooltip 说明）→ 本次远控期间不显示（新会话接入时仍完整显示 3 秒后再隐藏）；托盘 / 菜单栏仍提示「远控中」，菜单「显示提示条」恢复。设置「被远程控制时显示顶部提示条」（`overlayShow`，默认开）关闭时：有人连进来仍完整显示 3 秒（防诈骗底线：本机用户必须知道有人连进来了），之后自动隐藏、只留托盘提示；会话进行中改设置立即生效。所有会话结束后关掉窗口，隐藏状态不带到下次。
+- **隐藏**：完整条上的「隐藏」按钮（眼睛图标，tooltip 说明）→ 本次远控期间不显示（新会话接入时仍完整显示 3 秒后再隐藏，并切到新连进来的设备）；托盘 / 菜单栏仍提示「远控中」，菜单「显示提示条」恢复。每次隐藏都发一条系统通知（Windows 托盘气泡 / mac 通知）说明谁仍在控制、去哪里找图标（Windows 托盘图标常被收进「^」）。
+  - **只有本机用户能隐藏**：控制端看得到也点得到悬浮条。点「隐藏」前 1.5 秒内有远程输入（主进程注入时记时间；子进程通路由 `input-worker.js` 报 `{type:'activity'}`）就不隐藏，完整显示 3 秒并在文字处说明「对方正在操作这台电脑，不能替你隐藏提示条」。设置页把 `overlayShow` 从开改成关时同样检查，返回 `{ok:false, error}`，不保存。
+  - **托盘图标不在**（创建失败）时不能隐藏：不显示「隐藏」按钮，设置关闭也照常显示小标签，否则隐藏后哪里都看不到「远控中」。设置「被远程控制时显示顶部提示条」（`overlayShow`，默认开）关闭时：有人连进来仍完整显示 3 秒（防诈骗底线：本机用户必须知道有人连进来了），之后自动隐藏、只留托盘提示；会话进行中改设置立即生效。所有会话结束后关掉窗口，隐藏状态不带到下次。
 
 ## 7. 主进程职责
 - `store.js`：JSON 文件存 `<userData>/config.json`（原子写：写 tmp 再 rename）。字段：deviceId, deviceKey, deviceName(默认 os.hostname()), allowRemote(默认 false，和截图一致), verifyMode('temp'), tempCode, fixedPassword（用 `safeStorage` 加密后 base64；不可用时明文并记日志）, refreshAfterSession(true), requireConfirm(false), serverUrl, launchAtLogin(false), defaultQuality('balanced'), overlayShow(true), overlayPos(null，见第 6 节 overlay), devices[]。

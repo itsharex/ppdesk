@@ -4,8 +4,9 @@
 // 被远程控制时换成带圆点的「远控中」图标（mac 菜单栏另显示「远控中」字样），菜单里能显示提示条、断开所有远控（见 tray-state.js）。
 const fs = require('fs');
 const path = require('path');
-const { Tray, Menu, nativeImage, clipboard } = require('electron');
-const { trayInfo, drawBadge } = require('./tray-state');
+const { Tray, Menu, nativeImage, clipboard, Notification } = require('electron');
+const { trayInfo, drawBadge, hiddenNotice } = require('./tray-state');
+const devflags = require('./devflags');
 
 const BUILD_DIR = path.join(__dirname, '..', '..', 'build');
 const IS_MAC = process.platform === 'darwin';
@@ -86,6 +87,7 @@ function formatId(id) {
 
 // 测试用（e2e 经 process.mainModule.require 读取 / 点击菜单），渲染进程碰不到
 let debugLast = null;
+const debugNotices = []; // 发过的「提示条已隐藏」通知（标题 + 内容）
 
 /**
  * @param {object} opts
@@ -153,8 +155,37 @@ function createTray(opts) {
     tray.on('click', () => opts.showMain());
   }
 
+  /**
+   * 悬浮条刚被隐藏：发一条系统通知，告诉本机用户 PP远程 仍在被远程控制、去哪里找图标。
+   * Windows 新装程序的托盘图标默认收在任务栏「^」里看不见；mac 菜单栏项目多时可能被刘海挡住。
+   */
+  function notifyOverlayHidden(why) {
+    if (tray.isDestroyed()) return;
+    const n = hiddenNotice(last || {}, { platform: process.platform, why });
+    if (!n) return;
+    debugNotices.push(n);
+    if (debugNotices.length > 20) debugNotices.shift();
+    if (devflags.NO_NOTIFY) return; // e2e：不在用户屏幕上弹真的通知
+    try {
+      if (process.platform === 'win32') {
+        // 托盘气泡（Windows 10/11 显示为系统通知，从托盘图标所在处弹出）
+        tray.displayBalloon({ iconType: 'warning', title: n.title, content: n.body, noSound: false, respectQuietTime: false });
+      } else if (Notification.isSupported()) {
+        const note = new Notification({ title: n.title, body: n.body });
+        note.on('click', () => opts.showOverlay && opts.showOverlay());
+        note.show();
+      }
+    } catch (_) { /* 通知发不出时仍有图标和菜单 */ }
+  }
+
+  if (process.platform === 'win32') {
+    tray.on('balloon-click', () => opts.showOverlay && opts.showOverlay());
+  }
+
   return {
     update,
+    notifyOverlayHidden,
+    alive: () => !tray.isDestroyed(),
     destroy: () => {
       try { tray.destroy(); } catch (_) { /* ignore */ }
     },
@@ -168,6 +199,7 @@ function debugSnapshot() {
     remote: debugLast.remote,
     tooltip: debugLast.tooltip,
     title: debugLast.title,
+    notices: debugNotices.slice(),
     items: debugLast.template.filter((t) => t.label).map((t) => ({ label: t.label, enabled: t.enabled !== false })),
   };
 }

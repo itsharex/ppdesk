@@ -91,6 +91,13 @@ button { -webkit-app-region: no-drag; font: inherit; cursor: pointer; }
 .btn.all { background: rgba(255, 69, 58, .18); color: #ff6961; }
 .btn.all:hover { background: rgba(255, 69, 58, .3); }
 .single .count, .single .nav, .single .all { display: none; }
+.no-hide .icon-btn { display: none; }
+.notice { color: #ffd60a; }
+/* 从屏幕右侧往左展开（overlay-logic expandAlign === 'right'）：按钮放到最左边，
+   原来小标签所在的右端是计时和文字，停留展开后紧接着点下去不会点到「断开」「隐藏」 */
+.bar.align-right { padding: 0 13px 0 5px; }
+.bar.align-right .icon-btn, .bar.align-right .btn { order: -1; }
+.bar.align-right .rec { margin-left: 4px; }
 
 /* ---------------------------------------------------------------- 小标签 */
 .mini {

@@ -142,6 +142,11 @@ class SessionManager extends EventEmitter {
         else this.wcRoles.delete(prevWcId);
       },
       onChange: () => this.emit('change'),
+      // 托盘相关（main.js 传入）：没有托盘图标时不能隐藏；隐藏时发系统通知
+      canHide: () => !opts.overlayCanHide || opts.overlayCanHide(),
+      onHidden: (why) => { if (opts.onOverlayHidden) opts.onOverlayHidden(why); },
+      // 刚有远程输入时不接受「隐藏」（可能是控制端点的）
+      remoteBusy: () => input.recentRemoteInput(),
     });
     this.presenceTimer = setInterval(() => this.pollPresence(), PRESENCE_INTERVAL_MS);
     // 被控期间阻止系统睡眠 / 熄屏（会话状态每次变化时在 _changed 里更新）
@@ -1321,6 +1326,11 @@ class SessionManager extends EventEmitter {
   /** 托盘 / 菜单栏「显示提示条」 */
   overlayShow() {
     this.overlay.show();
+  }
+
+  /** 刚有远程输入（控制端在操作）：这时关掉提示条可能是控制端干的，设置页据此拒绝 */
+  overlayRemoteBusy() {
+    return this.overlay.remoteBusy();
   }
 
   /** 设置「被远程控制时显示顶部提示条」改了 */

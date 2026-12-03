@@ -1044,7 +1044,12 @@
           if (login !== !!s.launchAtLogin) partial.launchAtLogin = login;
           if (overlayShow !== (s.overlayShow !== false)) partial.overlayShow = overlayShow;
           if (quality !== s.defaultQuality) partial.defaultQuality = quality;
-          if (Object.keys(partial).length && await safe(api.setSettings(partial)) === FAIL) return false;
+          if (Object.keys(partial).length) {
+            const ret = await safe(api.setSettings(partial));
+            if (ret === FAIL) return false;
+            // 被拒绝（如控制端正在操作时关闭顶部提示条）：显示原因，不关对话框
+            if (ret && ret.ok === false) { err.textContent = ret.error || '保存失败'; return false; }
+          }
           toast('设置已保存');
           return true;
         }

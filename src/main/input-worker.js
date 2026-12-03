@@ -64,11 +64,24 @@ function detach(connId, why) {
   console.log('会话输入通道关闭', connId, why);
 }
 
+// 告诉主进程「刚有远程输入」（悬浮条「隐藏」据此判断是不是控制端点的；规则与 input.js handle 一致）。按键、点击每次都报（在注入之前报，
+// 主进程先收到这条再收到点击引起的「隐藏」）；移动、滚轮最多每 ACTIVITY_MS 报一次
+const ACTIVITY_MS = 200;
+let lastActivity = 0;
+function reportActivity(t) {
+  if (t === 'release-all') return; // 控制端窗口失焦时自动发的「全部抬起」，不是对方在操作
+  const now = Date.now();
+  if ((t === 'mm' || t === 'wh') && now - lastActivity < ACTIVITY_MS) return;
+  lastActivity = now;
+  try { parent.postMessage({ type: 'activity' }); } catch (_) { /* ignore */ }
+}
+
 function onPortMessage(connId, entry, m) {
   if (!m || typeof m !== 'object' || ports.get(connId) !== entry) return;
   if (m.k === 'in') {
     const evt = core.sanitizeInput(m.e);
     if (!evt || !inj) return;
+    reportActivity(evt.t);
     inj.handle(evt, {
       connId,
       displayId: evt.displayId,

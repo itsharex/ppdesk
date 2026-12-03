@@ -211,3 +211,57 @@ test('完整条宽度：量到的内容宽度 + 留白，夹在上下限和屏�
   assert.equal(L.miniWidth(1), L.MINI_W);
   assert.equal(L.miniWidth(2), L.MINI_W_MULTI);
 });
+
+test('窗口还没显示出来时 3 秒不开始算：加载慢也保证本机用户看到完整条 3 秒', () => {
+  // 设置关了提示条，窗口 5 秒后才显示
+  let st = L.initialState(0, { show: false, waitReady: true });
+  st = L.tick(st, 5000, false);
+  assert.equal(st.mode, 'intro', '未显示前不推进到隐藏');
+  st = L.onReady(st, 5000);
+  assert.equal(st.waitReady, false);
+  assert.equal(L.tick(st, 7999, false).mode, 'intro');
+  assert.equal(L.tick(st, 8000, false).mode, 'hidden');
+  // 设置开着：也不会跳过完整条直接成小标签
+  let on = L.tick(L.initialState(0, { waitReady: true }), 4000, false);
+  assert.equal(on.mode, 'intro');
+  on = L.onReady(on, 4000);
+  assert.equal(L.tick(on, 7000, false).mode, 'mini');
+  // 未显示前又有新会话：仍等显示
+  const more = L.onNewSession(L.initialState(0, { waitReady: true }), 100);
+  assert.equal(L.tick(more, 9000, false).mode, 'intro');
+});
+
+test('展开方向与排版：右侧往左展开时，原来小标签的位置不是按钮所在的一端', () => {
+  assert.equal(L.expandAlign(L.defaultAnchor(WA), WA), 'right', '默认位置（顶部偏右）往左展开');
+  assert.equal(L.expandAlign({ cx: 200, y: 30, side: 'center' }, WA), 'left');
+  assert.equal(L.expandAlign({ cx: 720, y: 30, side: 'center' }, WA), 'center');
+  assert.equal(L.expandAlign({ cx: 1400, y: 30, side: 'right' }, WA), 'right');
+  assert.equal(L.expandAlign({ cx: 30, y: 30, side: 'left' }, WA), 'left');
+});
+
+test('跨两块屏幕拖放：锚点留在重叠多的那块屏幕里，不会跳到另一块屏幕的边上', () => {
+  const A = { x: 0, y: 0, width: 1440, height: 900 };
+  // 560 宽的完整条，400 在 A、160 在 B（B 在 A 右边）；getDisplayMatching 选 A
+  const b = { x: 1040, y: 4, width: 560, height: 42 };
+  const a = L.anchorFromBounds(b, A, true);
+  assert.equal(a.side, 'right');
+  assert.ok(a.cx <= A.x + A.width - L.MINI_W / 2, '小标签中心仍在 A 上：' + a.cx);
+  const nb = L.boundsFor(a, A, 560, 42);
+  assert.equal(nb.x + nb.width, A.x + A.width, '贴到 A 的右边');
+  // 反过来：大部分在 B 上（B 在 A 右边，wa 是 B），条子左边伸进 A
+  const B = { x: 1440, y: 0, width: 1920, height: 1040 };
+  const b2 = { x: 1300, y: 4, width: 560, height: 42 };
+  const a2 = L.anchorFromBounds(b2, B, true);
+  assert.equal(a2.side, 'left');
+  assert.ok(a2.cx >= B.x + L.MINI_W / 2, '小标签中心仍在 B 上：' + a2.cx);
+  assert.equal(L.boundsFor(a2, B, 560, 42).x, B.x);
+  // 存下的位置下次还能用
+  const disp = { bounds: { x: 1440, y: 0, width: 1920, height: 1080 }, workArea: B };
+  assert.equal(L.restoreAnchor(L.toSaved(a2, disp.bounds), [disp], disp).restored, true);
+});
+
+test('sameAnchor：位置没变不写配置', () => {
+  assert.equal(L.sameAnchor({ cx: 10, y: 20, side: 'left' }, { cx: 10.2, y: 19.8, side: 'left' }), true);
+  assert.equal(L.sameAnchor({ cx: 10, y: 20, side: 'left' }, { cx: 10, y: 20, side: 'center' }), false);
+  assert.equal(L.sameAnchor(null, { cx: 10, y: 20, side: 'left' }), false);
+});
