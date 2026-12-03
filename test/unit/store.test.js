@@ -175,3 +175,62 @@ test('悬浮条设置：默认显示、没有记住的位置；读回时校验�
   assert.equal(s3.get('overlayShow'), true);
   assert.equal(s3.get('overlayPos'), null);
 });
+
+// 假 safeStorage：可逆编码，带前缀以确认存的不是明文
+function fakeSafeStorage({ available = true, backend = 'keychain' } = {}) {
+  return {
+    isEncryptionAvailable: () => available,
+    getSelectedStorageBackend: () => backend,
+    encryptString: (s) => Buffer.from('X' + Buffer.from(s, 'utf8').toString('hex')),
+    decryptString: (b) => {
+      const t = b.toString();
+      if (t[0] !== 'X') throw new Error('bad');
+      return Buffer.from(t.slice(1), 'hex').toString('utf8');
+    },
+  };
+}
+
+test('记住密码：safeStorage 加密存在历史设备里，不落明文；可清除；删除设备一并删除', () => {
+  const dir = tmpDir();
+  const s = new Store(dir, { ...quiet, safeStorage: fakeSafeStorage() });
+  assert.equal(s.setDevicePassword('123456789', 'Secret-Pw1'), false, '不在历史里不存');
+  s.upsertDevice({ id: '123456789', name: 'pc', platform: 'win' });
+  assert.equal(s.canSavePasswords(), true);
+  assert.equal(s.setDevicePassword('123456789', 'Secret-Pw1'), true);
+  assert.equal(s.hasDevicePassword('123456789'), true);
+  assert.equal(s.getDevicePassword('123456789'), 'Secret-Pw1');
+  const raw = fs.readFileSync(path.join(dir, 'config.json'), 'utf8');
+  assert.ok(!raw.includes('Secret-Pw1'), '配置文件里没有明文');
+  assert.match(JSON.parse(raw).devices[0].savedPw, /^enc:/);
+  // 重新加载仍在；再次连接（upsert）不丢
+  const s2 = new Store(dir, { ...quiet, safeStorage: fakeSafeStorage() });
+  s2.upsertDevice({ id: '123456789', name: 'pc2' });
+  assert.equal(s2.getDevicePassword('123456789'), 'Secret-Pw1');
+  assert.equal(s2.clearDevicePassword('123456789'), true);
+  assert.equal(s2.hasDevicePassword('123456789'), false);
+  assert.equal(s2.getDevicePassword('123456789'), '');
+  assert.equal(s2.clearDevicePassword('123456789'), false);
+  s2.setDevicePassword('123456789', 'again');
+  s2.removeDevice('123456789');
+  assert.equal(s2.hasDevicePassword('123456789'), false);
+});
+
+test('记住密码：加密不可用（含 Linux basic_text）就不存；配置里非 enc: 的值丢弃；解密失败清除', () => {
+  for (const ss of [null, fakeSafeStorage({ available: false }), fakeSafeStorage({ backend: 'basic_text' })]) {
+    const s = new Store(tmpDir(), { ...quiet, safeStorage: ss });
+    s.upsertDevice({ id: '123456789', name: 'pc' });
+    assert.equal(s.canSavePasswords(), false);
+    assert.equal(s.setDevicePassword('123456789', 'pw123456'), false);
+    assert.equal(s.hasDevicePassword('123456789'), false);
+  }
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ devices: [
+    { id: '111111111', name: 'a', savedPw: 'plain:cHc=' },
+    { id: '222222222', name: 'b', savedPw: 'enc:' + Buffer.from('garbage').toString('base64') },
+  ] }));
+  const s = new Store(dir, { ...quiet, safeStorage: fakeSafeStorage() });
+  assert.equal(s.hasDevicePassword('111111111'), false, '明文形式不认');
+  assert.equal(s.hasDevicePassword('222222222'), true);
+  assert.equal(s.getDevicePassword('222222222'), '', '解密失败');
+  assert.equal(s.hasDevicePassword('222222222'), false, '解密失败顺带清除');
+});

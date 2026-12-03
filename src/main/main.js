@@ -614,6 +614,11 @@ function registerIpc() {
     store.updateDevice(id, { remark: remark.trim().slice(0, 64) });
   });
 
+  handle('app:clearDevicePassword', ['app'], (r, e, id) => {
+    assert(isDeviceId(id));
+    store.clearDevicePassword(id);
+  });
+
   handle('app:removeDevice', ['app'], (r, e, id) => {
     assert(isDeviceId(id));
     store.removeDevice(id);
@@ -704,9 +709,9 @@ function registerIpc() {
   // ===== viewer =====
   handle('viewer:getSession', ['viewer'], (r) => sm.viewerGetSession(r.sess));
 
-  on('viewer:submitCode', ['viewer'], (r, e, code) => {
+  on('viewer:submitCode', ['viewer'], (r, e, code, remember) => {
     if (!isStr(code, 64) || !code.trim()) return;
-    sm.viewerSubmitCode(r.sess, code);
+    sm.viewerSubmitCode(r.sess, code, remember === true);
   });
 
   on('viewer:close', ['viewer'], (r, e, reason) => {
@@ -935,7 +940,7 @@ app.on('will-quit', () => {
 app.whenReady().then(() => {
   require('./filelog').init(app.getPath('userData'));
   store = new Store(app.getPath('userData'), {
-    safeStorage,
+    safeStorage: devflags.FAKE_SAFESTORAGE ? devflags.fakeSafeStorage : safeStorage,
     log: (...a) => log('[store]', ...a),
   });
   log('userData:', app.getPath('userData'), isFakeScreen() ? '(FAKE_SCREEN)' : '');

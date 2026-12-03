@@ -316,6 +316,8 @@ svg.ic { width: 18px; height: 18px; display: block; flex: none; }
 .dc-name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dc-sub { font-size: 12px; color: var(--text-2); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dc-id { white-space: nowrap; font-size: 15px; color: var(--number); margin-top: 4px; font-variant-numeric: tabular-nums; letter-spacing: .5px; user-select: text; }
+.dc-saved-pw { display: inline-flex; vertical-align: -2px; margin-left: 4px; color: var(--text-2); }
+.dc-saved-pw .ic, .dc-saved-pw svg { width: 13px; height: 13px; }
 .dc-actions { display: flex; gap: 2px; margin: -6px -6px 0 0; }
 .dc-actions .icon-btn { width: 28px; height: 28px; }
 .dc-actions .icon-btn svg { width: 17px; height: 17px; }

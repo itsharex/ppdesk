@@ -23,4 +23,18 @@ module.exports = {
   // 分辨率用 mock（1：假显示器有一组常见分辨率，可修改；rdp：模拟远程桌面会话；unsupported：模拟不支持）
   FAKE_RESOLUTION: DEV && /^(1|rdp|unsupported)$/.test(process.env.PPDESK_FAKE_RESOLUTION || '') ? process.env.PPDESK_FAKE_RESOLUTION : '',
   DOWNLOAD_DIR: DEV ? process.env.PPDESK_DOWNLOAD_DIR || '' : '',
+  // e2e：用假的 safeStorage（可逆混淆，不碰系统钥匙串，免得开发版访问安装版建的钥匙串项时弹授权框）
+  FAKE_SAFESTORAGE: flag('PPDESK_FAKE_SAFESTORAGE'),
+};
+
+/** 假 safeStorage（只在开发版 + PPDESK_FAKE_SAFESTORAGE=1 时用）：XOR 混淆，配置文件里看不到明文 */
+module.exports.fakeSafeStorage = {
+  isEncryptionAvailable: () => true,
+  getSelectedStorageBackend: () => 'fake',
+  encryptString: (s) => Buffer.from(Buffer.from('fake:' + s, 'utf8').map((b) => b ^ 0x5a)),
+  decryptString: (buf) => {
+    const t = Buffer.from(Buffer.from(buf).map((b) => b ^ 0x5a)).toString('utf8');
+    if (!t.startsWith('fake:')) throw new Error('fake safeStorage: bad data');
+    return t.slice(5);
+  },
 };

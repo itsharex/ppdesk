@@ -15,7 +15,8 @@ function subscribe(channel, cb, onSubscribe) {
 contextBridge.exposeInMainWorld('ppdesk', {
   platform,
   getSession: () => ipcRenderer.invoke('viewer:getSession'),
-  submitCode: (code) => ipcRenderer.send('viewer:submitCode', code),
+  // remember：勾了「记住密码（下次自动连接）」；只有对方确认是固定密码时主进程才加密保存
+  submitCode: (code, remember) => ipcRenderer.send('viewer:submitCode', code, remember === true),
   sendSignal: (data) => ipcRenderer.send('session:sendSignal', data),
   // 订阅后主进程才开始投递（之前收到的 challenge 等消息会排队补发）
   onSignal: (cb) => subscribe('session:signal', cb, () => ipcRenderer.send('session:subscribe')),

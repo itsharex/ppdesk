@@ -149,6 +149,8 @@ body.state-ended #card-ended { display: block; }
 .code-input:focus { border-color: #1f6fff; box-shadow: 0 0 0 3px rgba(31,111,255,.15); }
 .code-input.invalid { border-color: #ff3b30; box-shadow: 0 0 0 3px rgba(255,59,48,.12); }
 .field-hint { color: #86868b; font-size: 12px; margin-top: 6px; }
+.remember-pw { display: flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 12.5px; color: #48484a; cursor: pointer; user-select: none; }
+.remember-pw input { margin: 0; }
 .auth-error { color: #e0352b; min-height: 18px; margin-top: 8px; font-size: 12.5px; }
 #card-auth .card-actions { justify-content: flex-end; }
 
