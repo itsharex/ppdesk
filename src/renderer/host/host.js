@@ -56,6 +56,7 @@
     codecWarm: null,         // 起步先用 VP8 出首帧、之后换 AV1（codecWarmStep）；null = 不在起步阶段
     moveCount: 0,            // 收到的鼠标移动次数（判断抓屏极慢用，slowCaptureStep）
     movePrev: 0,
+    cursorPrevSlow: 0,       // 上次 perfTick 时的 cursorCount（指针真正动了的次数，见 slowCaptureMoves）
     slowCap: null,           // 抓屏极慢的计数（对方没有显示器 / 显示器已关闭）
     slowCapSent: false,      // 已告诉控制端（每会话一次）
     codecNoSwitch: false,    // 对方没协商 VP8 / AV1、切换失败：本会话不再切换编码器
@@ -471,8 +472,10 @@
       var cur = R.pickVideoStats(await pc.getStats(), 'outbound');
       var prev = state.perfPrev;
       state.perfPrev = cur;
-      var moves = state.moveCount - state.movePrev;
+      // 收到的移动和指针真正动了的次数取小（注入失败、指针没动时画面不变，不能据此判断抓屏慢）
+      var moves = R.slowCaptureMoves(state.moveCount - state.movePrev, state.cursorCount - state.cursorPrevSlow);
       state.movePrev = state.moveCount;
+      state.cursorPrevSlow = state.cursorCount;
       var hist = state.targetHist;
       var bweDrop = R.bweDropped(hist, cur.target);
       if (cur.target > 0) { hist.push(cur.target); if (hist.length > R.BWE_DROP.WINDOW) hist.shift(); }

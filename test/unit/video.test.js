@@ -459,3 +459,26 @@ test('抓屏极慢（对方没有显示器）：动鼠标时连续 4 秒平均�
   assert.match(R.slowCaptureText(0.4), /每秒约 1 帧/);
   assert.match(R.slowCaptureText(), /没有接显示器/);
 });
+
+test('抓屏极慢：鼠标移动次数取「收到的」和「指针真正动了的」较小者（注入失败、指针没动不算）', () => {
+  assert.equal(R.slowCaptureMoves(30, 25), 25);
+  assert.equal(R.slowCaptureMoves(30, 0), 0);
+  assert.equal(R.slowCaptureMoves(3, 20), 3);
+  assert.equal(R.slowCaptureMoves(undefined, 10), 0);
+  // mac 没给辅助功能权限：控制端一直在动鼠标、指针不动，静止画面只按变化出帧（约 1fps）→ 不判定
+  let s = null;
+  for (let i = 0; i < 6; i++) {
+    const r = R.slowCaptureStep(s, { cap: 1, dt: 1, moves: R.slowCaptureMoves(30, 0) });
+    s = r.state;
+    assert.equal(r.slow, false);
+  }
+  // 指针真的在动（没有显示器、DXGI 每帧等 500ms）→ 照样判定
+  s = null;
+  let slow = false;
+  for (let i = 0; i < 4; i++) {
+    const r = R.slowCaptureStep(s, { cap: 1, dt: 1, moves: R.slowCaptureMoves(30, 25) });
+    s = r.state;
+    slow = slow || r.slow;
+  }
+  assert.equal(slow, true);
+});

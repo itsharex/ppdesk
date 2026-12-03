@@ -257,3 +257,37 @@ test('ICE 摘要：直连或不在同一局域网时不提示；公网出口相�
   assert.equal(R.summarizeIce(fakeReport([])).selected, null);
   assert.match(R.formatIceSummary(R.summarizeIce(fakeReport([]))), /尚无选中的候选对/);
 });
+
+test('ICE 摘要：同一局域网、对方地址记成 prflx（连通性检查先到）但其实是局域网地址 → 不提示绕公网', () => {
+  const prflxLan = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded', currentRoundTripTime: 0.003 },
+    { type: 'local-candidate', id: 'l', candidateType: 'host', protocol: 'udp', address: '192.168.1.246' },
+    { type: 'local-candidate', id: 'h', candidateType: 'host', protocol: 'udp', address: '198.18.0.1' },
+    { type: 'remote-candidate', id: 'rh', candidateType: 'host', protocol: 'udp', address: '192.168.1.188' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'prflx', protocol: 'udp', address: '192.168.1.188' }
+  ]));
+  assert.equal(prflxLan.lan.sameSubnet, true);
+  assert.equal(prflxLan.lanHint, null);
+  assert.ok(!prflxLan.path.loop);
+
+  // 本机地址是 prflx（被控端一侧也可能这样）同理
+  const prflxLocal = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded' },
+    { type: 'local-candidate', id: 'lh', candidateType: 'host', address: '192.168.1.188' },
+    { type: 'local-candidate', id: 'l', candidateType: 'prflx', address: '192.168.1.188' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'host', address: '192.168.1.246' }
+  ]));
+  assert.equal(prflxLocal.lanHint, null);
+
+  // prflx 但地址是公网（经路由器回环）→ 仍提示
+  const prflxWan = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded' },
+    { type: 'local-candidate', id: 'l', candidateType: 'host', address: '192.168.1.246' },
+    { type: 'remote-candidate', id: 'rh', candidateType: 'host', address: '192.168.1.188' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'prflx', address: '58.1.2.3' }
+  ]));
+  assert.equal(prflxWan.lanHint, '绕公网，未走局域网');
+});

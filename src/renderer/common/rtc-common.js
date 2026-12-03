@@ -457,6 +457,17 @@
     return { state: { secs: S.MOVE_SECS - 1, frames: next.frames * keep, dt: next.dt * keep }, slow: slow, fps: fps };
   }
 
+  /**
+   * 判断抓屏极慢用的「鼠标移动次数」：收到的移动和本机指针真正动了的次数（光标轮询发出的更新）取小。
+   * 只数收到的不够：对方没给辅助功能权限（mac）、前台是管理员程序（Windows UIPI）等注入失败时指针不动，
+   * 静止画面在只按变化出帧的抓屏（mac ScreenCaptureKit）下本来就只有 0–2fps，会被误判成「没有显示器」。
+   */
+  function slowCaptureMoves(received, cursorMoves) {
+    var a = Number(received) || 0;
+    var b = Number(cursorMoves) || 0;
+    return Math.max(0, Math.min(a, b));
+  }
+
   /** 控制端提示文字（被控端发来 {t:'cap-slow', fps}） */
   function slowCaptureText(fps) {
     var n = Math.max(1, Math.round(Number(fps) || 1));
@@ -963,6 +974,18 @@
   }
 
   /**
+   * 选中候选对的一端是不是「局域网内的地址」：host 候选（代理 TUN 网卡 198.18 除外），
+   * 或地址本身是私网 / 链路本地的 prflx（同一局域网里很常见：对方的连通性检查先于它的候选到达，
+   * 对方地址就记成 prflx，实际是 192.168.x 直连，不能当成绕公网）。IPv6 没有 NAT，prflx 的公网 IPv6 也是对方本机地址。
+   */
+  function lanEnd(c) {
+    if (!c || c.kind === 'proxy') return false;
+    if (c.type === 'host') return true;
+    if (c.type === 'prflx' && c.kind === 'ipv6') return true;
+    return c.kind === 'lan' || c.kind === 'ipv6-lan' || c.kind === 'linklocal';
+  }
+
+  /**
    * 从 getStats 报告里整理 ICE 状态：选中的候选对、双方候选的类型统计、候选对状态统计，
    * 以及「双方明明在同一局域网却走了中转」的判断。
    * 返回 {pair, path, selected:{local, remote, rtt, state}|null, local:[], remote:[], pairs:{state:n}, lan:{...}, lanHint}
@@ -1011,7 +1034,7 @@
       if (out.path.relay) {
         out.lanHint = '局域网直连失败';
       } else if ((out.lan.sameSubnet || out.lan.proxy) &&
-        !(out.selected.local.type === 'host' && out.selected.remote.type === 'host' && out.selected.local.kind !== 'proxy')) {
+        !(lanEnd(out.selected.local) && lanEnd(out.selected.remote))) {
         // 双方在同一局域网，却选了 srflx / prflx（经路由器公网地址回环）或本机代理 TUN 网卡的地址：
         // 典型是开着 Clash 等代理的 TUN 模式，局域网流量被接管，RTT 从几 ms 变成近百 ms。
         // 只凭「公网出口相同」不提示（运营商级 NAT 下不相干的两家也可能出口相同），要么同网段、要么本机有 TUN 网卡
@@ -1516,6 +1539,8 @@
     createSlowCapture: createSlowCapture,
     slowCaptureStep: slowCaptureStep,
     slowCaptureText: slowCaptureText,
+    slowCaptureMoves: slowCaptureMoves,
+    lanEnd: lanEnd,
     createCodecWarm: createCodecWarm,
     codecWarmStep: codecWarmStep,
     isQuiet: isQuiet,
