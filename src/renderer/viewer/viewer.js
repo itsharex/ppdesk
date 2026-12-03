@@ -1460,13 +1460,12 @@
   toolbar.addEventListener('mousedown', function (e) { e.preventDefault(); });
 
   // ---------------------------------------------------------------- 工具栏自动收起
-  // 出画面约 3 秒后自动收起成顶部小把手；鼠标移到窗口最顶部几像素（工具栏左右范围内）或悬停把手时展开，
+  // 出画面约 3 秒后自动收起成顶部中间的小把手；只有鼠标在把手上停一下（或点它）才展开——
+  // 不再用「窗口顶部一整条」做热区，免得操作远端顶部（标签页、地址栏、菜单栏）时工具栏老是弹出来挡住。
   // 离开工具栏 1.5 秒后再收起；下拉菜单打开期间不收起；「固定工具栏」后不自动收起（记在 localStorage）。
-  // 热区只看 mousemove 的坐标，不拦截事件，顶部的鼠标移动照常发给远端。
   var TB_FIRST_HIDE_MS = 3000;
   var TB_LEAVE_HIDE_MS = 1500;
-  var TB_HOTZONE_PX = 6;
-  var TB_HOTZONE_DWELL_MS = 150; // 鼠标只是快速划过顶部（比如去点远端的菜单栏）不展开
+  var TB_HANDLE_DWELL_MS = 200; // 鼠标只是快速划过把手不展开
   var TB_PIN_KEY = 'ppdesk.viewer.toolbarPinned';
   var tbHover = false;
   var tbPinned = false;
@@ -1520,10 +1519,16 @@
     $(id).addEventListener('mouseenter', function () {
       tbHover = true;
       clearTimer('tbHide');
-      if (id === 'toolbar-handle') tbShow();
+      if (id === 'toolbar-handle') {
+        setTimer('tbHotzone', function () {
+          if (st.phase !== 'streaming' || !tbCollapsed()) return;
+          tbShow();
+        }, TB_HANDLE_DWELL_MS);
+      }
     });
     $(id).addEventListener('mouseleave', function () {
       tbHover = false;
+      if (id === 'toolbar-handle') clearTimer('tbHotzone');
       tbScheduleHide();
     });
   });
@@ -1532,24 +1537,6 @@
     if (tbHover) { tbHover = false; tbScheduleHide(); }
   });
 
-  /** 收起状态下，鼠标停在窗口最顶部几像素（工具栏左右范围内）→ 展开 */
-  function tbCheckHotzone(e) {
-    if (st.phase !== 'streaming' || !tbCollapsed()) return;
-    var inZone = e.clientY >= 0 && e.clientY <= TB_HOTZONE_PX;
-    if (inZone) {
-      var r = $('toolbar').getBoundingClientRect();
-      var slack = 40;
-      inZone = e.clientX >= r.left - slack && e.clientX <= r.right + slack;
-    }
-    if (!inZone) { clearTimer('tbHotzone'); return; }
-    if (st.timers.tbHotzone) return;
-    setTimer('tbHotzone', function () {
-      if (st.phase !== 'streaming' || !tbCollapsed()) return;
-      tbShow();
-      tbScheduleHide(); // 鼠标没移进工具栏，1.5 秒后再收起
-    }, TB_HOTZONE_DWELL_MS);
-  }
-  window.addEventListener('mousemove', tbCheckHotzone, true);
 
   toolbar.addEventListener('click', function (e) {
     var menuBtn = e.target.closest('[data-menu]');
