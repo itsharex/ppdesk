@@ -216,11 +216,11 @@ async function showToolbar(page) {
 async function showToolbarOnce(page) {
   if (await toolbarCollapsed(page)) {
     const r = await page.evaluate(() => {
-      const b = document.getElementById('toolbar').getBoundingClientRect();
-      return { x: b.left + b.width / 2 };
+      const b = document.getElementById('toolbar-handle').getBoundingClientRect();
+      return { x: b.left + b.width / 2, y: b.top + b.height / 2 };
     });
-    await page.mouse.move(r.x, 2);
-    await waitFor(async () => !(await toolbarCollapsed(page)), '鼠标移到顶部热区后工具栏展开', 3000, 50);
+    await page.mouse.move(r.x, r.y);
+    await waitFor(async () => !(await toolbarCollapsed(page)), '鼠标停在中间把手上后工具栏展开', 3000, 50);
   }
   const box = await page.locator('#toolbar').boundingBox();
   await page.mouse.move(box.x + 20, box.y + box.height / 2);
@@ -501,8 +501,18 @@ async function main() {
   await setCursor(A, null);
   await waitFor(async () => isMini(await overlayBounds(A)), '离开后缩回', 4000, 100);
 
-  stepLog('控制端工具栏：出画面约 3 秒后自动收起，顶部热区展开，离开 1.5 秒收起');
+  stepLog('控制端工具栏：出画面约 3 秒后自动收起，只有停在中间把手上才展开，离开 1.5 秒收起');
   await waitFor(() => toolbarCollapsed(viewer), '工具栏自动收起', 8000);
+  {
+    // 鼠标停在窗口顶部（把手以外，比如远端浏览器标签栏位置）不应弹出工具栏
+    const tb = await viewer.evaluate(() => {
+      const b = document.getElementById('toolbar').getBoundingClientRect();
+      return { x: b.left + 40 };
+    });
+    await viewer.mouse.move(tb.x, 2);
+    await sleep(600);
+    assert(await toolbarCollapsed(viewer), '鼠标停在顶部把手以外的位置，工具栏不应展开');
+  }
   const hit = await viewer.evaluate(() => {
     const r = document.getElementById('toolbar').getBoundingClientRect();
     const el = document.elementFromPoint(r.left + 30, 30);
