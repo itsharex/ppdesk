@@ -139,7 +139,13 @@ PPDESK_USER_DATA=/tmp/ed-b npx electron .
 
 ## 部署信令服务器
 
-**推荐直接用 [deploy/](deploy/README.md)**：一条 `docker compose up -d` 起信令 + Caddy 自动 HTTPS（wss）+ coturn TURN 中转（UDP 3478 / TCP 3478 / TLS），附带端口清单和自检脚本。跨境场景（例如被控 Mac 在日本、控制端在中国大陆）把服务器放在香港或东京的 CN2 线路上，国内对国际 UDP 限速时客户端会自动回落 TCP/TLS 中转。
+**推荐一键部署**（详见 [deploy/README.md](deploy/README.md)）：云服务器安全组放行 TCP 80/443/3478/5349、UDP 3478/49160-49999 后，运行
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/prompt2app/ppdesk/main/deploy/install.sh | sudo bash
+```
+
+自动装 Docker、生成密钥、申请 HTTPS 证书，起信令 + Caddy（wss）+ coturn 中转，没有域名时用免费的 `公网IP.sslip.io`。跨境场景（例如被控 Mac 在日本、控制端在中国大陆）把服务器放在香港或东京的 CN2 线路上，国内对国际 UDP 限速时客户端会自动回落 TCP/TLS 中转。
 
 信令服务器本身只转发很小的 JSON 消息，1 核 512MB 的云服务器就够用；走中转时画面流量经过 TURN，主要吃带宽。
 

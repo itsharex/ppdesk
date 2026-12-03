@@ -5,7 +5,7 @@
 # ---------------- 监听 ----------------
 # 3478 同时监听 UDP 和 TCP（turn:host:3478?transport=udp / ?transport=tcp）
 listening-port=__TURN_PORT__
-# TLS（turns:）端口：默认 5349；想用 443 穿透只放行 443 的网络，见 README「443 二选一」
+# TLS（turns:）端口：默认 5349；想用 443 穿透只放行 443 的网络，见 README「只放行 443 的公司网络」
 tls-listening-port=__TURNS_PORT__
 # 公网 IP（云服务器网卡上只有内网 IP 时必须填，格式 公网IP 或 公网IP/内网IP）
 __EXTERNAL_IP_LINE__
