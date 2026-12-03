@@ -839,6 +839,21 @@ function registerIpc() {
   });
 
   on('overlay:hide', ['overlay'], () => sm.overlayHide());
+
+  // 右键提示条：原生菜单「隐藏提示条 / 断开」。隐藏仍走 overlayHide（远程输入刚发生时会被拒绝并说明原因，
+  // 控制端不能借右键替本机用户隐藏）；托盘图标不在时不给「隐藏」
+  on('overlay:contextMenu', ['overlay'], (r, e, target) => {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    if (!win || win.isDestroyed()) return;
+    const connId = isStr(target, 128) ? target : null;
+    const canHide = !!tray && tray.alive();
+    const items = [];
+    if (canHide) items.push({ label: '隐藏提示条（本次远控期间）', click: () => sm.overlayHide() });
+    if (connId) items.push({ label: '断开此远程控制', click: () => sm.overlayDisconnect(connId) });
+    if (sm.getOverlaySessions().length > 1) items.push({ label: '全部断开', click: () => sm.overlayDisconnect('all') });
+    if (!items.length) return;
+    Menu.buildFromTemplate(items).popup({ window: win });
+  });
 }
 
 // ---------- 安全加固 ----------
