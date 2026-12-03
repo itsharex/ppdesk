@@ -205,6 +205,8 @@ function buildState() {
     requireConfirm: store.get('requireConfirm'),
     launchAtLogin: store.get('launchAtLogin'),
     defaultQuality: store.get('defaultQuality'),
+    overlayShow: store.get('overlayShow') !== false,
+    overlayHidden: sm ? sm.isOverlayHidden() : false,
     activeSessions: sm ? sm.getActiveSessions() : [],
     hostLockedUntil: sm && sm.getHostLock() ? sm.getHostLock().until : 0,
     version: app.getVersion(),
@@ -529,7 +531,7 @@ function registerIpc() {
     return { ok: true };
   });
 
-  handle('app:setSettings', ['app'], (r, e, partial) => {
+  handle('app:setSettings', ['app'], async (r, e, partial) => {
     assert(partial && typeof partial === 'object' && !Array.isArray(partial));
     const patch = {};
     if (partial.deviceName !== undefined) {
@@ -564,6 +566,21 @@ function registerIpc() {
       assert(QUALITIES.includes(partial.defaultQuality));
       patch.defaultQuality = partial.defaultQuality;
     }
+    if (partial.overlayShow !== undefined) {
+      assert(isBool(partial.overlayShow));
+      patch.overlayShow = partial.overlayShow;
+      // 关提示条前看一下是不是控制端在操作（控制端能远程打开设置、点开关）：刚有远程输入就不保存，
+      // 免得控制端借此把远控提示藏起来（等一下再看：注入子进程报告远程输入的消息可能比这个调用晚到）
+      // （只在正被远程控制时检查：会话已结束就没有控制端了）
+      if (!partial.overlayShow && store.get('overlayShow') !== false) {
+        const controlled = sm.getOverlaySessions().length > 0;
+        await new Promise((res) => setTimeout(res, 150));
+        if ((controlled || sm.getOverlaySessions().length > 0) && sm.overlayRemoteBusy()) {
+          log('设置：关闭顶部提示条时刚有远程输入，可能是控制端操作的，不保存');
+          return { ok: false, error: '对方正在操作这台电脑，不能关闭「被远程控制时显示顶部提示条」。请本机用户在对方没有操作时再改' };
+        }
+      }
+    }
     const prevUrl = store.get('serverUrl');
     const prevName = store.get('deviceName');
     store.set(patch);
@@ -574,6 +591,7 @@ function registerIpc() {
       signaling.restart();
     }
     if (patch.launchAtLogin !== undefined) applyLoginItem(patch.launchAtLogin);
+    if (patch.overlayShow !== undefined) sm.onOverlaySettingChanged(patch.overlayShow);
     pushState();
   });
 
@@ -652,7 +670,8 @@ function registerIpc() {
   });
 
   // 剪贴板：DTLS 远端证书核对通过前不读（不把本机剪贴板发给未确认的对端）也不写
-  handle('clip:read', ['viewer', 'host'], (r) => {
+  // 被控端断开时 host 页面的剪贴板轮询可能正好撞上会话结束（角色已注销）：返回 null（暂时读不到），不在 stderr 报错
+  handleSoft('clip:read', ['viewer', 'host'], null, (r) => {
     if (!sm.peerVerified(r.sess)) return null;
     // 读剪贴板是同步调用，会卡住整个主进程（信令、认证、其它会话都停）。
     // Windows 远程桌面开着剪贴板重定向时，剪贴板内容由 rdpclip 延迟提供，远程桌面客户端不响应时一次读取能卡几十秒；
@@ -817,6 +836,8 @@ function registerIpc() {
   on('overlay:disconnect', ['overlay'], (r, e, target) => {
     if (target === 'all' || isStr(target, 128)) sm.overlayDisconnect(target);
   });
+
+  on('overlay:hide', ['overlay'], () => sm.overlayHide());
 }
 
 // ---------- 安全加固 ----------
@@ -950,7 +971,16 @@ app.whenReady().then(() => {
     resMgr.restoreAll('启动时恢复上次残留').catch((e) => log('[分辨率] 启动时恢复失败', e.message));
   }
 
-  sm = new SessionManager({ store, signaling, resolution: resMgr, log: (...a) => log('[session]', ...a) });
+  sm = new SessionManager({
+    store,
+    signaling,
+    resolution: resMgr,
+    log: (...a) => log('[session]', ...a),
+    // 悬浮条隐藏后只剩托盘 / 菜单栏提示「远控中」：托盘图标不在（创建失败）就不让隐藏
+    overlayCanHide: () => !!tray && tray.alive(),
+    // 隐藏时发一条系统通知（Windows 托盘图标常被收进「^」里看不见）
+    onOverlayHidden: (why) => { if (tray) tray.notifyOverlayHidden(why); },
+  });
   // 显示器分辨率 / 缩放 / 增减变化：通知被控会话重新抓屏（尺寸变了才重建采集）
   const { screen: electronScreen } = require('electron');
   for (const ev of ['display-metrics-changed', 'display-added', 'display-removed']) {
@@ -998,6 +1028,8 @@ app.whenReady().then(() => {
       setAllowRemote: (v) => setAllowRemote(!!v),
       quit: quitApp,
       rdpToConsole,
+      showOverlay: () => sm.overlayShow(),
+      disconnectAllHosts: () => sm.overlayDisconnect('all'),
     });
     tray.update(buildState());
   } catch (e) {

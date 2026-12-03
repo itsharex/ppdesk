@@ -27,6 +27,7 @@ ppdesk/
   (渲染进程不能 require，两端共享的常量直接写在各自文件里)
   src/main/                 # 【主进程 agent】
     main.js  signaling.js  store.js  session-manager.js  input.js  keymap.js  displays.js  tray.js
+    overlay-logic.js（悬浮条形态 / 位置纯函数）  overlay-window.js（悬浮条窗口）  tray-state.js（托盘「远控中」纯函数）
   src/preload/              # 【主进程 agent】
     app-preload.js  viewer-preload.js  host-preload.js  overlay-preload.js
   src/renderer/app/         # 【主界面 agent】主窗口：index.html app.css app.js
@@ -185,7 +186,7 @@ window.ppdesk = {
   setVerifyMode('temp'|'fixed'|'both'): Promise<void>,
   refreshTempCode(): Promise<void>,
   setFixedPassword(pw: string): Promise<{ok, error?}>, // 6-32 位；空字符串 = 清除
-  setSettings(partial: {deviceName?, refreshAfterSession?, requireConfirm?, serverUrl?, launchAtLogin?, defaultQuality?}): Promise<void>,
+  setSettings(partial: {deviceName?, refreshAfterSession?, requireConfirm?, serverUrl?, launchAtLogin?, defaultQuality?, overlayShow?}): Promise<void|{ok:false, error}>, // 控制端正在操作时关 overlayShow 返回 ok:false
   connect(targetId: string): Promise<{ok, error?}>,  // 打开 viewer 窗口；ID 去掉空格后需 9 位数字
   getDevices(): Promise<Device[]>,
   setDeviceFavorite(id, bool): Promise<void>,
@@ -201,6 +202,8 @@ AppState = {
   deviceId: string|null, deviceName, platform, online: boolean, serverUrl,
   allowRemote: boolean, verifyMode, tempCode: string, hasFixedPassword: boolean,
   refreshAfterSession: boolean, requireConfirm: boolean, launchAtLogin: boolean, defaultQuality,
+  overlayShow: boolean,      // 被远程控制时显示顶部提示条（设置项，默认 true）
+  overlayHidden: boolean,    // 本次远控的提示条当前被隐藏（点了「隐藏」或设置关闭）
   activeSessions: [{connId, role:'host'|'controller', peerId, peerName, startedAt}],
   version: string,
   serverInsecure: boolean,   // ws:// 连非本机/局域网地址（显示「未加密」）
@@ -253,20 +256,28 @@ window.ppdesk = {
 ```
 视频获取：`navigator.mediaDevices.getUserMedia({audio:false, video:{mandatory:{chromeMediaSource:'desktop', chromeMediaSourceId: sourceId, maxWidth, maxHeight, maxFrameRate:60}}})`（按最高档抓，抓屏帧率之后只能往下调；各档实际帧率由编码器 maxFramerate 限制：流畅 30、均衡 60、高清 60）。
 
-### overlay-preload.js（被控端悬浮条，屏幕顶部居中、置顶、可拖动，显示「设备 123 456 789（名字）正在远程控制本机 · 00:12:34  [断开]」，多个会话时显示数量）
+### overlay-preload.js（被控端悬浮条，置顶、可拖动，完整条显示「设备 123 456 789（名字）正在远程控制本机 · 00:12:34  [隐藏] [断开]」，多个会话时显示数量）
 ```js
-window.ppdesk = { onSessions(cb), getSessions(): Promise<[...]>, disconnect(connId|'all'): void }
+window.ppdesk = { onSessions(cb), getSessions(): Promise<[...]>, disconnect(connId|'all'): void, hide(): void, platform: 'mac'|'win'|'linux' }
 ```
+形态（主进程 `overlay-window.js` 按 `overlay-logic.js` 每 120ms 读鼠标位置推进，窗口真的缩放，不靠透明遮挡）：
+- **开始被控**：完整条显示 3 秒（从窗口真正显示时算起：`ready-to-show` 之前不计时，2 秒内没等到也先显示再计时），之后缩成小标签。**新会话接入**、托盘点「显示提示条」也一样先完整显示 3 秒。
+- **小标签**：96×22（多会话 116×22，多一个数量角标），只有红点 + 计时「● 00:12:34」；不悬停时不透明度 0.75，**鼠标点击穿透**（`setIgnoreMouseEvents`，不挡本机操作）；鼠标停在上面先变不透明，停留 600ms 才展开（掠过不展开）。
+- **完整条**：高 42（条 34 + 留白），宽度按内容量（240~760，名字过长只截断名字）；鼠标离开 1 秒缩回。可拖动；拖到离左/右边缘 40px 内贴边。展开方向：贴边时靠边，否则小标签在屏幕右三分之一往左展开、左三分之一往右展开、中间居中——不越出屏幕，也不比需要的多盖。往左展开时按钮排到最左边，原来小标签的位置是计时和文字：鼠标停在小标签上展开后紧接着点下去，不会正好点到「断开」「隐藏」。拖动跨在两块屏幕交界处时，位置算在重叠多的那块屏幕上。会话进行中悬浮条窗口不能被关掉（Alt+F4 / Cmd+W 拦下；意外关闭会重建）。
+- **位置**：默认在主屏顶部偏右（小标签右边离工作区右边缘 160px）：顶部正中通常是标签页、标题、地址栏（mac 还有刘海），标签栏右侧多为空白拖动区；再往右留出 Windows 窗口右上角三个按钮（约 138px）。拖动后的位置连同所在显示器范围存到配置 `overlayPos`，下次会话沿用；那个显示器不在了或分辨率变了就回到默认位置。
+- **隐藏**：完整条上的「隐藏」按钮（眼睛图标，tooltip 说明）→ 本次远控期间不显示（新会话接入时仍完整显示 3 秒后再隐藏，并切到新连进来的设备）；托盘 / 菜单栏仍提示「远控中」，菜单「显示提示条」恢复。每次隐藏都发一条系统通知（Windows 托盘气泡 / mac 通知）说明谁仍在控制、去哪里找图标（Windows 托盘图标常被收进「^」）。
+  - **只有本机用户能隐藏**：控制端看得到也点得到悬浮条。点「隐藏」前 1.5 秒内有远程输入（主进程注入时记时间；子进程通路由 `input-worker.js` 报 `{type:'activity'}`）就不隐藏，完整显示 3 秒并在文字处说明「对方正在操作这台电脑，不能替你隐藏提示条」。设置页把 `overlayShow` 从开改成关时同样检查，返回 `{ok:false, error}`，不保存。
+  - **托盘图标不在**（创建失败）时不能隐藏：不显示「隐藏」按钮，设置关闭也照常显示小标签，否则隐藏后哪里都看不到「远控中」。设置「被远程控制时显示顶部提示条」（`overlayShow`，默认开）关闭时：有人连进来仍完整显示 3 秒（防诈骗底线：本机用户必须知道有人连进来了），之后自动隐藏、只留托盘提示；会话进行中改设置立即生效。所有会话结束后关掉窗口，隐藏状态不带到下次。
 
 ## 7. 主进程职责
-- `store.js`：JSON 文件存 `<userData>/config.json`（原子写：写 tmp 再 rename）。字段：deviceId, deviceKey, deviceName(默认 os.hostname()), allowRemote(默认 false，和截图一致), verifyMode('temp'), tempCode, fixedPassword（用 `safeStorage` 加密后 base64；不可用时明文并记日志）, refreshAfterSession(true), requireConfirm(false), serverUrl, launchAtLogin(false), defaultQuality('balanced'), devices[]。
+- `store.js`：JSON 文件存 `<userData>/config.json`（原子写：写 tmp 再 rename）。字段：deviceId, deviceKey, deviceName(默认 os.hostname()), allowRemote(默认 false，和截图一致), verifyMode('temp'), tempCode, fixedPassword（用 `safeStorage` 加密后 base64；不可用时明文并记日志）, refreshAfterSession(true), requireConfirm(false), serverUrl, launchAtLogin(false), defaultQuality('balanced'), overlayShow(true), overlayPos(null，见第 6 节 overlay), devices[]。
 - 临时码：8 位，字符集 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`，`crypto.randomInt`。
 - `signaling.js`：自动重连（指数退避 1s→30s），25s 发一次 ping，状态变化推送 AppState。
 - `session-manager.js`：会话表、挑战 nonce、失败计数与锁定、requireConfirm 对话框、创建/销毁 viewer/host/overlay 窗口、把 signal 路由到正确窗口、会话结束刷新临时码。被控端最多同时 3 个会话。
 - `input.js` / `input-core.js` / `input-utility.js` / `input-worker.js`：输入注入。逻辑在 `input-core.js`（不依赖 electron，主进程与注入子进程共用）。Windows 默认在 Electron utilityProcess（`input-worker.js`）里注入：host 页面加载完成时预先启动子进程，**DTLS 远端证书核对通过（`session:verifyDtls`）后**主进程才建 `MessageChannelMain`，一端交 host 页面、一端交子进程并绑定 connId（核对通过前 port 不存在，子进程通路无从注入、读光标；页面重新加载会把 dtlsOk 清零），输入直连、不经主进程 UI 线程（远程点到本机 PP 窗口标题栏时主进程会卡在 Windows 模态循环里，见 docs/field-notes.md）；子进程不可用 / 崩溃时回退主进程注入（子进程把按下状态同步给主进程，崩溃时由主进程补抬起）；Windows 上光标位置和形状也由子进程回给 host 页面（`{x, y, shape?}`，与 `host:cursor` 一致）。nut-js 注入。`mouse.config.autoDelayMs = 0`、`keyboard.config.autoDelayMs = 0`。坐标：把 0..1 映射到所选显示器 `bounds`（Electron DIP），**Windows 上用 `screen.dipToScreenPoint` 转物理像素**，mac 用逻辑点。按下的键记录在集合里，release-all / 会话结束时全部抬起。nut-js 加载失败（缺权限/缺依赖）时不崩溃，记录错误并通过 toast 告诉控制端。
 - `keymap.js`：`KeyboardEvent.code` → nut-js `Key` 枚举的完整映射（字母、数字、F1-F12、方向、修饰键左右、Enter/Tab/Space/Backspace/Delete/Escape/Home/End/PageUp/PageDown/Insert、标点、小键盘、CapsLock）。跨平台修饰键：控制端 mac → 被控端 win 时把 Meta 映射成 Control；控制端 win → 被控端 mac 时把 Control 映射成 Meta（viewer 在消息里带 `fromPlatform`，host 主进程决定）。
 - `displays.js`：`desktopCapturer.getSources({types:['screen']})` 与 `screen.getAllDisplays()` 按 `display_id` 对应。
-- `tray.js`：托盘/菜单栏图标，菜单：显示主窗口、本机 ID（点击复制）、允许远程协助（勾选）、退出。关闭主窗口时隐藏到托盘而不是退出（mac 下 Dock 点击恢复）。
+- `tray.js`：托盘/菜单栏图标，菜单：显示主窗口、本机 ID（点击复制）、允许远程协助（勾选）、退出。关闭主窗口时隐藏到托盘而不是退出（mac 下 Dock 点击恢复）。**被远程控制时**（有 active 的被控会话）进入「远控中」状态（`tray-state.js`）：图标右下角加圆点（Windows 红点；mac 模板图标同色圆点，菜单栏另显示文字「远控中」），提示文字写明谁在控制（「PP远程 · 远控中：设备 123 456 789（名字） 正在远程控制本机」，多台时写台数），菜单顶部列出每台正在控制本机的设备，加「显示提示条」「断开所有远控」；会话全部结束后恢复普通图标。
 - 权限（mac）：`systemPreferences.getMediaAccessStatus('screen')`、`systemPreferences.isTrustedAccessibilityClient(false)`；打开设置用 `x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture` / `?Privacy_Accessibility`。开启「允许他人远程协助」时若 mac 权限未授予，主界面要提示并给按钮。
 - 安全：所有窗口 `setWindowOpenHandler` 拒绝、`will-navigate` 阻止；IPC 只接受来自本应用 file:// 页面的 sender；校验所有 IPC 参数类型。
 - 被控端媒体权限：`session.setPermissionRequestHandler` 只允许本应用页面的 media；或用 `setDisplayMediaRequestHandler`。选 getUserMedia + chromeMediaSourceId 方案。

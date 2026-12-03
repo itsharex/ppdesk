@@ -32,6 +32,7 @@ function enabledByEnv() {
  *   displayTable() 当前显示器表（见 input.js buildDisplayTable）
  *   axTrusted()   mac 辅助功能是否已授权
  *   releaseHeld(connId, codes, buttons, why)  子进程退出时抬起它记录的仍按着的键（主进程注入器执行）
+ *   onActivity()  子进程收到了远程输入（悬浮条据此判断「隐藏」是不是控制端点的）
  *   log(...a)
  */
 function createInputUtility(o) {
@@ -143,6 +144,9 @@ function createInputUtility(o) {
         if (!m || typeof m !== 'object') return;
         if (m.type === 'log') {
           log(String(m.msg || ''));
+        } else if (m.type === 'activity') {
+          // 收到了远程输入（只是一个信号，不带内容）
+          if (o.onActivity) o.onActivity();
         } else if (m.type === 'held') {
           // 只认主进程交付过 port 的会话；内容只是 code 字符串和 0..2 的键号
           if (typeof m.connId !== 'string' || !attached.has(m.connId)) return;

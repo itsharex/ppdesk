@@ -12,6 +12,7 @@ const auth = require('./auth');
 const devflags = require('./devflags');
 const { sanitizeFileName } = require('./filename');
 const { createPowerBlock } = require('./power-block');
+const { HostOverlay } = require('./overlay-window');
 
 const RENDERER_DIR = path.join(__dirname, '..', 'renderer');
 const PRELOAD_DIR = path.join(__dirname, '..', 'preload');
@@ -50,21 +51,7 @@ const RESERVED_KINDS = new Set(['challenge', 'auth', 'auth-result']);
 const VIEWER_KINDS = new Set(['answer', 'ice', 'hangup']);
 const HOST_KINDS = new Set(['offer', 'ice', 'hangup']);
 
-// 被控端悬浮条：平时缩成屏幕顶部正中的小标签（窗口真的缩小，不挡本机点击），
-// 鼠标移上去展开成完整条（含断开按钮），离开 2 秒后缩回；可拖到屏幕左/右边缘贴边。
-const OVERLAY_W = 560; // 完整条量不出宽度时的兜底宽度
-const OVERLAY_MIN_W = 240;
-const OVERLAY_MAX_W = 760;
-const OVERLAY_H = 46; // 完整条 38 + 上下各 4 留白
-const OVERLAY_MINI_W = 132;
-const OVERLAY_MINI_W_MULTI = 156; // 多个会话时多一个数量角标
-const OVERLAY_MINI_H = 28;
-const OVERLAY_TOP_GAP = 4;
-const OVERLAY_POLL_MS = 120; // 轮询鼠标位置（窗口小且透明，靠渲染进程 hover 不可靠，也省去额外 IPC）
-const OVERLAY_LEAVE_MS = 2000;
-const OVERLAY_INTRO_MS = 3000; // 刚开始被控时先完整显示 3 秒，让本机用户看清是谁在控制
-const OVERLAY_SNAP_PX = 40; // 拖到离屏幕左/右边缘这么近就贴边
-const OVERLAY_MOVE_SETTLE_MS = 400; // 拖动停下这么久才算拖完（mac 的 moved 在拖动中会连续触发）
+// 被控端悬浮条的形态、位置见 overlay-logic.js / overlay-window.js
 
 function fmtId(id) {
   return id ? String(id).replace(/^(\d{3})(\d{3})(\d{3})$/, '$1 $2 $3') : '';
@@ -143,8 +130,24 @@ class SessionManager extends EventEmitter {
     this.hostTeardowns = new Map(); // host webContents id -> {finish, timer}（见 _destroyHostWindow）
     this.presence = Object.create(null); // id -> boolean
     this.presenceWaiters = [];
-    this.overlay = null;
-    this._ov = null; // 悬浮条形态（展开/小标签、位置锚点、轮询定时器）
+    // 被控端悬浮条（overlay-window.js）
+    this.overlay = new HostOverlay({
+      store: this.store,
+      log: (...a) => this.log(...a),
+      htmlFile: path.join(RENDERER_DIR, 'overlay', 'overlay.html'),
+      webPreferences: baseWebPreferences('overlay-preload.js'),
+      getSessions: () => this.getOverlaySessions(),
+      onWindow: (wcId, prevWcId) => {
+        if (wcId) this.wcRoles.set(wcId, { role: 'overlay', sess: null });
+        else this.wcRoles.delete(prevWcId);
+      },
+      onChange: () => this.emit('change'),
+      // 托盘相关（main.js 传入）：没有托盘图标时不能隐藏；隐藏时发系统通知
+      canHide: () => !opts.overlayCanHide || opts.overlayCanHide(),
+      onHidden: (why) => { if (opts.onOverlayHidden) opts.onOverlayHidden(why); },
+      // 刚有远程输入时不接受「隐藏」（可能是控制端点的）
+      remoteBusy: () => input.recentRemoteInput(),
+    });
     this.presenceTimer = setInterval(() => this.pollPresence(), PRESENCE_INTERVAL_MS);
     // 被控期间阻止系统睡眠 / 熄屏（会话状态每次变化时在 _changed 里更新）
     this.power = createPowerBlock(powerSaveBlocker, (...a) => this.log(...a));
@@ -1310,204 +1313,33 @@ class SessionManager extends EventEmitter {
     if (h) this._endHost(h, 'host-disconnected', true);
   }
 
+  /** 悬浮条是否被隐藏（用户点了「隐藏」或设置关了提示条），托盘据此提示 */
+  isOverlayHidden() {
+    return this.overlay.hidden;
+  }
+
+  /** 悬浮条上点「隐藏」 */
+  overlayHide() {
+    this.overlay.hide();
+  }
+
+  /** 托盘 / 菜单栏「显示提示条」 */
+  overlayShow() {
+    this.overlay.show();
+  }
+
+  /** 刚有远程输入（控制端在操作）：这时关掉提示条可能是控制端干的，设置页据此拒绝 */
+  overlayRemoteBusy() {
+    return this.overlay.remoteBusy();
+  }
+
+  /** 设置「被远程控制时显示顶部提示条」改了 */
+  onOverlaySettingChanged(show) {
+    this.overlay.applySetting(show);
+  }
+
   _updateOverlay() {
-    const list = this.getOverlaySessions();
-    if (!list.length) {
-      if (this.overlay && !this.overlay.isDestroyed()) {
-        // mac：setVisibleOnAllWorkspaces(visibleOnFullScreen) 会把进程切成 UIElement（隐藏 Dock 和菜单栏），
-        // 销毁前设回去，Electron 会恢复 Dock 图标和应用菜单
-        if (process.platform === 'darwin') {
-          try { this.overlay.setVisibleOnAllWorkspaces(false); } catch (_) { /* ignore */ }
-          try { if (app.dock && !app.dock.isVisible()) Promise.resolve(app.dock.show()).catch(() => {}); } catch (_) { /* ignore */ }
-        }
-        this.overlay.destroy();
-      }
-      this._ovStop();
-      this.overlay = null;
-      return;
-    }
-    if (this.overlay && !this.overlay.isDestroyed()) {
-      this.overlay.webContents.send('overlay:sessions', list);
-      // 会话数量变了：小标签宽度、完整条宽度都可能要变（等渲染进程重绘后再量）
-      if (this._ov && this._ov.count !== list.length) {
-        this._ov.count = list.length;
-        setTimeout(() => this._ovApply(this._ov && this._ov.expanded), 60);
-      }
-      return;
-    }
-    const wa = screen.getPrimaryDisplay().workArea;
-    const ov = {
-      expanded: true,
-      fullW: OVERLAY_W,
-      count: list.length,
-      anchor: { cx: wa.x + wa.width / 2, y: wa.y + OVERLAY_TOP_GAP, side: 'center' },
-      leaveAt: Date.now() + OVERLAY_INTRO_MS - OVERLAY_LEAVE_MS,
-      busy: false,
-      lastSet: null,
-      poll: null,
-      moveTimer: null,
-    };
-    const first = this._ovBounds(ov, true);
-    const win = new BrowserWindow({
-      ...first,
-      frame: false,
-      transparent: true,
-      resizable: false,
-      minimizable: false,
-      maximizable: false,
-      fullscreenable: false,
-      skipTaskbar: true,
-      hasShadow: false,
-      alwaysOnTop: true,
-      show: false,
-      title: 'PP远程',
-      webPreferences: baseWebPreferences('overlay-preload.js'),
-    });
-    this._ovStop();
-    this.overlay = win;
-    this._ov = ov;
-    ov.lastSet = first;
-    const wcId = win.webContents.id;
-    this.wcRoles.set(wcId, { role: 'overlay', sess: null });
-    win.setAlwaysOnTop(true, 'screen-saver');
-    try {
-      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-    } catch (_) { /* ignore */ }
-    win.once('ready-to-show', () => {
-      if (!win.isDestroyed()) win.showInactive();
-    });
-    win.webContents.on('did-finish-load', () => {
-      if (win.isDestroyed()) return;
-      win.webContents.send('overlay:sessions', this.getOverlaySessions());
-      // 按实际内容量一次完整条宽度
-      setTimeout(() => { if (this.overlay === win && this._ov === ov && ov.expanded) this._ovApply(true); }, 60);
-    });
-    win.on('move', () => {
-      if (this._ov !== ov) return;
-      clearTimeout(ov.moveTimer);
-      ov.moveTimer = setTimeout(() => this._ovOnMoved(win, ov), OVERLAY_MOVE_SETTLE_MS);
-    });
-    win.on('closed', () => {
-      this.wcRoles.delete(wcId);
-      if (this.overlay === win) {
-        this.overlay = null;
-        this._ovStop();
-      }
-    });
-    ov.poll = setInterval(() => this._ovTick(win, ov), OVERLAY_POLL_MS);
-    win.loadFile(path.join(RENDERER_DIR, 'overlay', 'overlay.html'));
-  }
-
-  _ovStop() {
-    const ov = this._ov;
-    if (!ov) return;
-    clearInterval(ov.poll);
-    clearTimeout(ov.moveTimer);
-    this._ov = null;
-  }
-
-  /** 按锚点算悬浮条窗口位置：贴左/右边时靠边，否则以锚点为中心；保证在所在屏幕工作区内 */
-  _ovBounds(ov, expanded) {
-    const a = ov.anchor;
-    let wa;
-    try {
-      wa = screen.getDisplayNearestPoint({ x: Math.round(a.cx), y: Math.round(a.y) }).workArea;
-    } catch (_) {
-      wa = screen.getPrimaryDisplay().workArea;
-    }
-    const miniW = ov.count > 1 ? OVERLAY_MINI_W_MULTI : OVERLAY_MINI_W;
-    const width = expanded ? Math.max(OVERLAY_MIN_W, Math.min(ov.fullW, OVERLAY_MAX_W, wa.width)) : miniW;
-    const height = expanded ? OVERLAY_H : OVERLAY_MINI_H;
-    let x;
-    if (a.side === 'left') x = wa.x;
-    else if (a.side === 'right') x = wa.x + wa.width - width;
-    else x = Math.round(a.cx - width / 2);
-    x = Math.max(wa.x, Math.min(x, wa.x + wa.width - width));
-    const y = Math.max(wa.y, Math.min(Math.round(a.y), wa.y + wa.height - height));
-    return { x, y, width, height };
-  }
-
-  /** 切换/刷新悬浮条形态：展开前先量完整条的宽度，再 setBounds */
-  async _ovApply(expanded) {
-    const win = this.overlay;
-    const ov = this._ov;
-    if (!win || win.isDestroyed() || !ov) return;
-    ov.busy = true;
-    try {
-      if (expanded) {
-        const w = await Promise.race([
-          win.webContents.executeJavaScript('window.__ppOverlayMeasure ? window.__ppOverlayMeasure() : 0', false),
-          new Promise((r) => setTimeout(() => r(0), 500)),
-        ]).catch(() => 0);
-        if (Number(w) > 0) ov.fullW = Math.ceil(Number(w)) + OVERLAY_TOP_GAP * 2 + 2;
-      }
-      if (win.isDestroyed() || this._ov !== ov) return;
-      ov.expanded = !!expanded;
-      const b = this._ovBounds(ov, ov.expanded);
-      ov.lastSet = b;
-      win.setBounds(b);
-      // 个别平台上不可调整大小的窗口 setBounds 改不了尺寸：临时放开再改一次
-      const got = win.getBounds();
-      if (got.width !== b.width || got.height !== b.height) {
-        try {
-          win.setResizable(true);
-          win.setBounds(b);
-        } finally {
-          win.setResizable(false);
-        }
-      }
-    } catch (e) {
-      this.log('悬浮条调整大小失败', e && e.message);
-    } finally {
-      ov.busy = false;
-    }
-  }
-
-  /** 每 120ms：鼠标在悬浮条上 → 展开；展开后鼠标离开 2 秒 → 缩回小标签 */
-  _ovTick(win, ov) {
-    if (this._ov !== ov || win.isDestroyed()) return;
-    if (ov.busy) return;
-    let p;
-    try {
-      p = screen.getCursorScreenPoint();
-    } catch (_) {
-      return;
-    }
-    const b = win.getBounds();
-    const inside = p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height;
-    if (inside) {
-      ov.leaveAt = 0;
-      if (!ov.expanded) this._ovApply(true);
-      return;
-    }
-    if (!ov.expanded) return;
-    const now = Date.now();
-    if (!ov.leaveAt) ov.leaveAt = now;
-    else if (now - ov.leaveAt >= OVERLAY_LEAVE_MS) {
-      ov.leaveAt = 0;
-      this._ovApply(false);
-    }
-  }
-
-  /** 用户拖动悬浮条停下后：记下新位置；离左/右边缘很近就贴边 */
-  _ovOnMoved(win, ov) {
-    if (this._ov !== ov || win.isDestroyed()) return;
-    const b = win.getBounds();
-    const last = ov.lastSet;
-    if (last && b.x === last.x && b.y === last.y) return; // 我们自己 setBounds 引起的
-    let wa;
-    try {
-      wa = screen.getDisplayMatching(b).workArea;
-    } catch (_) {
-      return;
-    }
-    let side = 'center';
-    if (b.x - wa.x <= OVERLAY_SNAP_PX) side = 'left';
-    else if (wa.x + wa.width - (b.x + b.width) <= OVERLAY_SNAP_PX) side = 'right';
-    ov.anchor = { cx: b.x + b.width / 2, y: b.y, side };
-    const nb = this._ovBounds(ov, ov.expanded);
-    ov.lastSet = nb;
-    if (nb.x !== b.x || nb.y !== b.y || nb.width !== b.width || nb.height !== b.height) win.setBounds(nb);
+    this.overlay.update(this.getOverlaySessions());
   }
 
   // =================== 路由 ===================

@@ -1,9 +1,12 @@
 'use strict';
 // 托盘 / 菜单栏图标。
 // 图标优先用 build/ 下的 png（mac: trayTemplate.png，其它: tray.png），不存在时用代码生成的位图。
+// 被远程控制时换成带圆点的「远控中」图标（mac 菜单栏另显示「远控中」字样），菜单里能显示提示条、断开所有远控（见 tray-state.js）。
 const fs = require('fs');
 const path = require('path');
-const { Tray, Menu, nativeImage, clipboard } = require('electron');
+const { Tray, Menu, nativeImage, clipboard, Notification } = require('electron');
+const { trayInfo, drawBadge, hiddenNotice } = require('./tray-state');
+const devflags = require('./devflags');
 
 const BUILD_DIR = path.join(__dirname, '..', '..', 'build');
 const IS_MAC = process.platform === 'darwin';
@@ -59,25 +62,59 @@ function createIcon() {
   return img;
 }
 
+/** 「远控中」图标：在普通图标每个分辨率的位图右下角加圆点 */
+function createRemoteIcon(base) {
+  const src = base || createIcon();
+  const size = src.getSize();
+  let out = null;
+  for (const scaleFactor of [1, 2]) {
+    const buf = Buffer.from(src.toBitmap({ scaleFactor }));
+    const w = Math.round(size.width * scaleFactor);
+    const h = Math.round(size.height * scaleFactor);
+    if (!w || !h || buf.length !== w * h * 4) continue;
+    drawBadge(buf, w, h, { template: IS_MAC });
+    if (!out) out = nativeImage.createFromBitmap(buf, { width: w, height: h, scaleFactor });
+    else out.addRepresentation({ scaleFactor, width: w, height: h, buffer: buf });
+  }
+  if (!out) return src;
+  if (IS_MAC) out.setTemplateImage(true);
+  return out;
+}
+
 function formatId(id) {
   return id ? String(id).replace(/^(\d{3})(\d{3})(\d{3})$/, '$1 $2 $3') : '';
 }
 
+// 测试用（e2e 经 process.mainModule.require 读取 / 点击菜单），渲染进程碰不到
+let debugLast = null;
+const debugNotices = []; // 发过的「提示条已隐藏」通知（标题 + 内容）
+
 /**
  * @param {object} opts
- *  showMain(), setAllowRemote(bool), quit()
+ *  showMain(), setAllowRemote(bool), quit(), showOverlay(), disconnectAllHosts()
  * @returns {{update(state): void, destroy(): void}}
  */
 function createTray(opts) {
-  const tray = new Tray(createIcon());
+  const icon = createIcon();
+  let remoteIcon = null;
+  const tray = new Tray(icon);
   tray.setToolTip('PP远程');
   let last = null;
+  let lastRemote = false;
 
   function update(state) {
     if (tray.isDestroyed()) return;
     last = state;
+    const info = trayInfo(state);
     const idText = state.deviceId ? `本机 ID：${formatId(state.deviceId)}（点击复制）` : '本机 ID：连接服务器中…';
-    const menu = Menu.buildFromTemplate([
+    const remoteItems = info.remote ? [
+      ...info.hostLines.map((label) => ({ label, enabled: false })),
+      { label: '显示提示条', click: () => opts.showOverlay && opts.showOverlay() },
+      { label: '断开所有远控', click: () => opts.disconnectAllHosts && opts.disconnectAllHosts() },
+      { type: 'separator' },
+    ] : [];
+    const template = [
+      ...remoteItems,
       { label: '显示主窗口', click: () => opts.showMain() },
       { type: 'separator' },
       {
@@ -99,22 +136,80 @@ function createTray(opts) {
       ] : []),
       { type: 'separator' },
       { label: '退出PP远程', click: () => opts.quit() },
-    ]);
+    ];
+    const menu = Menu.buildFromTemplate(template);
     tray.setContextMenu(menu);
-    const n = state.activeSessions ? state.activeSessions.length : 0;
-    tray.setToolTip(`PP远程${state.online ? '' : '（离线）'}${n ? ` · ${n} 个会话进行中` : ''}`);
+    tray.setToolTip(info.tooltip);
+    if (info.remote !== lastRemote) {
+      lastRemote = info.remote;
+      try {
+        if (info.remote && !remoteIcon) remoteIcon = createRemoteIcon(icon);
+        tray.setImage(info.remote ? remoteIcon : icon);
+      } catch (_) { /* 换图标失败时仍有提示文字和菜单 */ }
+      if (IS_MAC) tray.setTitle(info.title);
+    }
+    debugLast = { remote: info.remote, tooltip: info.tooltip, title: IS_MAC ? tray.getTitle() : info.title, menu, template };
   }
 
   if (!IS_MAC) {
     tray.on('click', () => opts.showMain());
   }
 
+  /**
+   * 悬浮条刚被隐藏：发一条系统通知，告诉本机用户 PP远程 仍在被远程控制、去哪里找图标。
+   * Windows 新装程序的托盘图标默认收在任务栏「^」里看不见；mac 菜单栏项目多时可能被刘海挡住。
+   */
+  function notifyOverlayHidden(why) {
+    if (tray.isDestroyed()) return;
+    const n = hiddenNotice(last || {}, { platform: process.platform, why });
+    if (!n) return;
+    debugNotices.push(n);
+    if (debugNotices.length > 20) debugNotices.shift();
+    if (devflags.NO_NOTIFY) return; // e2e：不在用户屏幕上弹真的通知
+    try {
+      if (process.platform === 'win32') {
+        // 托盘气泡（Windows 10/11 显示为系统通知，从托盘图标所在处弹出）
+        tray.displayBalloon({ iconType: 'warning', title: n.title, content: n.body, noSound: false, respectQuietTime: false });
+      } else if (Notification.isSupported()) {
+        const note = new Notification({ title: n.title, body: n.body });
+        note.on('click', () => opts.showOverlay && opts.showOverlay());
+        note.show();
+      }
+    } catch (_) { /* 通知发不出时仍有图标和菜单 */ }
+  }
+
+  if (process.platform === 'win32') {
+    tray.on('balloon-click', () => opts.showOverlay && opts.showOverlay());
+  }
+
   return {
     update,
+    notifyOverlayHidden,
+    alive: () => !tray.isDestroyed(),
     destroy: () => {
       try { tray.destroy(); } catch (_) { /* ignore */ }
     },
   };
 }
 
-module.exports = { createTray, drawIcon, createIcon };
+/** 测试用：当前托盘状态（菜单项文字、是否远控中） */
+function debugSnapshot() {
+  if (!debugLast) return null;
+  return {
+    remote: debugLast.remote,
+    tooltip: debugLast.tooltip,
+    title: debugLast.title,
+    notices: debugNotices.slice(),
+    items: debugLast.template.filter((t) => t.label).map((t) => ({ label: t.label, enabled: t.enabled !== false })),
+  };
+}
+
+/** 测试用：点托盘菜单里以 prefix 开头的那一项 */
+function debugClick(prefix) {
+  const item = debugLast && debugLast.template.find((t) => t.label && t.label.startsWith(prefix) && typeof t.click === 'function');
+  if (!item) return false;
+  item.click();
+  return true;
+}
+
+module.exports = { createTray, drawIcon, createIcon, createRemoteIcon, debugSnapshot, debugClick };
