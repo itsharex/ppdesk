@@ -102,7 +102,8 @@ async function runAnswer(evilName, placeName, doConnect) {
     const evilFp = fpOf(mitm.localDescription.sdp);
     const sdp = forge(mitm.localDescription.sdp, fpOf(legitSdp), evilName, placeName);
     return await evaluate('answer', evilName, placeName, sdp, legitSdp, evilFp, fpOf(legitSdp), async () => {
-      await host.setRemoteDescription({ type: 'answer', sdp });
+      // 与 host.js 一致：被控端把发送端带宽估计参数写进 answer 的视频 fmtp 后再设（不能让这一步改变指纹解析结果）
+      await host.setRemoteDescription({ type: 'answer', sdp: R.withSendBitrate(sdp, R.SEND_BWE.START_KBPS, R.SEND_BWE.MIN_KBPS) });
       return host;
     }, doConnect ? () => connect(host, mitm) : null);
   } finally {
@@ -192,7 +193,7 @@ async function runNormal() {
     await viewer.setRemoteDescription({ type: 'offer', sdp: offer });
     await viewer.setLocalDescription(await viewer.createAnswer());
     const answer = viewer.localDescription.sdp;
-    await host.setRemoteDescription({ type: 'answer', sdp: answer });
+    await host.setRemoteDescription({ type: 'answer', sdp: R.withSendBitrate(answer, R.SEND_BWE.START_KBPS, R.SEND_BWE.MIN_KBPS) });
     const ga = auth.inspectSdp(answer);
     const go = auth.inspectSdp(offer);
     const r = await connect(host, viewer);

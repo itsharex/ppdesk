@@ -89,6 +89,73 @@
     return head.concat(codecs.filter(function (c) { return prefer.indexOf(mimeOf(c)) < 0; }));
   }
 
+  // ---------------------------------------------------------------- 发送端带宽估计的起点 / 下限
+  //
+  // 0.1.10 交替 A/B（docs/field-notes.md「0.1.9 比 0.1.8 慢？」）：
+  // 1) WebRTC 发送端带宽估计默认从 300 Kbps 起步，pacer 按 2.5 倍发，1080p 首个关键帧（VP8 约 39KB、AV1 约 55KB）
+  //    要排队 300ms 左右才发完，AV1 关键帧更大、出画面更慢；
+  // 2) 弱网（丢包 5–10%）时带宽估计被限制在「实际发出码率」附近：AV1 静止画面每帧只有 0.1KB（每秒约 20 Kbps），
+  //    估计跟着掉到 40–150 Kbps；一开始拖窗口，编码器只能在这么低的码率下成串丢帧（VP8 静止时每秒 150 Kbps，估计还在 500K 左右）。
+  // 被控端在 setRemoteDescription 前把起点 / 下限写进 answer 里视频编码器的 fmtp（x-google-start-bitrate / x-google-min-bitrate，
+  // Chromium 发送端按它设带宽估计的起点和下限；对方不会看到，指纹不受影响）。
+  var SEND_BWE = { START_KBPS: 1500, MIN_KBPS: 400 };
+  var BWE_CODECS = /^(VP8|VP9|AV1|H264|H265)$/i;
+  /**
+   * 首帧前编码器码率上限：带宽估计起点提高后编码器按 1.2 Mbps 左右编首个关键帧，VP8 1080p 关键帧从约 36KB 变成约 70KB，
+   * 省下的发送时间又被吃掉；首帧前把上限压到这里（关键帧和 0.1.8 一样小），pacer 仍按带宽估计的速度发。
+   */
+  var FIRST_FRAME_BPS = 300000;
+  /** offer 里的编码器顺序：VP8 在前（首帧用 VP8，见 CODEC_WARM），AV1 也协商上，之后 setParameters 切换 */
+  var START_CODEC_ORDER = ['video/vp8', 'video/av1'];
+
+  /**
+   * 纯函数：给 SDP 里每个视频 m 段的 VP8 / VP9 / AV1 / H264 / H265 的 fmtp 加上 x-google-start-bitrate / x-google-min-bitrate（kbps），
+   * 已有的同名参数先去掉；没有 fmtp 行的在 rtpmap 后面补一行。只动这两个参数，其余行原样保留（含换行符风格）。
+   */
+  function withSendBitrate(sdp, startKbps, minKbps) {
+    if (typeof sdp !== 'string' || !sdp) return sdp;
+    var extra = [];
+    if (startKbps > 0) extra.push('x-google-start-bitrate=' + Math.round(startKbps));
+    if (minKbps > 0) extra.push('x-google-min-bitrate=' + Math.round(minKbps));
+    if (!extra.length) return sdp;
+    // 按行拆开、换行符原样保留（parts 偶数位是行，奇数位是它后面的换行符）
+    var parts = sdp.split(/(\r\n|\n)/);
+    var nl = sdp.indexOf('\r\n') >= 0 ? '\r\n' : '\n';
+    // 先找出视频 m 段里要改的 payload type（值：是否已有 fmtp 行）
+    var pts = {};
+    var video = false;
+    var i;
+    for (i = 0; i < parts.length; i += 2) {
+      if (/^m=/.test(parts[i])) video = /^m=video /.test(parts[i]);
+      var m = video && /^a=rtpmap:(\d+) ([^/\s]+)\//.exec(parts[i]);
+      if (m && BWE_CODECS.test(m[2])) pts[m[1]] = false;
+    }
+    video = false;
+    for (i = 0; i < parts.length; i += 2) {
+      if (/^m=/.test(parts[i])) video = /^m=video /.test(parts[i]);
+      var f = video && /^a=fmtp:(\d+)(?: (.*))?$/.exec(parts[i]);
+      if (f && pts[f[1]] === false) {
+        pts[f[1]] = true;
+        var params = (f[2] || '').split(';').filter(function (p) { return p && !/^\s*x-google-(start|min)-bitrate=/i.test(p); });
+        parts[i] = 'a=fmtp:' + f[1] + ' ' + params.concat(extra).join(';');
+      }
+    }
+    // 没有 fmtp 的（Chromium 的 VP8 一般没有）：rtpmap 行后面补一行
+    var out = '';
+    video = false;
+    for (i = 0; i < parts.length; i += 2) {
+      var sep = i + 1 < parts.length ? parts[i + 1] : '';
+      out += parts[i] + sep;
+      if (/^m=/.test(parts[i])) video = /^m=video /.test(parts[i]);
+      var r = video && /^a=rtpmap:(\d+) /.exec(parts[i]);
+      if (r && pts[r[1]] === false) {
+        pts[r[1]] = true;
+        out += 'a=fmtp:' + r[1] + ' ' + extra.join(';') + (sep || nl);
+      }
+    }
+    return out;
+  }
+
   /** 'video/AV1' → 'AV1' */
   function codecName(mime) {
     var m = /^video\/(.+)$/i.exec(String(mime || ''));
@@ -329,6 +396,29 @@
     var quiet = !!sample && !sample.bweDrop && isQuiet(sample) ? (s.quiet || 0) + 1 : 0;
     var next = { since: s.since, wait: s.wait, quiet: quiet };
     return { state: next, retry: now - s.since >= s.wait && quiet >= CODEC_FALLBACK.RETRY_QUIET };
+  }
+
+  // 起步先用 VP8 出首帧，再换 AV1（0.1.10 交替 A/B）：gwin 上 libaom 编 1080p 首个关键帧要约 150ms（VP8 约 40ms），
+  // 关键帧还大约 40%，出画面比 0.1.8 慢约 200ms。均衡 / 高清档连上时先用 VP8，首帧出来后画面平静 QUIET 秒
+  // （切换要出一个关键帧，平静时关键帧小、用户也不在操作）就换 AV1；一开始就在滚动（VP8 码率不够、丢帧）STARVE 秒立即换；
+  // 最多等 MAX 毫秒。
+  var CODEC_WARM = { QUIET: 2, STARVE: 2, MAX: 10000 };
+
+  function createCodecWarm(now) {
+    return { since: now, quiet: 0, starve: 0 };
+  }
+
+  /** 纯函数：起步 VP8 阶段每秒一次，决定要不要换 AV1。返回 {state, done, why: 'quiet'|'starve'|'timeout'} */
+  function codecWarmStep(state, sample, now) {
+    var s = state || createCodecWarm(now);
+    var ok = !!sample && !sample.bweDrop;
+    var next = {
+      since: s.since,
+      quiet: ok && isQuiet(sample) ? (s.quiet || 0) + 1 : 0,
+      starve: ok && isFinite(sample.cap) && isFinite(sample.enc) && isStarving(sample) ? (s.starve || 0) + 1 : 0
+    };
+    var why = next.quiet >= CODEC_WARM.QUIET ? 'quiet' : next.starve >= CODEC_WARM.STARVE ? 'starve' : now - s.since >= CODEC_WARM.MAX ? 'timeout' : '';
+    return { state: next, done: !!why, why: why };
   }
 
   /** 源尺寸 w×h 在画质档 level、清晰度 clarity 下的 scaleResolutionDownBy（≥1） */
@@ -1360,6 +1450,9 @@
     autoResFallbackLevel: autoResFallbackLevel,
     autoResAt: autoResAt,
     codecRetryWait: codecRetryWait,
+    CODEC_WARM: CODEC_WARM,
+    createCodecWarm: createCodecWarm,
+    codecWarmStep: codecWarmStep,
     isQuiet: isQuiet,
     BWE_DROP: BWE_DROP,
     bweDropped: bweDropped,
@@ -1382,6 +1475,10 @@
     sendJson: sendJson,
     parseJson: parseJson,
     toDescription: toDescription,
+    SEND_BWE: SEND_BWE,
+    FIRST_FRAME_BPS: FIRST_FRAME_BPS,
+    START_CODEC_ORDER: START_CODEC_ORDER,
+    withSendBitrate: withSendBitrate,
     sdpFingerprintList: sdpFingerprintList,
     remoteFingerprintsOk: remoteFingerprintsOk,
     remoteCertsFromStats: remoteCertsFromStats,

@@ -339,3 +339,81 @@ test('被控端统计：每帧 QP / 大小 / 编码耗时、编码器名称；vi
   // 没有上一份：全为空
   assert.equal(R.videoRates(null, b).cap, null);
 });
+
+test('发送端带宽估计起点 / 下限：写进 answer 里视频编码器的 fmtp，其余行（含指纹、换行符）原样', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const FIX = path.join(__dirname, '..', 'fixtures', 'sdp');
+  const ext = 'x-google-start-bitrate=2000;x-google-min-bitrate=400';
+  for (const f of ['chromium-answer.sdp', 'chromium-answer-candidates.sdp', 'rust-viewer-webkit-answer.sdp']) {
+    const sdp = fs.readFileSync(path.join(FIX, f), 'utf8');
+    const out = R.withSendBitrate(sdp, 2000, 400);
+    assert.deepEqual(R.sdpFingerprintList(out), R.sdpFingerprintList(sdp), f + ' 指纹不变');
+    // 删掉新增 / 追加的部分应和原文一样（只加了这两个参数）
+    const back = out.split(/(\r\n|\n)/).reduce((acc, x, i, arr) => {
+      if (i % 2) return acc;
+      if (new RegExp('^a=fmtp:\\d+ ' + ext + '$').test(x)) return acc; // 补的行（连同后面的换行）
+      return acc + x.replace(';' + ext, '') + (arr[i + 1] || '');
+    }, '');
+    assert.equal(back, sdp, f + ' 其余原样');
+    assert.equal(R.withSendBitrate(out, 2000, 400), out, f + ' 重复处理结果不变');
+    // 视频 m 段里每个 VP8 / AV1 / H264 都带上
+    const lines = out.split(/\r?\n/);
+    const pts = lines.map((l) => /^a=rtpmap:(\d+) (VP8|AV1|H264)\//.exec(l)).filter(Boolean).map((m) => m[1]);
+    assert.ok(pts.length >= 2, f);
+    for (const pt of pts) {
+      const fm = lines.filter((l) => l.startsWith('a=fmtp:' + pt + ' '));
+      assert.equal(fm.length, 1, f + ' pt ' + pt + ' 只有一行 fmtp');
+      assert.ok(fm[0].endsWith(ext), fm[0]);
+    }
+    // rtx / red / 音频不动
+    assert.ok(!lines.some((l) => /x-google/.test(l) && /apt=/.test(l)), f + ' rtx 不加');
+    assert.ok(!lines.some((l) => /x-google/.test(l) && /opus|minptime/i.test(l)), f + ' 音频不加');
+  }
+});
+
+test('发送端带宽估计：已有的同名参数替换掉；只给其中一个；非字符串 / 空串原样返回', () => {
+  const sdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96 45\r\na=rtpmap:96 VP8/90000\r\na=fmtp:96 x-google-min-bitrate=30;x-google-start-bitrate=100\r\n' +
+    'a=rtpmap:45 AV1/90000\r\na=fmtp:45\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=rtpmap:96 VP8/90000\r\n';
+  const out = R.withSendBitrate(sdp, 1500, 0);
+  assert.match(out, /a=fmtp:96 x-google-start-bitrate=1500\r\n/);
+  assert.match(out, /a=fmtp:45 x-google-start-bitrate=1500\r\n/, '没有参数的 fmtp 行');
+  assert.ok(!/min-bitrate/.test(out), '旧值去掉、没给的不加');
+  assert.ok(out.endsWith('m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=rtpmap:96 VP8/90000\r\n'), '非视频段不动');
+  assert.equal(R.withSendBitrate(sdp, 0, 0), sdp);
+  assert.equal(R.withSendBitrate('', 2000, 400), '');
+  assert.equal(R.withSendBitrate(null, 2000, 400), null);
+  assert.ok(R.SEND_BWE.START_KBPS > 300 && R.SEND_BWE.MIN_KBPS >= 300, '起点高于 WebRTC 默认 300K，下限不低于 ABR 下限');
+});
+
+test('起步先用 VP8：首帧后画面平静 2 秒换 AV1；一开始就在滚动（VP8 码率不够）2 秒立即换；最多等 10 秒；带宽暴跌期间不计', () => {
+  const t0 = 1000;
+  const quiet = { cap: 33, enc: 33, qp: 15, codec: 'video/VP8', kbPerFrame: 0.6, pixels: 1920 * 1080, maxFps: 60 };
+  const starving = { cap: 36, enc: 3, qp: 106, codec: 'video/VP8', kbPerFrame: 40, pixels: 1920 * 1080, maxFps: 60 };
+  const moving = { cap: 36, enc: 30, qp: 60, codec: 'video/VP8', kbPerFrame: 8, pixels: 1920 * 1080, maxFps: 60 };
+  let s = R.createCodecWarm(t0);
+  let r = R.codecWarmStep(s, quiet, t0 + 2000);
+  assert.equal(r.done, false);
+  r = R.codecWarmStep(r.state, quiet, t0 + 3000);
+  assert.deepEqual([r.done, r.why], [true, 'quiet']);
+  // 平静被打断要重新计
+  r = R.codecWarmStep(R.createCodecWarm(t0), quiet, t0 + 2000);
+  r = R.codecWarmStep(r.state, moving, t0 + 3000);
+  r = R.codecWarmStep(r.state, quiet, t0 + 4000);
+  assert.equal(r.done, false);
+  // 滚动：VP8 QP 到顶、丢帧
+  r = R.codecWarmStep(R.createCodecWarm(t0), starving, t0 + 2000);
+  assert.equal(r.done, false);
+  r = R.codecWarmStep(r.state, starving, t0 + 3000);
+  assert.deepEqual([r.done, r.why], [true, 'starve']);
+  // 带宽估计暴跌期间不计
+  r = R.codecWarmStep(R.createCodecWarm(t0), { ...starving, bweDrop: true }, t0 + 2000);
+  r = R.codecWarmStep(r.state, { ...starving, bweDrop: true }, t0 + 3000);
+  assert.equal(r.done, false);
+  // 一直在动但不缺码率：最多 10 秒
+  r = R.codecWarmStep(R.createCodecWarm(t0), moving, t0 + 9000);
+  assert.equal(r.done, false);
+  r = R.codecWarmStep(r.state, moving, t0 + R.CODEC_WARM.MAX);
+  assert.deepEqual([r.done, r.why], [true, 'timeout']);
+  assert.equal(R.codecWarmStep(null, null, t0).done, false, '没有采样');
+});

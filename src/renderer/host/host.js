@@ -52,6 +52,8 @@
     autoResSent: 0,          // 上次告诉控制端的级别
     codecFb: null,           // AV1 编码太慢的计数（codecFallbackStep）
     codecRetry: null,        // AV1 太慢已退回 VP8：什么时候再试 AV1（codecRetryStep）；null = 没退回
+    firstCap: true,          // 首帧前压低编码器码率上限（R.FIRST_FRAME_BPS），第一次 perfTick 恢复
+    codecWarm: null,         // 起步先用 VP8 出首帧、之后换 AV1（codecWarmStep）；null = 不在起步阶段
     codecNoSwitch: false,    // 对方没协商 VP8 / AV1、切换失败：本会话不再切换编码器
     av1Since: 0,             // 本次开始用 AV1 的时间（算退回间隔）
     lastRetryWait: 0,        // 上次退回 VP8 后等了多久再试 AV1（再退回时翻倍）
@@ -299,7 +301,8 @@
     var size = trackSize(track, state.current);
     var w = size.w;
     var enc = params.encodings[0];
-    enc.maxBitrate = state.abr.bitrate;
+    // 首帧前把编码器码率上限压到 FIRST_FRAME_BPS（关键帧小），发送仍按带宽估计起点（SEND_BWE）的速度发，首帧更快到；第一次 perfTick 时恢复
+    enc.maxBitrate = state.firstCap ? Math.min(state.abr.bitrate, R.FIRST_FRAME_BPS) : state.abr.bitrate;
     enc.maxFramerate = q.maxFramerate;
     // 编码尺寸：清晰度「自动」跟随画质档的宽度上限，选了原画 / 1080p / 720p 就按它（rtc-common encodeScale）；
     // 编码跟不上时再乘上自动降级的倍数（最后手段，见 perfTick）
@@ -411,6 +414,18 @@
   }
 
   /**
+   * 均衡 / 高清档起步先用 VP8 出首帧（libaom 1080p 关键帧编码约 150ms、VP8 约 40ms）：offer 里 VP8 排在 AV1 前面（R.START_CODEC_ORDER），
+   * 协商出的默认编码器就是 VP8；perfTick 里 codecWarmStep 决定何时用 setParameters 换 AV1。
+   * 不在连上前用 encodings[0].codec 指定 VP8：gwin 实测这样首帧反而晚 300–400ms（控制端选画质时 setParameters 带着 codec，编码器被重建）。
+   */
+  function armCodecWarm() {
+    state.codecWarm = null;
+    if (R.tierCodec(state.quality) === R.VIDEO_CODEC_FALLBACK) return;
+    if (!negotiatedCodec(R.VIDEO_CODEC_FALLBACK) || !negotiatedCodec('video/av1')) return;
+    state.codecWarm = R.createCodecWarm(Date.now());
+  }
+
+  /**
    * 不重新协商，用 setParameters 换编码器（对方必须已在 answer 里协商过它），和画质参数（含自动降分辨率级别）一次设下去，
    * 只出一个关键帧。对方没协商 / 设置失败：本会话不再切换编码器。
    */
@@ -443,6 +458,12 @@
     if (!pc || !state.sender || state.perfBusy || pc.connectionState !== 'connected') return;
     state.perfBusy = true;
     try {
+      if (state.firstCap) {
+        // 连上约 1 秒后（首帧早已编出）恢复画质档的码率上限
+        state.firstCap = false;
+        await applyQuality(state.quality, '首帧已出，恢复码率上限');
+        return;
+      }
       var cur = R.pickVideoStats(await pc.getStats(), 'outbound');
       var prev = state.perfPrev;
       state.perfPrev = cur;
@@ -466,6 +487,16 @@
         var tier = R.tierCodec(state.quality);
         var cur0 = String(r.codec).toLowerCase();
         var retried = false;
+        var warmed = '';
+        if (state.codecWarm && tier !== av1) state.codecWarm = null; // 流畅档本来就用 VP8
+        if (state.codecWarm) {
+          var wm = R.codecWarmStep(state.codecWarm, sample, Date.now());
+          state.codecWarm = wm.state;
+          if (wm.done) {
+            warmed = { quiet: '首帧已出、画面平静', starve: '一开始就在大幅变化、VP8 码率不够', timeout: '首帧已出' }[wm.why];
+            state.codecWarm = null;
+          }
+        }
         if (state.codecRetry && tier === av1) {
           var rt = R.codecRetryStep(state.codecRetry, sample, Date.now());
           state.codecRetry = rt.state;
@@ -476,9 +507,9 @@
           }
         }
         // 该用的编码器：流畅档 VP8；均衡 / 高清 AV1，AV1 太慢退回后等再试之前用 VP8
-        var want = tier === av1 && !state.codecRetry ? av1 : String(R.VIDEO_CODEC_FALLBACK).toLowerCase();
+        var want = tier === av1 && !state.codecRetry && !state.codecWarm ? av1 : String(R.VIDEO_CODEC_FALLBACK).toLowerCase();
         if (cur0 !== want) {
-          await useCodec(want, retried ? '再试 AV1' : '画质 ' + state.quality);
+          await useCodec(want, retried ? '再试 AV1' : warmed ? warmed + '，换 AV1' : '画质 ' + state.quality);
           return;
         }
         if (cur0 === av1) {
@@ -516,7 +547,7 @@
     if (!sender) return;
     var params = sender.getParameters();
     if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-    params.encodings[0].maxBitrate = bps;
+    params.encodings[0].maxBitrate = state.firstCap ? Math.min(bps, R.FIRST_FRAME_BPS) : bps;
     try {
       await sender.setParameters(params);
     } catch (e) {
@@ -1229,7 +1260,9 @@
       switch (data.kind) {
         case 'answer':
           if (!state.pc || state.pc.signalingState !== 'have-local-offer') return;
-          await state.pc.setRemoteDescription(R.toDescription('answer', data.sdp));
+          // 发送端带宽估计的起点 / 下限写进 answer 的视频 fmtp（rtc-common SEND_BWE）；只改这两个参数，指纹核对照旧用原样的 fmac 结果
+          await state.pc.setRemoteDescription(R.toDescription('answer',
+            typeof data.sdp === 'string' ? R.withSendBitrate(data.sdp, R.SEND_BWE.START_KBPS, R.SEND_BWE.MIN_KBPS) : data.sdp));
           // Chromium 实际解析出的指纹必须都在主进程按 fmac 认证过的集合里
           if (!R.remoteFingerprintsOk(state.pc, data.fps)) {
             log('answer 解析出的 DTLS 指纹未经认证，可能遭到中间人攻击');
@@ -1238,6 +1271,7 @@
           }
           await state.iceQueue.flush();
           log('已设置 answer', since());
+          armCodecWarm();
           break;
         case 'ice':
           if (state.iceQueue && data.candidate) await state.iceQueue.add(data.candidate);
@@ -1330,7 +1364,7 @@
     pc.oniceconnectionstatechange = function () { log('iceConnectionState', pc.iceConnectionState, since()); };
 
     state.sender = pc.addTrack(state.track, stream);
-    preferCodecs(pc, state.sender, R.codecOrderFor(state.quality));
+    preferCodecs(pc, state.sender, R.START_CODEC_ORDER);
     setupGate();
     setupChannels(pc);
 
