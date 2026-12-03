@@ -8,6 +8,57 @@
 - **服务器不知道验证码**：验证用 SPAKE2 口令认证完成，信令服务器和网络上的监听者拿到全部消息也无法离线穷举验证码；协商出的会话密钥再绑定双方 WebRTC 的 DTLS 指纹，即使信令服务器被控制，也无法在验证通过后替换连接劫持会话
 - 纯 JavaScript：Electron 45 + `@nut-tree-fork/nut-js`（注入键鼠），信令服务器用 Node + `ws`
 
+## 截图
+
+以下为 macOS 上的 v0.1.9。
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/main.png" alt="主界面" width="100%"></td>
+<td width="50%"><img src="docs/screenshots/auth.png" alt="输入验证码" width="100%"></td>
+</tr>
+<tr>
+<td><b>主界面</b>：「本设备」显示本机 ID 和临时验证码，打开「允许他人远程协助」后伙伴就能连进来；下方输入伙伴的设备 ID 发起连接，最近连接过的设备点一下就能再连</td>
+<td><b>输入验证码</b>：连接时输入对方告诉你的验证码（临时验证码不区分大小写），也可以输入对方设置的固定密码</td>
+</tr>
+<tr>
+<td colspan="2"><img src="docs/screenshots/viewer.png" alt="远程画面" width="100%"></td>
+</tr>
+<tr>
+<td colspan="2"><b>远程控制窗口</b>：顶部悬浮工具栏可切换显示器、画质（流畅 / 均衡 / 高清）、分辨率、适应窗口 / 原始大小、全屏，还有快捷键、指针、剪贴板同步和发送文件；右侧实时显示延迟、码率、分辨率、帧率和连接方式（直连，或中转 UDP / TCP / TLS）。工具栏不用时自动收起</td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/viewer-menu.png" alt="分辨率菜单" width="100%"></td>
+<td><img src="docs/screenshots/viewer-keys.png" alt="快捷键菜单" width="100%"></td>
+</tr>
+<tr>
+<td><b>分辨率菜单</b>：直接修改对方屏幕的分辨率（含「匹配本地窗口」，断开后自动恢复），或者只调传输清晰度、不动对方系统设置</td>
+<td><b>快捷键菜单</b>：按对方的系统列出常用组合键，点一下发给对方，不会作用在本机</td>
+</tr>
+<tr>
+<td colspan="2"><img src="docs/screenshots/file-transfer.png" alt="发送文件" width="100%"></td>
+</tr>
+<tr>
+<td colspan="2"><b>发送文件</b>：点「发送文件」或把文件拖进窗口，默认保存到对方的「下载」目录，右下角显示进度和保存位置（截图里的 <code>/tmp/pp/Downloads</code> 是演示用的临时目录）</td>
+</tr>
+<tr>
+<td colspan="2"><img src="docs/screenshots/overlay.png" alt="被控端悬浮条" width="100%"></td>
+</tr>
+<tr>
+<td colspan="2"><b>被控端悬浮条</b>：被控制的电脑屏幕顶部显示谁在控制、控制了多久，随时可以点「断开」；几秒后缩成小标签，鼠标移上去再展开</td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/settings.png" alt="设置" width="100%"></td>
+<td><img src="docs/screenshots/about.png" alt="关于" width="100%"></td>
+</tr>
+<tr>
+<td><b>设置</b>：设备名称、信令服务器地址（可以换成自己部署的服务器）、默认画质、开机自动启动</td>
+<td><b>关于</b>：开源协议 AGPL-3.0，可以直接打开源代码仓库</td>
+</tr>
+</table>
+
+截图由 `node scripts/screenshots.mjs` 生成：两个开发版客户端连本机的临时信令服务器（界面上的服务器地址和「已加密」状态按安装包默认的官方服务器显示），被控端的画面是程序画的示意桌面（不是真实屏幕），设备名、设备 ID、验证码都是临时的。两端在同一台电脑上，所以延迟显示接近 0 ms；示意桌面基本不动，码率也很低。
+
 ## 功能
 
 | 模块 | 说明 |
