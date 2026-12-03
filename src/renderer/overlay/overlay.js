@@ -142,11 +142,16 @@
     try { ED.hide(); } catch (e) { console.error(e); }
   });
   // 右键：弹出「隐藏提示条 / 断开」菜单（小标签平时点击穿透，展开成完整条后右键有效）
-  document.addEventListener('contextmenu', function (e) {
-    e.preventDefault();
+  function openMenu() {
     var s = current();
     try { if (ED && typeof ED.contextMenu === 'function') ED.contextMenu(s ? s.connId : ''); } catch (err) { console.error(err); }
+  }
+  document.addEventListener('contextmenu', function (e) {
+    e.preventDefault();
+    openMenu();
   });
+  // Windows 在拖动区右键不会触发 contextmenu（系统弹窗口菜单），主进程拦下后调这里
+  window.__ppOverlayContextMenu = openMenu;
   $('disconnect-all').addEventListener('click', function () {
     try { ED.disconnect('all'); } catch (e) { console.error(e); }
   });

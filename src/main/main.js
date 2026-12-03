@@ -58,7 +58,8 @@ const { createTray } = require('./tray');
 const cursorShape = require('./cursor-shape');
 const devflags = require('./devflags');
 const permissions = require('./permissions');
-const { contextMenuItems } = require('./overlay-logic');
+const { contextMenuItems, menuGate } = require('./overlay-logic');
+const overlayMenuGate = menuGate();
 const resolution = require('./resolution');
 const { createProvider: createResolutionProvider } = require('./resolution-providers');
 
@@ -867,7 +868,7 @@ function registerIpc() {
       label: it.label,
       click: () => (it.id === 'hide' ? sm.overlayHide() : sm.overlayDisconnect(it.target)),
     }));
-    if (!items.length) return;
+    if (!items.length || !overlayMenuGate()) return;
     Menu.buildFromTemplate(items).popup({ window: win });
   });
 }

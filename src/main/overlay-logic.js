@@ -247,10 +247,34 @@ function contextMenuItems({ canHide, connId, sessionCount }) {
   return items;
 }
 
+// Windows：完整条是拖动区（-webkit-app-region: drag），在上面右键时系统直接弹窗口菜单（还原 / 移动 / 大小 / 最小化 / 关闭），
+// 页面收不到 contextmenu，我们的「隐藏 / 断开」菜单出不来。BrowserWindow 的 system-context-menu 事件里拦下系统菜单，
+// 让页面走和 contextmenu 同一条路（__ppOverlayContextMenu → overlay:contextMenu），由页面带上当前查看的会话。
+const OPEN_MENU_JS = 'window.__ppOverlayContextMenu && window.__ppOverlayContextMenu()';
+function onSystemContextMenu(win, e) {
+  if (e && typeof e.preventDefault === 'function') e.preventDefault();
+  if (!win || (typeof win.isDestroyed === 'function' && win.isDestroyed())) return;
+  try {
+    Promise.resolve(win.webContents.executeJavaScript(OPEN_MENU_JS, true)).catch(() => {});
+  } catch (_) { /* ignore */ }
+}
+
+// 同一次右键可能既触发 system-context-menu 又触发页面 contextmenu（mac 拖动区），这么短时间内只弹一次菜单
+const MENU_DEDUP_MS = 400;
+function menuGate(now = Date.now) {
+  let last = -Infinity;
+  return () => {
+    const t = now();
+    if (t - last < MENU_DEDUP_MS) return false;
+    last = t;
+    return true;
+  };
+}
+
 module.exports = {
   MINI_W, MINI_W_MULTI, MINI_H, FULL_W, FULL_MIN_W, FULL_MAX_W, FULL_H, TOP_GAP,
   INTRO_MS, HOVER_MS, LEAVE_MS, SNAP_PX, MINI_OPACITY, RIGHT_MARGIN,
   rectContains, initialState, onReady, onNewSession, hide, show, applySetting, tick, view,
   defaultAnchor, miniWidth, fullWidth, expandAlign, boundsFor, anchorFromBounds, sameAnchor, toSaved, sanitizeSaved, restoreAnchor,
-  contextMenuItems,
+  contextMenuItems, onSystemContextMenu, menuGate, OPEN_MENU_JS, MENU_DEDUP_MS,
 };

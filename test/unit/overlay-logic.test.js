@@ -278,3 +278,30 @@ test('右键菜单：托盘在才给隐藏；有当前会话才给断开此会�
   assert.equal(items.find((i) => i.id === 'disconnect-all').target, 'all');
   assert.equal(items[0].label, '隐藏提示条（本次远控期间）');
 });
+
+test('Windows 右键拖动区：拦下系统窗口菜单，改让页面弹「隐藏 / 断开」菜单', async () => {
+  const calls = [];
+  let prevented = 0;
+  const win = { isDestroyed: () => false, webContents: { executeJavaScript: (js, gesture) => { calls.push([js, gesture]); return Promise.resolve(); } } };
+  L.onSystemContextMenu(win, { preventDefault: () => { prevented++; } });
+  assert.equal(prevented, 1);
+  assert.deepEqual(calls, [[L.OPEN_MENU_JS, true]]);
+  assert.match(L.OPEN_MENU_JS, /__ppOverlayContextMenu/);
+  // 窗口已销毁：仍拦下系统菜单，不再调页面
+  L.onSystemContextMenu({ isDestroyed: () => true, webContents: win.webContents }, { preventDefault: () => { prevented++; } });
+  assert.equal(prevented, 2);
+  assert.equal(calls.length, 1);
+  // executeJavaScript 失败不抛
+  L.onSystemContextMenu({ isDestroyed: () => false, webContents: { executeJavaScript: () => Promise.reject(new Error('x')) } }, { preventDefault() {} });
+  await new Promise((r) => setImmediate(r));
+});
+
+test('右键菜单去重：同一次右键触发两次只弹一次，隔一会再右键照常弹', () => {
+  let t = 1000;
+  const gate = L.menuGate(() => t);
+  assert.equal(gate(), true);
+  t += 50;
+  assert.equal(gate(), false);
+  t += L.MENU_DEDUP_MS;
+  assert.equal(gate(), true);
+});

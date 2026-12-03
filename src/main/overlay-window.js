@@ -217,6 +217,8 @@ class HostOverlay {
       clearTimeout(ov.moveTimer);
       ov.moveTimer = setTimeout(() => this._onMoved(win, ov), MOVE_SETTLE_MS);
     });
+    // Windows 右键完整条（拖动区）弹的是系统窗口菜单：拦下，改弹我们的「隐藏 / 断开」菜单（见 overlay-logic.onSystemContextMenu）
+    win.on('system-context-menu', (e) => L.onSystemContextMenu(win, e));
     // 有会话时不让关：完整条被点过会拿到焦点，Alt+F4 / Cmd+W 会把它关掉，远控提示就没了。
     // 我们自己关用 destroy()（不触发 close），程序退出时放行
     win.on('close', (e) => {
