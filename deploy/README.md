@@ -78,5 +78,5 @@ curl -fsSL https://raw.githubusercontent.com/prompt2app/ppdesk/main/deploy/insta
 
 - 中转凭证是临时的（默认 24 小时，`TURN_TTL`），泄露了过期就失效；`TURN_SECRET` 两个服务共用。
 - 中转服务禁止转发到内网和本机地址，防止被当成跳板。
-- 证书约 60 天续期一次，脚本装了每月重启中转服务的定时任务（`/etc/cron.d/ppdesk-coturn`）让它加载新证书。
+- 证书由 Caddy 自动续期（约 60 天一次）；中转服务只在启动时读证书，脚本装了每月 1 号凌晨 4 点重启它的 systemd 定时器（`systemctl list-timers ppdesk-coturn-restart.timer` 查看）。
 - 国内服务器拉 Docker 镜像可能很慢，需要先配置镜像加速；国内机房用 80/443 跑网站一般要求域名备案。

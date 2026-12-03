@@ -160,8 +160,41 @@ if docker compose logs coturn 2>/dev/null | grep -q '没找到.*证书'; then
   docker compose restart coturn >/dev/null
 fi
 
-# 证书大约 60 天续期一次，coturn 不会自动重新加载：每月重启一次
-printf '0 4 1 * * root cd %s/deploy && docker compose restart coturn >/dev/null 2>&1\n' "$DIR" >/etc/cron.d/ppdesk-coturn 2>/dev/null || true
+# 证书大约 60 天续期一次，coturn 不会自动重新加载：每月 1 号凌晨 4 点重启一次。
+# 用 systemd 定时器（精简系统常常没装 cron）；没有 systemd 时退回 cron
+DOCKER_BIN=$(command -v docker)
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null; then
+  cat >/etc/systemd/system/ppdesk-coturn-restart.service <<UNIT
+[Unit]
+Description=PP远程：重启中转服务，加载续期后的证书
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=$DIR/deploy
+ExecStart=$DOCKER_BIN compose --env-file .env restart coturn
+UNIT
+  cat >/etc/systemd/system/ppdesk-coturn-restart.timer <<UNIT
+[Unit]
+Description=PP远程：每月重启中转服务（加载续期后的证书）
+
+[Timer]
+OnCalendar=*-*-01 04:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now ppdesk-coturn-restart.timer >/dev/null 2>&1 || warn "每月重启中转服务的定时器没有启用成功，请手动检查：systemctl status ppdesk-coturn-restart.timer"
+  rm -f /etc/cron.d/ppdesk-coturn
+elif [ -d /etc/cron.d ]; then
+  printf '0 4 1 * * root cd %s/deploy && %s compose --env-file .env restart coturn >/dev/null 2>&1\n' "$DIR" "$DOCKER_BIN" >/etc/cron.d/ppdesk-coturn
+  command -v cron >/dev/null || command -v crond >/dev/null || warn "系统没有 cron，证书续期后中转服务不会自动重启；请每两个月手动运行一次：cd $DIR/deploy && docker compose restart coturn"
+else
+  warn "没有 systemd 和 cron，证书续期后请每两个月手动运行一次：cd $DIR/deploy && docker compose restart coturn"
+fi
 
 cat <<EOF
 
