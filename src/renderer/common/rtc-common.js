@@ -209,11 +209,51 @@
     ROOM_BUDGET: 800,        // 「很宽裕」：按升一级后的像素数折算，每秒编码耗时不超过这么多毫秒
     HOLD: 15000,             // 降级后至少多久才试探升级（平静恢复不受它限制）
     HOLD_MAX: 120000,        // 试探升级后很快又降：hold 翻倍，最多到这里
-    REBOUND: 20000           // 升级后多久之内又降算「试探失败」
+    REBOUND: 20000,          // 升级后多久之内又降算「试探失败」
+    // 0.1.10：只在 CPU 受限时降。gwin 0.1.9 现场：经中转连上后带宽估计爬坡，VP8 编码 1–3fps、QP 到顶，
+    // 6 秒、12 秒连降两级到 960×540；30 秒后编码回到 27fps 仍停在 960×540（升级要等 hold 且要 QP 低），一直很糊。
+    // 带宽不够时降分辨率没用（编码器自己会降码率 / 帧率），所以连上后 RAMP_MS 内、或 qualityLimitationReason
+    // 为 bandwidth 且编码器不忙时，帧率再低也不降。
+    RAMP_MS: 15000,          // 连上后带宽估计爬坡期
+    STEADY_FPS: 25,          // 降过之后编码帧率稳定在它以上（档位上限更低时取上限的 0.85）……
+    STEADY_AFTER: 5,         // ……连续这么多秒，且编码器不忙，就升回一级（逐级）
+    STEADY_GAP: 5000         // 稳定升级距上次改分辨率至少多久（试探失败、hold 翻倍后改等 hold）
   };
 
   function createAutoResState() {
-    return { level: 0, low: 0, quiet: 0, room: 0, changedAt: 0, upAt: 0, probeAt: 0, hold: AUTO_RES.HOLD, handoff: false };
+    return { level: 0, low: 0, quiet: 0, room: 0, steady: 0, changedAt: 0, upAt: 0, probeAt: 0, hold: AUTO_RES.HOLD, handoff: false };
+  }
+
+  /**
+   * 这一秒的受限原因：优先用 qualityLimitationDurations 两次采样之差里占时最多的（'cpu' / 'bandwidth' / 'other'），
+   * 这一秒一直没受限给 'none'；没有时长统计时用瞬时的 qualityLimitationReason。
+   */
+  function limitReason(prev, cur) {
+    if (!cur) return '';
+    var a = prev && prev.limitDur, b = cur.limitDur;
+    if (a && b && typeof b === 'object') {
+      var best = '', bestD = 0;
+      Object.keys(b).forEach(function (k) {
+        var d = (Number(b[k]) || 0) - (Number(a[k]) || 0);
+        if (k !== 'none' && d > bestD) { best = k; bestD = d; }
+      });
+      if (best) return best;
+      return 'none';
+    }
+    return cur.limit || '';
+  }
+
+  /** CPU 受限：每秒编码耗时占满（busy），或 WebRTC 报 qualityLimitationReason = cpu */
+  function cpuLimited(sample) {
+    return !!sample && (!!sample.busy || sample.limit === 'cpu');
+  }
+
+  /** 降过之后帧率稳定：编码 ≥ STEADY_FPS（档位上限低时按上限 0.85），编码器不忙 */
+  function steadyFps(sample) {
+    if (!sample || sample.busy || !isFinite(sample.enc)) return false;
+    var need = AUTO_RES.STEADY_FPS;
+    if (sample.maxFps > 0) need = Math.min(need, sample.maxFps * 0.85);
+    return sample.enc >= need;
   }
 
   function autoResFactor(state) {
@@ -268,25 +308,30 @@
    * 纯函数：每秒一次采样，决定要不要降 / 恢复编码分辨率。
    * sample: {cap: 采集 fps, enc: 编码 fps, qp: 平均 QP, codec: 'video/AV1', busy: 每秒编码耗时 ≥ 700ms,
    *          encMs: 每帧编码耗时, kbPerFrame: 每帧 KB, pixels: 当前编码像素数, maxFps: 档位帧率上限,
-   *          bweDrop: 带宽估计几秒内暴跌（bweDropped）}
+   *          bweDrop: 带宽估计几秒内暴跌（bweDropped）, limit: 这一秒的受限原因（limitReason）,
+   *          ramp: 连上后还在带宽爬坡期（RAMP_MS 内）}
+   * 只在 CPU 受限（cpuLimited）时降；爬坡期不降。降过之后帧率稳定 ≥ STEADY_FPS 连续 STEADY_AFTER 秒逐级升回。
    * 返回 {state, changed, action: 'down'|'up'|'handoff'|'hold'}；'up' 时 state.level 可能直接回到 0（平静恢复）。
    */
   function autoResStep(state, sample, now) {
     var s = state || createAutoResState();
     var next = {
-      level: s.level || 0, low: s.low || 0, quiet: s.quiet || 0, room: s.room || 0,
+      level: s.level || 0, low: s.low || 0, quiet: s.quiet || 0, room: s.room || 0, steady: s.steady || 0,
       changedAt: s.changedAt || 0, upAt: s.upAt || 0, probeAt: s.probeAt || 0, hold: s.hold || AUTO_RES.HOLD, handoff: !!s.handoff
     };
     if (!sample || !isFinite(sample.cap) || !isFinite(sample.enc)) return { state: next, changed: false, action: 'hold' };
     if (sample.bweDrop) {
       // 带宽估计刚崩：不降也不升（都要出关键帧），等估计回升
-      next.low = 0; next.quiet = 0; next.room = 0;
+      next.low = 0; next.quiet = 0; next.room = 0; next.steady = 0;
       return { state: next, changed: false, action: 'hold' };
     }
-    var starving = isStarving(sample);
+    // 掉帧但不是 CPU 不够（带宽爬坡 / 码率不够）：降分辨率没用，不计
+    var starving = isStarving(sample) && cpuLimited(sample) && !sample.ramp;
     next.low = starving ? next.low + 1 : 0;
     next.quiet = !starving && isQuiet(sample) ? next.quiet + 1 : 0;
     next.room = !starving && roomy(next.level, sample) ? next.room + 1 : 0;
+    // 平静时交给 quiet（直接回原分辨率），不按帧率稳定逐级升
+    next.steady = !starving && !next.quiet && steadyFps(sample) ? next.steady + 1 : 0;
     var maxLevel = AUTO_RES.FACTORS.length - 1;
     var sinceChange = now - next.changedAt;
     if (next.low >= AUTO_RES.DOWN_AFTER && sinceChange >= AUTO_RES.DOWN_GAP) {
@@ -297,13 +342,13 @@
         else if (next.upAt && now - next.upAt > AUTO_RES.HOLD_MAX) next.hold = AUTO_RES.HOLD;
         next.probeAt = 0;
         next.level++;
-        next.low = 0; next.quiet = 0; next.room = 0;
+        next.low = 0; next.quiet = 0; next.room = 0; next.steady = 0;
         next.changedAt = now;
         return { state: next, changed: true, action: 'down' };
       }
       if (!next.handoff && next.low >= AUTO_RES.HANDOFF_AFTER) {
         next.handoff = true;
-        next.low = 0; next.quiet = 0; next.room = 0;
+        next.low = 0; next.quiet = 0; next.room = 0; next.steady = 0;
         next.changedAt = now;
         return { state: next, changed: true, action: 'handoff' };
       }
@@ -312,16 +357,19 @@
       if (next.quiet >= AUTO_RES.QUIET_AFTER && sinceChange >= AUTO_RES.QUIET_HOLD) {
         next.level = 0;
         next.handoff = false;
-        next.low = 0; next.quiet = 0; next.room = 0;
+        next.low = 0; next.quiet = 0; next.room = 0; next.steady = 0;
         next.changedAt = now;
         next.upAt = now;
         next.probeAt = 0;
         return { state: next, changed: true, action: 'up' };
       }
-      if (next.room >= AUTO_RES.UP_AFTER && sinceChange >= next.hold) {
+      // 帧率稳定：逐级升回。等 STEADY_GAP；上次试探升级很快又降过（hold 已翻倍）就等 hold，免得来回切
+      var steadyWait = next.hold > AUTO_RES.HOLD ? next.hold : AUTO_RES.STEADY_GAP;
+      var steadyUp = next.steady >= AUTO_RES.STEADY_AFTER && sinceChange >= steadyWait;
+      if (steadyUp || (next.room >= AUTO_RES.UP_AFTER && sinceChange >= next.hold)) {
         if (next.handoff) next.handoff = false;
         else next.level--;
-        next.low = 0; next.quiet = 0; next.room = 0;
+        next.low = 0; next.quiet = 0; next.room = 0; next.steady = 0;
         next.changedAt = now;
         next.upAt = now;
         next.probeAt = now;
@@ -1528,6 +1576,8 @@
     createAutoResState: createAutoResState,
     autoResFactor: autoResFactor,
     autoResStep: autoResStep,
+    limitReason: limitReason,
+    cpuLimited: cpuLimited,
     CODEC_FALLBACK: CODEC_FALLBACK,
     codecFallbackStep: codecFallbackStep,
     codecRetryStep: codecRetryStep,

@@ -52,6 +52,7 @@
     autoResSent: 0,          // 上次告诉控制端的级别
     codecFb: null,           // AV1 编码太慢的计数（codecFallbackStep）
     codecRetry: null,        // AV1 太慢已退回 VP8：什么时候再试 AV1（codecRetryStep）；null = 没退回
+    connectedAt: 0,          // 第一次 connected 的时间（连上后 AUTO_RES.RAMP_MS 内带宽在爬坡，不因帧率低降分辨率）
     firstCap: true,          // 首帧前压低编码器码率上限（R.FIRST_FRAME_BPS），第一次 perfTick 恢复
     codecWarm: null,         // 起步先用 VP8 出首帧、之后换 AV1（codecWarmStep）；null = 不在起步阶段
     moveCount: 0,            // 收到的鼠标移动次数（判断抓屏极慢用，slowCaptureStep）
@@ -490,7 +491,8 @@
       var sz = state.encSize || {};
       var q = R.QUALITY[state.quality] || {};
       var sample = { cap: r.cap, enc: r.enc, qp: r.qp, codec: r.codec, busy: busy, encMs: r.encMs, kbPerFrame: r.kbPerFrame,
-        pixels: cur.width && cur.height ? cur.width * cur.height : (sz.w || 0) * (sz.h || 0), maxFps: q.maxFramerate || 0, bweDrop: bweDrop };
+        pixels: cur.width && cur.height ? cur.width * cur.height : (sz.w || 0) * (sz.h || 0), maxFps: q.maxFramerate || 0, bweDrop: bweDrop,
+        limit: R.limitReason(prev, cur), ramp: !state.connectedAt || Date.now() - state.connectedAt < R.AUTO_RES.RAMP_MS };
       checkSlowCapture(r, moves);
       if (!state.codecNoSwitch && r.codec) {
         var av1 = 'video/av1';
@@ -533,11 +535,11 @@
       var step = R.autoResStep(state.autoRes, sample, Date.now());
       state.autoRes = step.state;
       if (step.changed) {
-        var what = { down: '编码跟不上，降低分辨率', up: step.state.level ? '编码很宽裕，试着升一级分辨率' : '画面平静 / 编码跟得上了，恢复分辨率',
+        var what = { down: 'CPU 跟不上，降低分辨率', up: step.state.level ? '编码很宽裕，试着升一级分辨率' : '画面平静 / 编码跟得上了，恢复分辨率',
           handoff: '降到最低一级仍跟不上，交给 WebRTC 自适应' }[step.action];
         log(what, '级别 ' + step.state.level, '采集 ' + r.cap.toFixed(1) + 'fps', '编码 ' + r.enc.toFixed(1) + 'fps',
           'QP ' + (r.qp == null ? '-' : Math.round(r.qp)), '编码耗时 ' + (r.encMs == null ? '-' : r.encMs.toFixed(1) + 'ms'),
-          '每帧 ' + (r.kbPerFrame == null ? '-' : r.kbPerFrame.toFixed(1) + 'KB'), '目标 ' + R.formatBitrate(cur.target || 0), R.codecName(r.codec),
+          '每帧 ' + (r.kbPerFrame == null ? '-' : r.kbPerFrame.toFixed(1) + 'KB'), '目标 ' + R.formatBitrate(cur.target || 0), '受限 ' + (sample.limit || '-'), R.codecName(r.codec),
           step.action === 'up' || step.action === 'down' ? '下次试探升级至少隔 ' + Math.round(step.state.hold / 1000) + 's' : '');
         state.perfPrev = null; // 改尺寸后重新计
         await applyQuality(state.quality, { down: '编码跟不上，自动降分辨率', up: '自动恢复分辨率', handoff: '交给 WebRTC 自适应' }[step.action]);
@@ -1258,7 +1260,7 @@
     var s = pc.connectionState;
     log('connectionState', s);
     if (s === 'connected') {
-      if (!state.connected) log('连接建立', since());
+      if (!state.connected) { log('连接建立', since()); state.connectedAt = Date.now(); }
       state.connected = true;
       if (state.gate) state.gate.check(pc);
       clearTimeout(state.timers.connect);
