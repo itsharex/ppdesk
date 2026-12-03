@@ -171,6 +171,63 @@ test('ICE 摘要：同一网段却走了中转 → 给出「局域网直连失�
   assert.doesNotMatch(R.lanHintDetail(sum.path, 'win'), /本地网络」权限/);
 });
 
+test('ICE 摘要：同一局域网却绕公网（本机代理 TUN 接管、只有 198.18 host 候选）→ 提示「绕公网」及 Clash 设置', () => {
+  // 0.1.9 现场：Mac 开 Clash Verge TUN，控制端只有 198.18 / IPv6 host 候选，选中 srflx ⇄ prflx，RTT 约 100ms
+  const loop = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 's', remoteCandidateId: 'r', state: 'succeeded', currentRoundTripTime: 0.098 },
+    { type: 'local-candidate', id: 'h', candidateType: 'host', protocol: 'udp', address: '198.18.0.1' },
+    { type: 'local-candidate', id: 's', candidateType: 'srflx', protocol: 'udp', address: '58.1.2.3' },
+    { type: 'remote-candidate', id: 'rh', candidateType: 'host', protocol: 'udp', address: '192.168.1.188' },
+    { type: 'remote-candidate', id: 'rs', candidateType: 'srflx', protocol: 'udp', address: '58.1.2.3' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'prflx', protocol: 'udp', address: '58.1.2.3' }
+  ]));
+  assert.equal(loop.path.relay, false);
+  assert.equal(loop.lan.sameNat, true);
+  assert.equal(loop.lan.proxy, true);
+  assert.equal(loop.path.loop, true);
+  assert.equal(loop.lanHint, '绕公网，未走局域网');
+  assert.equal(loop.path.lanHint, '绕公网，未走局域网');
+  assert.match(R.formatIceSummary(loop), /⚠ 绕公网/);
+  assert.match(R.lanHintShort(loop.path, 'mac'), /TUN/);
+  assert.doesNotMatch(R.lanHintShort(loop.path, 'mac'), /中转/);
+  assert.match(R.lanHintDetail(loop.path, 'mac'), /直连（DIRECT）/);
+  assert.match(R.lanHintDetail(loop.path, 'mac'), /本机开着代理软件/);
+
+  // 选中的是本机 TUN 网卡的 host 地址（流量进了代理）也算
+  const viaTun = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'h', remoteCandidateId: 'r', state: 'succeeded' },
+    { type: 'local-candidate', id: 'l', candidateType: 'host', address: '192.168.1.246' },
+    { type: 'local-candidate', id: 'h', candidateType: 'host', address: '198.18.0.1' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'host', address: '192.168.1.188' }
+  ]));
+  assert.equal(viaTun.path.loop, true);
+
+  // 修复后：TUN 开着也有局域网 host 候选、选中局域网 host ⇄ host → 不提示
+  const fixed = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded', currentRoundTripTime: 0.004 },
+    { type: 'local-candidate', id: 'l', candidateType: 'host', address: '192.168.1.246' },
+    { type: 'local-candidate', id: 'h', candidateType: 'host', address: '198.18.0.1' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'host', address: '192.168.1.188' }
+  ]));
+  assert.equal(fixed.lanHint, null);
+  assert.ok(!fixed.path.loop);
+
+  // 只是公网出口相同（可能是运营商级 NAT 下不相干的两家）、本机也没有 TUN：走 srflx 正常，不提示
+  const cgnat = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 's', remoteCandidateId: 'r', state: 'succeeded' },
+    { type: 'local-candidate', id: 'h', candidateType: 'host', address: '10.0.0.5' },
+    { type: 'local-candidate', id: 's', candidateType: 'srflx', address: '58.1.2.3' },
+    { type: 'remote-candidate', id: 'rh', candidateType: 'host', address: '192.168.3.8' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'srflx', address: '58.1.2.3' }
+  ]));
+  assert.equal(cgnat.lan.sameNat, true);
+  assert.equal(cgnat.lanHint, null);
+});
+
 test('ICE 摘要：直连或不在同一局域网时不提示；公网出口相同也算同一局域网', () => {
   const direct = R.summarizeIce(fakeReport([
     { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded', nominated: true },

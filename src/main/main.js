@@ -57,6 +57,7 @@ const { getDisplays, isFakeScreen, cursorOnDisplay } = require('./displays');
 const { createTray } = require('./tray');
 const cursorShape = require('./cursor-shape');
 const devflags = require('./devflags');
+const permissions = require('./permissions');
 const resolution = require('./resolution');
 const { createProvider: createResolutionProvider } = require('./resolution-providers');
 
@@ -855,35 +856,22 @@ function setupSecurity() {
   });
 
   const ses = session.defaultSession;
-  const allow = (wc, permission, url, details) => {
+  // 权限判断见 permissions.js（控制端「检查」摄像头放行是为了收集所有网卡的 ICE 候选，开着代理 TUN 时也能局域网直连）
+  const ctxOf = (wc, url) => {
     const r = wc && sm ? sm.roleOf(wc) : null;
     const pageUrl = url || (wc ? wc.getURL() : '');
-    if (permission === 'media' || permission === 'display-capture') {
-      // 只放行本应用 host 页面，且只要视频（桌面采集；新版 Electron 对 chromeMediaSource:'desktop' 报的是 display-capture）
-      if (!r || r.role !== 'host' || !isOwnPage(pageUrl, 'host')) return false;
-      const types = (details && details.mediaTypes) || [];
-      return !types.includes('audio');
-    }
-    if (permission === 'fullscreen') {
-      return !!r && r.role === 'viewer' && isOwnPage(pageUrl, 'viewer');
-    }
-    if (permission === 'clipboard-sanitized-write') {
-      return isOwnPage(pageUrl);
-    }
-    return false;
+    const page = isOwnPage(pageUrl, 'host') ? 'host' : isOwnPage(pageUrl, 'viewer') ? 'viewer' : isOwnPage(pageUrl) ? 'app' : null;
+    return { role: r ? r.role : null, page };
   };
   ses.setPermissionRequestHandler((wc, permission, callback, details) => {
     const url = (details && details.requestingUrl) || (wc ? wc.getURL() : '');
-    const ok = allow(wc, permission, url, details);
+    const ok = permissions.allowRequest(permission, { ...ctxOf(wc, url), mediaTypes: (details && details.mediaTypes) || [] });
     if (!ok || permission === 'media') log('[permission] request', permission, ok ? '允许' : '拒绝', url, JSON.stringify((details && details.mediaTypes) || []));
     callback(ok);
   });
   ses.setPermissionCheckHandler((wc, permission, origin, details) => {
     const url = (details && details.requestingUrl) || (wc ? wc.getURL() : '');
-    if (permission === 'media' || permission === 'display-capture') {
-      return allow(wc, permission, url, { mediaTypes: details && details.mediaType ? [details.mediaType] : ['video'] });
-    }
-    return allow(wc, permission, url, details);
+    return permissions.allowCheck(permission, { ...ctxOf(wc, url), mediaType: details && details.mediaType });
   });
   // 不允许 getDisplayMedia（采集走 getUserMedia + chromeMediaSourceId）
   if (typeof ses.setDisplayMediaRequestHandler === 'function') {

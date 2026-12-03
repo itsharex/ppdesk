@@ -161,3 +161,16 @@ gwin 4 核无 GPU：快速滚动 AV1 1080p CPU 满（18fps），VP8 1080p 码率
 - 中速滚动：草稿 22.1fps vs 0.1.8 1.0（保留 0.1.9 的改善）。拖大窗口：草稿 20.0fps vs 0.1.9 26.3（p=0.22，不显著），常降到 540p。
 - 码率下限 400 Kbps 没看到拖窗口收益（「去下限」对照组因 gwin 被让给其他测试未跑完），保留：它不影响出画面，也没看到坏处。
 - 坑：先用 `encodings[0].codec` 指定 VP8 再连接，首帧反而晚 300–400ms（控制端选画质时 setParameters 带着 codec，编码器被重建）；改成 offer 里 VP8 排在 AV1 前面。
+
+## 开着 Clash TUN 时控制端局域网直连不了（0.1.9 → 0.1.10，2026-12-03 本机实测）
+
+现场：Mac 开 Clash Verge TUN（auto-route，1/8、2/7…128/1 → utun4 198.18.0.1，默认路由仍是 en0），Electron 0.1.9 控制端 host 候选只有 198.18（`host/udp:proxy`）和 IPv6，没有 en0 的 192.168.1.x；同局域网 Windows 被控端有 `host/udp:lan×2`，结果选中公网 srflx ⇄ prflx 回环，RTT 93–106ms、丢包多。同场景 Rust 预览版 RTT 6ms。
+
+根因：Chromium 收集 ICE 候选（FilteringNetworkManager）前先查页面有没有摄像头 / 麦克风权限，**没有就只用「到公网的默认路由」那块网卡的地址**（UDP 连 8.8.8.8 看系统选哪个源地址）——TUN auto-route 下就是 198.18。被控端抓屏有权限，所以被控端不受影响；控制端页面的权限检查被我们拒了。和 IP handling policy 无关（默认已是 default）。
+
+本机实测（Electron 45，TUN 开着，最小脚本只建 RTCPeerConnection 收集候选）：
+- 检查一律拒绝：`198.18.0.1`、`fdfe:dcba:9876::1` 两个 host 候选（=现场）
+- 检查只放行 media/video：`192.168.1.246`（优先级最高）、`198.18.0.1`、IPv6，udp + tcp 各 3 个；此时 `getUserMedia({video:true})` 仍走请求 handler，照样 NotAllowedError
+- `--force-fieldtrials=WebRTC-LocalIPPermissionCheck/Disabled/`：无效（仍只有 2 个）
+
+修法：`src/main/permissions.js` 的 `allowCheck` 对本应用控制端页面放行 media 的「视频检查」（只检查，不放行请求）。另外 `summarizeIce` 在「同一网段，或本机有 TUN 网卡且公网出口相同」却选中非局域网 host ⇄ host 时标「绕公网，未走局域网」，提示在代理里把局域网设直连或关 TUN（只凭公网出口相同不提示，运营商级 NAT 下不相干的两家也可能出口相同）。

@@ -964,9 +964,18 @@
       };
     }
     out.lan = lanInfo(locals, remotes);
-    if (out.path && out.path.relay && (out.lan.sameSubnet || out.lan.sameNat)) {
-      out.lanHint = '局域网直连失败';
-      out.path.lanHint = out.lanHint;
+    if (out.path && (out.lan.sameSubnet || out.lan.sameNat)) {
+      if (out.path.relay) {
+        out.lanHint = '局域网直连失败';
+      } else if ((out.lan.sameSubnet || out.lan.proxy) &&
+        !(out.selected.local.type === 'host' && out.selected.remote.type === 'host' && out.selected.local.kind !== 'proxy')) {
+        // 双方在同一局域网，却选了 srflx / prflx（经路由器公网地址回环）或本机代理 TUN 网卡的地址：
+        // 典型是开着 Clash 等代理的 TUN 模式，局域网流量被接管，RTT 从几 ms 变成近百 ms。
+        // 只凭「公网出口相同」不提示（运营商级 NAT 下不相干的两家也可能出口相同），要么同网段、要么本机有 TUN 网卡
+        out.lanHint = '绕公网，未走局域网';
+        out.path.loop = true;
+      }
+      if (out.lanHint) out.path.lanHint = out.lanHint;
     }
     if (out.path) out.path.proxy = out.lan.proxy;
     return out;
@@ -1037,6 +1046,12 @@
    */
   function lanHintDetail(path, platform) {
     if (!path || !path.lanHint) return '';
+    if (path.loop) {
+      return '双方在同一局域网，但连接绕到了公网（延迟更高、容易丢包，鼠标会发黏）。' +
+        (path.proxy ? '本机开着代理软件的 TUN/增强模式（如 Clash），局域网流量被它接管。' : '常见原因是代理软件（如 Clash 的 TUN/增强模式）接管了局域网流量。') +
+        '可以：\n1. 在代理软件里把局域网网段（如 192.168.0.0/16、10.0.0.0/8）和 PP远程 设为直连（DIRECT），或在 TUN 设置里排除局域网\n' +
+        '2. 暂时关闭 TUN/增强模式后重新连接';
+    }
     var reasons = [];
     if (platform === 'mac') reasons.push('本机的 PP远程 没有「本地网络」权限（系统设置 › 隐私与安全性 › 本地网络，打开 PP远程 后重新连接）');
     reasons.push(path.proxy ? '本机开着代理软件的 TUN/增强模式（如 Clash），局域网流量被它接管' : '代理软件（如 Clash 的 TUN/增强模式）接管了局域网流量');
@@ -1412,6 +1427,9 @@
   /** 一句话版本（弹出提示用，单行） */
   function lanHintShort(path, platform) {
     if (!path || !path.lanHint) return '';
+    if (path.loop) {
+      return '双方在同一局域网，但连接绕到了公网（延迟更高）。可能是代理软件（如 Clash）的 TUN 模式接管了局域网：在代理里把局域网设为直连，或关闭 TUN 后重新连接';
+    }
     return '双方在同一局域网，但直连失败，已改走中转（延迟更高）。' + (platform === 'mac' ?
       '请在「系统设置 › 隐私与安全性 › 本地网络」里打开 PP远程，或关闭代理软件的 TUN 模式后重新连接' :
       '可能是代理软件（TUN 模式）或防火墙拦截了局域网连接');
