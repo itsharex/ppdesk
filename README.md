@@ -8,6 +8,10 @@
 - **服务器不知道验证码**：验证用 SPAKE2 口令认证完成，信令服务器和网络上的监听者拿到全部消息也无法离线穷举验证码；协商出的会话密钥再绑定双方 WebRTC 的 DTLS 指纹，即使信令服务器被控制，也无法在验证通过后替换连接劫持会话
 - 纯 JavaScript：Electron 45 + `@nut-tree-fork/nut-js`（注入键鼠），信令服务器用 Node + `ws`
 
+> ✨ 本项目通过 **[Prompt2App](https://prompt2app.dev)** 在线生成：一句话描述想要的软件，AI 自动写出完整工程并打包。想要类似的软件？[一句话生成一个 →](https://prompt2app.dev/create)
+> <br/>
+> Generated online with **[Prompt2App](https://prompt2app.dev)** — describe the app you want in one sentence and AI builds it.
+
 ## 截图
 
 以下为 macOS 上的 v0.1.9。
