@@ -593,6 +593,8 @@
   function bindCtrl(ch) {
     st.ctrl = ch;
     ch.onopen = st.gate.wrap(function () {
+      // 手机控制端：告诉被控端（新版据此限制分辨率 / 码率；旧版被控端不认识，忽略）。要在 quality 之前发
+      if (R.isMobilePlatform(myPlatform)) sendCtrl({ t: 'client', mobile: true });
       sendCtrl({ t: 'quality', level: st.quality });
       if (st.clarity !== 'auto') sendCtrl({ t: 'clarity', v: st.clarity });
       setTimer('resOld', function () {
@@ -654,7 +656,10 @@
       var prev = st.vlog;
       st.vlog = { stats: cur, cursor: st.curCount };
       if (baseline === true || !prev || !prev.stats.has) return;
-      vlog('[视频]', R.formatVideoLog(prev.stats, cur, 'inbound', { cursor: st.curCount - prev.cursor }), '画质', st.quality);
+      var line = R.formatVideoLog(prev.stats, cur, 'inbound', { cursor: st.curCount - prev.cursor });
+      vlog('[视频]', line, '画质', st.quality);
+      // 同一行也发给被控端记进它的日志（手机上的日志不好取；旧版被控端不认识 vdiag，忽略）
+      sendCtrl({ t: 'vdiag', line: String(line).slice(0, R.VDIAG_MAX) });
     }).catch(function () { /* ignore */ });
   }
 

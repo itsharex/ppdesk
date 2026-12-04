@@ -62,6 +62,21 @@ test('控制端统计：接收/解码帧率、丢帧、卡顿、丢包', () => {
   assert.equal(R.formatVideoLog(null, R.pickVideoStats(report([]), 'inbound'), 'inbound'), '无视频统计');
 });
 
+test('控制端统计：解码不了时向对方要关键帧（PLI/FIR/NACK）也记下来；手机控制端识别', () => {
+  const mk = (ts, pli, fir, nack, kf) => report([
+    { type: 'inbound-rtp', kind: 'video', timestamp: ts, framesReceived: 10, framesDecoded: 10, bytesReceived: 1000,
+      pliCount: pli, firCount: fir, nackCount: nack, keyFramesDecoded: kf },
+  ]);
+  const quiet = R.formatVideoLog(R.pickVideoStats(mk(0, 1, 0, 2, 1), 'inbound'), R.pickVideoStats(mk(10000, 1, 0, 2, 1), 'inbound'), 'inbound');
+  assert.doesNotMatch(quiet, /PLI/);
+  const storm = R.formatVideoLog(R.pickVideoStats(mk(0, 1, 0, 2, 1), 'inbound'), R.pickVideoStats(mk(10000, 9, 1, 40, 8), 'inbound'), 'inbound');
+  assert.match(storm, /关键帧 \+7 PLI \+9 NACK \+38/);
+  assert.equal(R.isMobilePlatform('android'), true);
+  assert.equal(R.isMobilePlatform('ios'), true);
+  assert.equal(R.isMobilePlatform('mac'), false);
+  assert.ok(R.VDIAG_MAX >= 200);
+});
+
 test('远端光标：0..1 坐标 → video 元素内位置，与 mapToVideo 互逆（含黑边）', () => {
   const rect = { left: 10, top: 20, width: 1000, height: 1000 };
   const p = R.videoToElement(0.25, 0.5, rect, 1920, 1080);

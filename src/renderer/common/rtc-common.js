@@ -1320,6 +1320,10 @@
         o.frames = s.framesDecoded || 0;
         o.recvFrames = s.framesReceived || 0;
         o.dropped = s.framesDropped || 0;
+        o.pli = s.pliCount || 0;
+        o.nack = s.nackCount || 0;
+        o.fir = s.firCount || 0;
+        o.keyFrames = s.keyFramesDecoded || 0;
         o.bytes = s.bytesReceived || 0;
         o.width = s.frameWidth || 0;
         o.height = s.frameHeight || 0;
@@ -1446,6 +1450,11 @@
       var lost = (cur.lost || 0) - (p.lost || 0);
       if (lost > 0) parts.push('丢包 ' + lost);
       if (cur.jitter != null) parts.push('抖动 ' + cur.jitter + 'ms');
+      // 本端解码不了时会不停向对方要关键帧（PLI/FIR），对方画面卡住时先看这里
+      var ikf = (cur.keyFrames || 0) - (p.keyFrames || 0);
+      var ipli = (cur.pli || 0) - (p.pli || 0) + (cur.fir || 0) - (p.fir || 0);
+      var inack = (cur.nack || 0) - (p.nack || 0);
+      if (ikf > 0 || ipli > 0 || inack > 0) parts.push('关键帧 +' + ikf + ' PLI +' + ipli + ' NACK +' + inack);
     }
     if (extra && typeof extra.cursor === 'number' && dt) parts.push('光标 ' + (extra.cursor / dt).toFixed(1) + '次/s');
     if (cur.codec) parts.push(codecName(cur.codec));
@@ -1531,6 +1540,13 @@
   }
 
   /** 当前渲染进程所在系统（被控端 host 窗口没有 platform 字段时用） */
+  /** 控制端是不是手机（手机 App 的 ED.platform 为 android / ios） */
+  function isMobilePlatform(p) {
+    return p === 'android' || p === 'ios';
+  }
+  // vdiag（控制端视频统计行，发给被控端记日志）的最大长度
+  var VDIAG_MAX = 400;
+
   function detectPlatform() {
     var s = '';
     try {
@@ -1685,6 +1701,8 @@
     formatDuration: formatDuration,
     platformLabel: platformLabel,
     detectPlatform: detectPlatform,
+    isMobilePlatform: isMobilePlatform,
+    VDIAG_MAX: VDIAG_MAX,
     escapeHtml: escapeHtml,
     byteLength: byteLength
   });
