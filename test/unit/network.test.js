@@ -428,3 +428,15 @@ test('ICE 摘要：对方 prflx 地址是 TURN 服务器地址 → 中转（对�
     assert.equal(R.pathText(s.path), '中转 ' + proto.toUpperCase());
   }
 });
+
+test('工具栏 RTT：最近 3 次取中位数，偶发一次重传不跳到 500ms，连续变慢才跟着涨', () => {
+  const h = [];
+  assert.equal(R.rttDisplay(h), null);
+  assert.equal(R.rttDisplay(h, 45), 45);
+  assert.equal(R.rttDisplay(h, 520), 45);
+  assert.equal(R.rttDisplay(h, 48), 48);
+  assert.equal(R.rttDisplay(h, 47), 48);
+  assert.equal(R.rttDisplay(h, 300), 48);
+  assert.equal(R.rttDisplay(h, 310), 300);
+  assert.equal(h.length, 3);
+});

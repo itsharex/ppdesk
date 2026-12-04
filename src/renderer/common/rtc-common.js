@@ -1314,6 +1314,21 @@
   }
 
   /** RTT 是否明显高于本次连接见过的最小值（在排队 = 拥塞） */
+  /**
+   * 工具栏显示的 ctrl 往返时延：取最近 3 次 ping/pong 的中位数。ctrl 通道是可靠有序的 SCTP，
+   * 随机丢包时偶尔一次 ping 要等重传（约 0.5s），只看最新一次会让数字在 50ms 和 500ms 之间乱跳；
+   * 连续两次都高（真的变慢了）中位数才会跟着涨。hist 原地更新。
+   */
+  function rttDisplay(hist, ms) {
+    if (typeof ms === 'number' && isFinite(ms)) {
+      hist.push(Math.max(0, Math.round(ms)));
+      while (hist.length > 3) hist.shift();
+    }
+    if (!hist.length) return null;
+    var s = hist.slice().sort(function (a, b) { return a - b; });
+    return s[(s.length - 1) >> 1];
+  }
+
   function abrQueued(rttBase, rtt) {
     if (rtt == null || !isFinite(rtt) || rttBase == null) return false;
     return rtt > rttBase + Math.max(ABR.QUEUE_MS, rttBase * ABR.QUEUE_RATIO);
@@ -1798,6 +1813,7 @@
     computeLossRate: computeLossRate,
     createAbrState: createAbrState,
     abrStep: abrStep,
+    rttDisplay: rttDisplay,
     formatBitrate: formatBitrate,
     formatBytes: formatBytes,
     formatDuration: formatDuration,

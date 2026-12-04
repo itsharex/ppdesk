@@ -72,6 +72,7 @@
     currentDisplay: null,
     fullscreen: false,
     rttApp: null,
+    rttHist: [],
     sampler: null,
     timers: {},
     pressedKeys: new Set(),
@@ -632,7 +633,7 @@
         case 'res-result': onResResult(msg); break;
         case 'ping': sendCtrl({ t: 'pong', ts: msg.ts }); break;
         case 'pong':
-          if (typeof msg.ts === 'number') { st.rttApp = Math.max(0, Date.now() - msg.ts); renderRtt(); }
+          if (typeof msg.ts === 'number') { st.rttApp = R.rttDisplay(st.rttHist, Date.now() - msg.ts); renderRtt(); }
           break;
         default: break;
       }
