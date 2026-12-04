@@ -265,6 +265,18 @@ npm run dist:win:zip  # dist/PPDesk-<版本>-win-x64.zip（免安装版，在 Ma
 - `.github/workflows/release.yml`：推 `v*` 标签或手动触发后，先跑测试，再在 `macos-latest` / `windows-latest` 上分别打包，产物上传到 Release；Release 说明取自 [CHANGELOG.md](CHANGELOG.md) 里对应版本的一节（发版前先写好）
 - 打包前自动运行 `npm run notices`（`scripts/gen-third-party-notices.js`），按 package-lock.json 和实际安装的生产依赖生成 `build/THIRD_PARTY_NOTICES.txt`（第三方组件及许可原文）。它和本项目的 `LICENSE` 一起经 `extraResources` 放进安装包：mac 在 `PP远程.app/Contents/Resources/`（另附 Electron 的 `LICENSES.chromium.html`），Windows 在安装目录的 `resources\` 下
 
+## 分支
+
+| 分支 | 用途 | 发版 |
+|---|---|---|
+| `main` | Electron 版正式代码，每个发布版本都从这里出 | 标签 `v*`（如 `v0.1.10`），GitHub Actions 打包上传 Release |
+| `feat/rust` | Rust 重写版（PP远程 Rust）：`desktop/` 下的 Rust 程序 + 与 Electron 共用的界面代码（`src/renderer`，定期从 `main` 同步） | 标签 `rs-v*`（如 `rs-v0.2.1`），预览版 |
+| `feat/mobile` | 手机端（安卓，Capacitor，只做控制电脑），代码在 `mobile/`，复用 Electron 的远程画面页；定期合并 `main` | 暂未正式发布 |
+
+约定：
+- `main` 上改了共用的界面代码（`src/renderer/common`、`src/renderer/viewer`）后，要同步到这两个分支。
+- 只改 Rust 或手机端的提交直接进对应的长期分支。
+
 ## 许可
 
 [GNU AGPL-3.0-only](LICENSE) © 2026 prompt2app
