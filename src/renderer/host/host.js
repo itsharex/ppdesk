@@ -910,6 +910,10 @@
         break;
       case 'pong':
         break;
+      case 'vdiag':
+        // 控制端的视频统计行（手机上的日志不好取，记在被控端这边方便排查）
+        if (typeof msg.line === 'string') log('[控制端视频]', msg.line.slice(0, R.VDIAG_MAX));
+        break;
       case 'clip':
         writeClip(msg.text);
         break;
