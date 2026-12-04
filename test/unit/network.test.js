@@ -109,6 +109,58 @@ test('自适应码率：1%~5% 保持并重新计时；样本不足不改变', ()
   assert.deepEqual(same.state, s);
 });
 
+test('自适应码率：随机丢包（降了码率丢包没少、RTT 不涨）退回原码率，之后不再因丢包降', () => {
+  const ceiling = 5000000;
+  let r = R.abrStep(R.createAbrState(ceiling), { loss: 0.12, rtt: 45 }, 0);
+  assert.equal(r.action, 'down');
+  assert.equal(r.state.bitrate, 3500000);
+  r = R.abrStep(r.state, { loss: 0.11, rtt: 46 }, 2000);
+  assert.equal(r.action, 'random', '丢包没随降码率减少：判为随机丢包');
+  assert.equal(r.state.bitrate, ceiling, '退回降之前的码率');
+  let s = r.state;
+  for (let t = 4000; t < 60000; t += 2000) {
+    r = R.abrStep(s, { loss: 0.13, rtt: 47 }, t);
+    assert.notEqual(r.action, 'down', 't=' + t);
+    s = r.state;
+  }
+  assert.equal(s.bitrate, ceiling);
+  // RTT 明显上涨（排队）：照样降，并退出随机丢包状态
+  r = R.abrStep(s, { loss: 0.12, rtt: 120 }, 62000);
+  assert.equal(r.action, 'down');
+  assert.equal(r.state.random, undefined);
+  // 丢包超过 25%：一律当拥塞
+  r = R.abrStep(s, { loss: 0.4, rtt: 45 }, 62000);
+  assert.equal(r.action, 'down');
+});
+
+test('自适应码率：随机丢包采样有起伏（降后 7%）也判为随机；降后 ≤5% 才算拥塞', () => {
+  let r = R.abrStep(R.createAbrState(5000000), { loss: 0.14, rtt: 50 }, 0);
+  r = R.abrStep(r.state, { loss: 0.07, rtt: 51 }, 2000);
+  assert.equal(r.action, 'random');
+  assert.equal(r.state.bitrate, 5000000);
+});
+
+test('自适应码率：降码率后丢包明显减少（拥塞）继续按原规则降', () => {
+  let r = R.abrStep(R.createAbrState(5000000), { loss: 0.15, rtt: 50 }, 0);
+  assert.equal(r.state.bitrate, 3500000);
+  r = R.abrStep(r.state, { loss: 0.06, rtt: 52 }, 2000);
+  assert.equal(r.action, 'down', '丢包随码率下降：拥塞，继续降');
+  assert.equal(r.state.bitrate, 2450000);
+  assert.equal(r.state.random, undefined);
+  r = R.abrStep(r.state, { loss: 0.005, rtt: 50 }, 4000);
+  assert.equal(r.action, 'hold');
+  assert.equal(r.state.random, undefined);
+});
+
+test('自适应码率：随机丢包状态下码率被别的原因降过，没在排队就按好网络回升', () => {
+  let s = { ceiling: 5000000, bitrate: 2000000, goodSince: null, rttBase: 40, random: true };
+  let r = R.abrStep(s, { loss: 0.1, rtt: 42 }, 0);
+  assert.equal(r.changed, false);
+  r = R.abrStep(r.state, { loss: 0.1, rtt: 42 }, 10000);
+  assert.equal(r.action, 'up');
+  assert.equal(r.state.bitrate, 2500000);
+});
+
 test('TURN 临时凭证过半时续期；静态凭证不续期；默认不带 Google STUN', () => {
   assert.deepEqual(DEFAULT_ICE, []);
   assert.equal(iceRefreshDelay(undefined), null);
@@ -290,4 +342,132 @@ test('ICE 摘要：同一局域网、对方地址记成 prflx（连通性检查�
     { type: 'remote-candidate', id: 'r', candidateType: 'prflx', address: '58.1.2.3' }
   ]));
   assert.equal(prflxWan.lanHint, '绕公网，未走局域网');
+});
+
+test('ICE 摘要：没有 selectedCandidatePairId 时挑最近在收发的已提名候选对，不取第一个（误显示「中转（对方）」）', () => {
+  // WebKit（Rust 版控制端）不给 transport.selectedCandidatePairId；早先提名过的中转候选对排在前面但早已不用
+  const sum = R.summarizeIce(fakeReport([
+    { type: 'candidate-pair', id: 'old', localCandidateId: 'l', remoteCandidateId: 'rr', state: 'succeeded', nominated: true,
+      lastPacketReceivedTimestamp: 1000, bytesReceived: 5000 },
+    { type: 'candidate-pair', id: 'cur', localCandidateId: 'l', remoteCandidateId: 'rs', state: 'succeeded', nominated: true,
+      lastPacketReceivedTimestamp: 9000, bytesReceived: 900000 },
+    { type: 'local-candidate', id: 'l', candidateType: 'host', protocol: 'udp', address: '192.168.1.94' },
+    { type: 'remote-candidate', id: 'rr', candidateType: 'relay', protocol: 'udp', address: '34.92.156.98' },
+    { type: 'remote-candidate', id: 'rs', candidateType: 'srflx', protocol: 'udp', address: '35.1.2.3' }
+  ]));
+  assert.equal(sum.path.relay, false);
+  assert.equal(R.pathText(sum.path), '直连');
+  // 有 selected:true 的优先
+  const sel = R.summarizeIce(fakeReport([
+    { type: 'candidate-pair', id: 'a', localCandidateId: 'l', remoteCandidateId: 'rs', state: 'succeeded', nominated: true, lastPacketReceivedTimestamp: 9000 },
+    { type: 'candidate-pair', id: 'b', localCandidateId: 'l', remoteCandidateId: 'rr', state: 'succeeded', selected: true, lastPacketReceivedTimestamp: 1 },
+    { type: 'local-candidate', id: 'l', candidateType: 'host', protocol: 'udp', address: '192.168.1.94' },
+    { type: 'remote-candidate', id: 'rr', candidateType: 'relay', protocol: 'udp', address: '34.92.156.98' },
+    { type: 'remote-candidate', id: 'rs', candidateType: 'srflx', protocol: 'udp', address: '35.1.2.3' }
+  ]));
+  assert.equal(R.pathText(sel.path), '中转（对方）');
+});
+
+test('ICE 摘要：多个 transport 时用有选中候选对的那个；两端协议对不上的候选对不用', () => {
+  const sum = R.summarizeIce(fakeReport([
+    { type: 'transport', id: 't0' },
+    { type: 'transport', id: 't1', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded', currentRoundTripTime: 0.056 },
+    { type: 'local-candidate', id: 'l', candidateType: 'srflx', protocol: 'udp', address: '35.1.2.3' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'srflx', protocol: 'udp', address: '111.197.232.1' }
+  ]));
+  assert.equal(sum.selected.rtt, 56);
+  assert.equal(R.pathText(sum.path), '直连');
+  // 现场日志「本地 prflx/tcp ⇄ 对方 srflx/udp」：不可能的组合，改用协议一致、在收发的候选对
+  const bad = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'x' },
+    { type: 'candidate-pair', id: 'x', localCandidateId: 'lt', remoteCandidateId: 'ru', state: 'succeeded' },
+    { type: 'candidate-pair', id: 'y', localCandidateId: 'lu', remoteCandidateId: 'ru', state: 'succeeded', nominated: true, bytesSent: 100 },
+    { type: 'local-candidate', id: 'lt', candidateType: 'prflx', protocol: 'tcp', address: '198.18.2.5' },
+    { type: 'local-candidate', id: 'lu', candidateType: 'srflx', protocol: 'udp', address: '35.1.2.3' },
+    { type: 'remote-candidate', id: 'ru', candidateType: 'srflx', protocol: 'udp', address: '111.197.232.1' }
+  ]));
+  assert.equal(bad.selected.local.type, 'srflx');
+  assert.equal(bad.selected.local.protocol, 'udp');
+  // 本地和对方候选的 id 相同也不会混（分开查）
+  const same = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'c1', remoteCandidateId: 'c1', state: 'succeeded' },
+    { type: 'local-candidate', id: 'c1', candidateType: 'host', protocol: 'udp', address: '192.168.1.94' },
+    { type: 'remote-candidate', id: 'c1', candidateType: 'relay', protocol: 'udp', address: '34.92.156.98' }
+  ]));
+  assert.equal(same.selected.local.type, 'host');
+  assert.equal(same.selected.remote.type, 'relay');
+  assert.equal(R.pathText(same.path), '中转（对方）');
+});
+
+test('ICE 摘要：对方 prflx 地址是 TURN 服务器地址 → 中转（对方）；普通 prflx 仍是直连；本地 TURN TCP/TLS 显示协议', () => {
+  const viaTurn = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded' },
+    { type: 'local-candidate', id: 'l', candidateType: 'srflx', protocol: 'udp', address: '111.197.232.1' },
+    { type: 'local-candidate', id: 'lr', candidateType: 'relay', protocol: 'udp', relayProtocol: 'tcp', address: '34.92.156.98' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'prflx', protocol: 'udp', address: '34.92.156.98' }
+  ]));
+  assert.equal(R.pathText(viaTurn.path), '中转（对方）');
+  const plain = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded' },
+    { type: 'local-candidate', id: 'l', candidateType: 'srflx', protocol: 'udp', address: '111.197.232.1' },
+    { type: 'local-candidate', id: 'lr', candidateType: 'relay', protocol: 'udp', relayProtocol: 'udp', address: '34.92.156.98' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'prflx', protocol: 'udp', address: '35.1.2.3' }
+  ]));
+  assert.equal(R.pathText(plain.path), '直连');
+  for (const proto of ['tcp', 'tls']) {
+    const s = R.summarizeIce(fakeReport([
+      { type: 'transport', selectedCandidatePairId: 'p' },
+      { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded' },
+      { type: 'local-candidate', id: 'l', candidateType: 'relay', protocol: 'udp', relayProtocol: proto, address: '34.92.156.98' },
+      { type: 'remote-candidate', id: 'r', candidateType: 'srflx', protocol: 'udp', address: '35.1.2.3' }
+    ]));
+    assert.equal(R.pathText(s.path), '中转 ' + proto.toUpperCase());
+  }
+});
+
+test('工具栏 RTT：最近 3 次取中位数，偶发一次重传不跳到 500ms，连续变慢才跟着涨', () => {
+  const h = [];
+  assert.equal(R.rttDisplay(h), null);
+  assert.equal(R.rttDisplay(h, 45), 45);
+  assert.equal(R.rttDisplay(h, 520), 45);
+  assert.equal(R.rttDisplay(h, 48), 48);
+  assert.equal(R.rttDisplay(h, 47), 48);
+  assert.equal(R.rttDisplay(h, 300), 48);
+  assert.equal(R.rttDisplay(h, 310), 300);
+  assert.equal(h.length, 3);
+});
+
+test('ABR：RTT 长期抬高（线路改道）后基准跟着走，丢包不再一直当拥塞', () => {
+  let st = R.createAbrState(5000000);
+  let t = 0;
+  for (; t < 30000; t += 2000) st = R.abrStep(st, { loss: 0, rtt: 43 }, t).state;
+  // RTT 抬到 89 并保持：起初当排队，会降
+  let r = R.abrStep(st, { loss: 0.06, rtt: 89 }, t); t += 2000;
+  assert.equal(r.action, 'down');
+  st = r.state;
+  for (; t < 200000; t += 2000) st = R.abrStep(st, { loss: 0.12, rtt: 89 }, t).state;
+  assert.equal(st.rttBase, 89, '两个窗口后基准变成 89');
+  assert.ok(st.random, '之后的丢包判为随机');
+  assert.equal(st.bitrate, 5000000, '码率回到上限');
+});
+
+test('ABR：已在下限、丢包高、RTT 没涨 → 判为随机丢包并回升，不会一直卡在下限', () => {
+  const floor = 500000;
+  let st = Object.assign(R.createAbrState(5000000), { bitrate: floor, rttBase: 43, rttWin: { min: 43, since: 0 } });
+  let r = R.abrStep(st, { loss: 0.12, rtt: 44 }, 1000);
+  assert.equal(r.action, 'random');
+  assert.equal(r.changed, false);
+  st = r.state;
+  let t = 3000;
+  for (; t < 40000; t += 2000) st = R.abrStep(st, { loss: 0.12, rtt: 44 }, t).state;
+  assert.ok(st.bitrate > floor, '开始回升：' + st.bitrate);
+  // 下限时 RTT 涨（真拥塞）：保持，不判随机
+  st = Object.assign(R.createAbrState(5000000), { bitrate: floor, rttBase: 43, rttWin: { min: 43, since: 0 } });
+  r = R.abrStep(st, { loss: 0.12, rtt: 130 }, 1000);
+  assert.equal(r.action, 'hold');
+  assert.ok(!r.state.random);
 });

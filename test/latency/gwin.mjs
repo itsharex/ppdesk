@@ -18,6 +18,8 @@ export function useDevHost() { devHost = true; APPDATA_DIR = DEV_DIR; }
 export function isDevHost() { return devHost; }
 export const LAT_DIR = '$env:USERPROFILE\\pplat';
 const PROBE_TASK = 'pp-lat-probe';
+// 被控端 Windows 交互登录的用户名（计划任务在他的桌面会话里启动程序）；gwin 是 ppadmin，别的机器用 PPDESK_WIN_USER 指定
+const WIN_USER = /^[A-Za-z0-9_.-]{1,64}$/.test(process.env.PPDESK_WIN_USER || '') ? process.env.PPDESK_WIN_USER : 'ppadmin';
 
 function run(host, args, input, timeout = 120000) {
   return new Promise((resolve, reject) => {
@@ -75,7 +77,7 @@ export async function activeSession(host) {
 }
 
 /** 在桌面会话（交互式登录用户）里起探针窗口 */
-export async function startProbe(host, localProbe, { minutes = 20, user = 'ppadmin' } = {}) {
+export async function startProbe(host, localProbe, { minutes = 20, user = WIN_USER } = {}) {
   await upload(host, localProbe, `${LAT_DIR}\\probe.ps1`);
   const script = `
 $dir = "${LAT_DIR}"; $log = Join-Path $dir 'probe.log'; Remove-Item $log -ErrorAction SilentlyContinue
@@ -115,7 +117,7 @@ export function parseProbeLog(text) {
  * 重启被控端安装版 PP远程（在桌面会话里）。args 例如 '--remote-debugging-port=9222 --inspect=9229'（测量被控端内部耗时用），
  * 空字符串 = 正常启动（测完恢复）。返回新进程启动后的日志尾。
  */
-export async function restartHost(host, args = '', { user = 'ppadmin' } = {}) {
+export async function restartHost(host, args = '', { user = WIN_USER } = {}) {
   const script = `
 $exe = Join-Path $env:LOCALAPPDATA 'Programs\\ppdesk\\PP远程.exe'
 $log = "${APPDATA_DIR}\\logs\\ppdesk.log"
@@ -187,7 +189,7 @@ export function stopDevHost(host) {
 }
 
 /** 在桌面会话里（重新）启动开发版被控端；args 例如 '--remote-debugging-port=9222 --inspect=9229' */
-export async function startDevHost(host, args = '', { user = 'ppadmin' } = {}) {
+export async function startDevHost(host, args = '', { user = WIN_USER } = {}) {
   const script = `
 $root = "${DEV_ROOT}"; $ud = "${DEV_DIR}"; $log = "$ud\\logs\\ppdesk.log"
 Get-Process ${DEV_NAME} -ErrorAction SilentlyContinue | Stop-Process -Force

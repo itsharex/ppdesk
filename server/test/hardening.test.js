@@ -133,6 +133,29 @@ test('已建立会话：一端短暂掉线并在宽限期内重新上线，对�
   });
 });
 
+test('已建立会话：服务器还没发现旧连接已死、同一设备就用新连接重新注册，对端不会收到 bye，会话由新连接接上', async () => {
+  await withServer({ offlineGraceMs: 300 }, async (srv, mk) => {
+    const ctrl = await mk();
+    const host = await mk();
+    ctrl.send({ type: 'connect', targetId: host.id, connId: 'k1' });
+    await host.next('incoming');
+    ctrl.send({ type: 'connect', targetId: host.id, connId: 'k2' });
+    await host.next('incoming');
+    host.send({ type: 'session-active', connId: 'k1' });
+    await sleep(50);
+    // 旧连接没断（服务器不知道它已死），新连接直接注册同一 ID
+    const host2 = await mk({ deviceId: host.id, deviceKey: host.key });
+    // 未建立的 k2 立即结束
+    const bye = await ctrl.next('bye');
+    assert.equal(bye.connId, 'k2');
+    await sleep(500);
+    await ctrl.none('bye');
+    ctrl.send({ type: 'signal', connId: 'k1', data: { kind: 'x' } });
+    const sig = await host2.next('signal');
+    assert.equal(sig.connId, 'k1');
+  });
+});
+
 test('已建立会话：掉线超过宽限期，对端收到 bye peer-offline；未建立的会话立即收到', async () => {
   await withServer({ offlineGraceMs: 300 }, async (srv, mk) => {
     const ctrl = await mk();

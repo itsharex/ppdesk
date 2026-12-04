@@ -269,7 +269,11 @@ function createSignalServer(opts = {}) {
       // 同一 ID 新连接上线：踢掉旧连接
       log.info(`[register] ${deviceId} 在新连接上线，踢掉旧连接`);
       send(old, { type: 'kicked' });
-      detach(old, false);
+      // 已建立的会话（点对点，不依赖信令）按掉线宽限处理、随即被新连接接上（resumeSessionsOf），不给对端发 bye：
+      // 断网 10 秒左右时，服务器常常还没发现旧连接已死，设备就用新连接重新注册了；以前这里直接结束会话，
+      // 点对点其实已经恢复的会话被对端当成「对方下线」结束（S5 断网测试 5 次中 1 次）。
+      // 真是另一个进程顶替了这个 ID 时，旧会话的对端会因点对点断开自己结束，并发 bye 清掉记录。
+      detach(old, true);
       old.kicked = true;
       try { old.ws.close(4001, 'kicked'); } catch { old.ws.terminate(); }
     }

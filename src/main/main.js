@@ -38,9 +38,19 @@ app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 // - 接收端：WebRTC 抖动缓冲在接连有帧靠重传补齐后，会把约一个 RTT（最多 200ms）加进缓冲，60 秒没重传才撤掉，
 //   实测鼠标到画面的延迟因此多出一个 RTT。nack_limit 设得够大（计数最多到 3），这一项就不再生效。
 // - 发送端：RTP 带 playout-delay 扩展 min=0,max=0，接收端走低延迟渲染（帧解码完立即显示，不按时间戳排期）。
+// - 发送端带宽估计不按丢包率压码率（LossBasedBweV2 关，旧的按丢包规则高阈值提到 30%）：跨境 / 无线链路常有与速率无关的
+//   随机丢包，win188↔gwin 原始 UDP 0.5–8 Mbps 各档都丢约 12%，默认设置把可用带宽估到 0.9–1.7 Mbps，快速滚动 4fps；
+//   改后估到 5 Mbps、快速滚动 30fps（丢的包由 NACK 重传补）。真拥塞仍由按延迟的估计和被控端自适应码率（rtc-common ABR，
+//   会区分随机丢包和拥塞）处理。
+// - FlexFEC（两端都开：发送端 FlexFEC-03 Enabled，接收端 Advertised 才会在 SDP 里协商）：AV1 下 RED/ULPFEC 不起作用，
+//   丢包只能等 NACK 重传（多一个 RTT），win188↔gwin 快速滚动每 20s 累计卡顿 2.6s（中位）。开 FlexFEC 后 0.6s、拖窗口 3.6→1.9s，
+//   帧率中位不变；FEC 码率由 WebRTC 按丢包率自动定，不丢包时几乎为 0。对方旧版本不协商 FlexFEC 时照旧只用 NACK。
 // 命令行已经带了 --force-fieldtrials 时（测试对比用）不覆盖。
+const FIELD_TRIALS = 'WebRTC-JitterEstimatorConfig/nack_limit:1000/WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/' +
+  'WebRTC-Bwe-LossBasedBweV2/Enabled:false/WebRTC-BweLossExperiment/Enabled-0.02,0.30,0/' +
+  'WebRTC-FlexFEC-03/Enabled/WebRTC-FlexFEC-03-Advertised/Enabled/';
 if (!app.commandLine.hasSwitch('force-fieldtrials')) {
-  app.commandLine.appendSwitch('force-fieldtrials', 'WebRTC-JitterEstimatorConfig/nack_limit:1000/WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/');
+  app.commandLine.appendSwitch('force-fieldtrials', FIELD_TRIALS);
 }
 // 必须与 package.json 的 build.appId 一致，否则任务栏固定图标与运行中的窗口会分成两个、系统通知也不显示
 if (process.platform === 'win32') app.setAppUserModelId('dev.prompt2app.ppdesk');

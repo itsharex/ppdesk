@@ -944,11 +944,14 @@
    * 本地不是 relay 但对端是 relay 时也是经 TURN 中转（对端那一段的协议本端看不到）。
    * 返回 {relay, label, localType, remoteType, protocol, via:'local'|'remote'|null}，无候选信息返回 null。
    */
-  function classifyPath(local, remote) {
+  function classifyPath(local, remote, relayAddrs) {
     if (!local && !remote) return null;
     var lt = (local && local.candidateType) || null;
     var rt = (remote && remote.candidateType) || null;
-    var via = lt === 'relay' ? 'local' : rt === 'relay' ? 'remote' : null;
+    // 对方的 prflx 地址正好是 TURN 服务器的地址：对方是经中转发过来的（它的 relay 候选还没到），也算中转（对方）
+    var ra = remote && (remote.address || remote.ip);
+    var remoteViaTurn = rt === 'prflx' && !!relayAddrs && !!ra && relayAddrs[String(ra).toLowerCase()] === 1;
+    var via = lt === 'relay' ? 'local' : (rt === 'relay' || remoteViaTurn) ? 'remote' : null;
     var protocol = null;
     if (via === 'local') {
       protocol = String(local.relayProtocol || local.protocol || '').toLowerCase() || null;
@@ -1069,6 +1072,69 @@
     return c.kind === 'lan' || c.kind === 'ipv6-lan' || c.kind === 'linklocal';
   }
 
+  /** 候选对两端的传输协议对得上（有一端是 relay 时不判：到 TURN 的协议和到对端的不同；不知道的不判） */
+  function pairConsistent(pair, localById, remoteById) {
+    var lc = localById[pair.localCandidateId];
+    var rc = remoteById[pair.remoteCandidateId];
+    if (!lc || !rc) return false;
+    if (lc.candidateType === 'relay' || rc.candidateType === 'relay') return true;
+    var lp = String(lc.protocol || '').toLowerCase();
+    var rp = String(rc.protocol || '').toLowerCase();
+    return !lp || !rp || lp === rp;
+  }
+
+  /** 候选对最近有没有在收发：用于在多个「已提名」的候选对里挑真正在用的那个 */
+  function pairActivity(p) {
+    var t = Math.max(Number(p.lastPacketReceivedTimestamp) || 0, Number(p.lastPacketSentTimestamp) || 0);
+    var b = (Number(p.bytesReceived) || 0) + (Number(p.bytesSent) || 0);
+    return [t, b];
+  }
+
+  /**
+   * 找当前真正在用的候选对：
+   * 1. 有 selectedCandidatePairId 的 transport（可能有多个 transport，不能只看第一个），且该候选对两端都查得到、协议对得上；
+   * 2. 否则（WebKit / 部分 Chromium 不给 selectedCandidatePairId）在 selected → 已提名且成功 → 成功 的候选对里，
+   *    挑最近收发过数据的（以前取「第一个已提名且成功的」，有多个时会挑到早已不用的中转候选对，误显示「中转（对方）」）。
+   */
+  function pickSelectedPair(pairsById, transports, localById, remoteById) {
+    for (var i = 0; i < transports.length; i++) {
+      var id = transports[i].selectedCandidatePairId;
+      var p = id ? pairsById[id] : null;
+      if (p && pairConsistent(p, localById, remoteById)) return p;
+    }
+    var all = Object.keys(pairsById).map(function (k) { return pairsById[k]; })
+      .filter(function (p) { return pairConsistent(p, localById, remoteById); });
+    var tiers = [
+      function (p) { return p.selected === true; },
+      function (p) { return p.nominated && p.state === 'succeeded'; },
+      function (p) { return p.state === 'succeeded'; }
+    ];
+    for (var t = 0; t < tiers.length; t++) {
+      var best = null;
+      var bestAct = null;
+      all.forEach(function (p) {
+        if (!tiers[t](p)) return;
+        var a = pairActivity(p);
+        if (!best || a[0] > bestAct[0] || (a[0] === bestAct[0] && a[1] > bestAct[1])) { best = p; bestAct = a; }
+      });
+      if (best) return best;
+    }
+    return null;
+  }
+
+  /** TURN 服务器的地址：任一端 relay 候选的 IP（对方经中转发来的连通性检查先到时，对方地址会记成这个 IP 的 prflx） */
+  function relayServerAddrs(localById, remoteById) {
+    var m = {};
+    [localById, remoteById].forEach(function (byId) {
+      Object.keys(byId).forEach(function (k) {
+        var c = byId[k];
+        var a = c && (c.address || c.ip);
+        if (c && c.candidateType === 'relay' && a) m[String(a).toLowerCase()] = 1;
+      });
+    });
+    return m;
+  }
+
   /**
    * 从 getStats 报告里整理 ICE 状态：选中的候选对、双方候选的类型统计、候选对状态统计，
    * 以及「双方明明在同一局域网却走了中转」的判断。
@@ -1076,26 +1142,18 @@
    */
   function summarizeIce(report) {
     var pairsById = {};
-    var transport = null;
-    var cands = {};
+    var transports = [];
+    var localById = {};
+    var remoteById = {};
     var locals = [];
     var remotes = [];
     report.forEach(function (s) {
       if (s.type === 'candidate-pair') pairsById[s.id] = s;
-      else if (s.type === 'transport') transport = transport || s;
-      else if (s.type === 'local-candidate' || s.type === 'remote-candidate') {
-        cands[s.id] = s;
-        (s.type === 'local-candidate' ? locals : remotes).push(candInfo(s));
-      }
+      else if (s.type === 'transport') transports.push(s);
+      else if (s.type === 'local-candidate') { localById[s.id] = s; locals.push(candInfo(s)); }
+      else if (s.type === 'remote-candidate') { remoteById[s.id] = s; remotes.push(candInfo(s)); }
     });
-    var pair = null;
-    if (transport && transport.selectedCandidatePairId) pair = pairsById[transport.selectedCandidatePairId] || null;
-    if (!pair) {
-      Object.keys(pairsById).forEach(function (k) {
-        var p = pairsById[k];
-        if (!pair && (p.selected || (p.nominated && p.state === 'succeeded'))) pair = p;
-      });
-    }
+    var pair = pickSelectedPair(pairsById, transports, localById, remoteById);
     var pairs = {};
     Object.keys(pairsById).forEach(function (k) {
       var st = pairsById[k].state || '?';
@@ -1103,9 +1161,9 @@
     });
     var out = { pair: pair, path: null, selected: null, local: locals, remote: remotes, pairs: pairs, lan: null, lanHint: null };
     if (pair) {
-      var lc = cands[pair.localCandidateId];
-      var rc = cands[pair.remoteCandidateId];
-      out.path = classifyPath(lc, rc);
+      var lc = localById[pair.localCandidateId];
+      var rc = remoteById[pair.remoteCandidateId];
+      out.path = classifyPath(lc, rc, relayServerAddrs(localById, remoteById));
       out.selected = {
         local: candInfo(lc),
         remote: candInfo(rc),
@@ -1220,7 +1278,18 @@
     RECOVER_AFTER: 10000,    // 好网络持续 10s 才开始回升
     UP_STEP: 0.1,            // 每次回升档位上限的 10%
     MIN_BITRATE: 300000,     // 下限 300 Kbps（且不低于档位上限的 10%）
-    MIN_PACKETS: 20          // 采样周期内发出的包太少时不判断
+    MIN_PACKETS: 20,         // 采样周期内发出的包太少时不判断
+    // 随机丢包（跨境 / 无线链路：丢包率和发送速率无关）：降了码率丢包却没少、RTT 也没涨，说明不是我们发多了，
+    // 退回降之前的码率，之后只在 RTT 涨（排队）或丢包超过 RANDOM_MAX 时才降。
+    // win188↔gwin 实测：原始 UDP 0.5–8 Mbps 各档都丢约 12%，旧规则把码率压到 500 Kbps，快速滚动 4fps。
+    RANDOM_MAX: 0.25,        // 丢包超过它一律当拥塞
+    RANDOM_KEEP: 0.7,        // 降码率后丢包仍 ≥ 降之前的这么多倍：丢包与速率无关
+    RANDOM_KEEP_HIGH: 0.5,   // 或仍 > LOSS_HIGH 且 ≥ 降之前的一半（随机丢包每 2 秒的采样在 3%–17% 间跳；拥塞时降 30% 丢包一般大幅减少）
+    QUEUE_MS: 30,            // RTT 比最小值高出 max(它, 最小值 × QUEUE_RATIO)：在排队（拥塞）
+    QUEUE_RATIO: 0.3,
+    // RTT 基准取「上一个 60s 窗口里的最小值」（且随时被更小的值刷新）：线路改道后 RTT 长期抬高（S4 长稳实测 43→89ms 持续 5 分钟），
+    // 若一直拿整场最小值比，会一直当成在排队、每次丢包都降，降到下限后再也回不来
+    RTT_WINDOW: 60000
   };
 
   /**
@@ -1248,30 +1317,100 @@
   }
 
   /**
+   * 工具栏显示的 ctrl 往返时延：取最近 3 次 ping/pong 的中位数。ctrl 通道是可靠有序的 SCTP，
+   * 随机丢包时偶尔一次 ping 要等重传（约 0.5s），只看最新一次会让数字在 50ms 和 500ms 之间乱跳；
+   * 连续两次都高（真的变慢了）中位数才会跟着涨。hist 原地更新。
+   */
+  function rttDisplay(hist, ms) {
+    if (typeof ms === 'number' && isFinite(ms)) {
+      hist.push(Math.max(0, Math.round(ms)));
+      while (hist.length > 3) hist.shift();
+    }
+    if (!hist.length) return null;
+    var s = hist.slice().sort(function (a, b) { return a - b; });
+    return s[(s.length - 1) >> 1];
+  }
+
+  /** RTT 是否明显高于基准（在排队 = 拥塞） */
+  function abrQueued(rttBase, rtt) {
+    if (rtt == null || !isFinite(rtt) || rttBase == null) return false;
+    return rtt > rttBase + Math.max(ABR.QUEUE_MS, rttBase * ABR.QUEUE_RATIO);
+  }
+
+  /**
    * 纯函数：根据一次采样更新自适应码率。
-   * state: {ceiling, bitrate, goodSince}；sample: {loss: 0..1|null, rtt?: ms}；now: ms
+   * state: {ceiling, bitrate, goodSince, [rttBase, probe, random]}；sample: {loss: 0..1|null, rtt?: ms}；now: ms
    * 规则：丢包 > 5% 立即降 30%（不低于下限）；丢包 < 1% 持续 10s 后每次采样回升档位上限的 10%，直到上限；
    *       介于两者之间保持不变并重新计时。loss 为 null（样本不足）时不改变。
-   * 返回 {state: 新状态, changed: 码率是否变化, action: 'down'|'up'|'hold'}
+   * 随机丢包（有 RTT 时才判断）：降码率后的下一次采样丢包没少（≥ 降之前 × 0.7，或仍 > 5% 且 ≥ 降之前一半）、RTT 没涨、丢包 ≤ RANDOM_MAX，
+   *       就退回降之前的码率、进入 random 状态：之后丢包高也不降（除非 RTT 涨或丢包 > RANDOM_MAX，这时退出 random），
+   *       没在排队就按「好网络」计时回升。已在下限时直接按随机丢包处理。
+   *       RTT 基准 = min(上一个 RTT_WINDOW 窗口的最小值, 之后见到的更小值)，线路改道 RTT 长期变化时跟着走。
+   * 返回 {state: 新状态, changed: 码率是否变化, action: 'down'|'up'|'hold'|'random'}
    */
   function abrStep(state, sample, now) {
     var next = { ceiling: state.ceiling, bitrate: state.bitrate, goodSince: state.goodSince };
+    if (state.rttBase != null) next.rttBase = state.rttBase;
+    if (state.rttWin) next.rttWin = { min: state.rttWin.min, since: state.rttWin.since };
+    if (state.probe) next.probe = state.probe;
+    if (state.random) next.random = true;
     var loss = sample ? sample.loss : null;
     if (loss == null || !isFinite(loss)) return { state: next, changed: false, action: 'hold' };
+    var rtt = sample && sample.rtt != null && isFinite(sample.rtt) && sample.rtt >= 0 ? sample.rtt : null;
+    if (rtt != null) {
+      next.rttBase = next.rttBase == null ? rtt : Math.min(next.rttBase, rtt);
+      if (!next.rttWin) next.rttWin = { min: rtt, since: now };
+      else {
+        next.rttWin.min = Math.min(next.rttWin.min, rtt);
+        if (now - next.rttWin.since >= ABR.RTT_WINDOW) {
+          next.rttBase = next.rttWin.min;
+          next.rttWin = { min: rtt, since: now };
+        }
+      }
+    }
+    var queued = abrQueued(next.rttBase, rtt);
+    if (queued || loss > ABR.RANDOM_MAX) delete next.random;
+    // 上一步刚降过码率：看丢包有没有跟着少
+    if (next.probe) {
+      var pr = next.probe;
+      delete next.probe;
+      if (rtt != null && !queued && loss <= ABR.RANDOM_MAX && (loss >= pr.loss * ABR.RANDOM_KEEP || (loss > ABR.LOSS_HIGH && loss >= pr.loss * ABR.RANDOM_KEEP_HIGH)) && loss > ABR.LOSS_LOW) {
+        next.random = true;
+        next.goodSince = now;
+        next.bitrate = Math.max(next.bitrate, pr.from);
+        return { state: next, changed: next.bitrate !== state.bitrate, action: 'random' };
+      }
+    }
     if (loss > ABR.LOSS_HIGH) {
+      if (next.random) {
+        // 随机丢包：不降；没在排队就当好网络，继续回升计时
+        return recover(next, now, state);
+      }
+      var from = next.bitrate;
       next.bitrate = Math.max(abrFloor(next.ceiling), Math.round(next.bitrate * ABR.DOWN_FACTOR));
       next.goodSince = null;
+      if (rtt != null && !queued && loss <= ABR.RANDOM_MAX) {
+        if (next.bitrate === from) {
+          // 已在下限、降不了了，丢包仍在而 RTT 没涨：降码率不能减少这种丢包，按随机丢包处理（否则会一直卡在下限）
+          next.random = true;
+          next.goodSince = now;
+          return { state: next, changed: false, action: 'random' };
+        }
+        next.probe = { from: from, loss: loss, at: now };
+      }
       return { state: next, changed: next.bitrate !== state.bitrate, action: next.bitrate !== state.bitrate ? 'down' : 'hold' };
     }
-    if (loss < ABR.LOSS_LOW) {
-      if (next.goodSince == null) next.goodSince = now;
-      if (next.bitrate < next.ceiling && now - next.goodSince >= ABR.RECOVER_AFTER) {
-        next.bitrate = Math.min(next.ceiling, Math.round(next.bitrate + next.ceiling * ABR.UP_STEP));
-        return { state: next, changed: true, action: 'up' };
-      }
-      return { state: next, changed: false, action: 'hold' };
-    }
+    if (loss < ABR.LOSS_LOW || (next.random && !queued)) return recover(next, now, state);
     next.goodSince = null;
+    return { state: next, changed: false, action: 'hold' };
+  }
+
+  function recover(next, now, state) {
+    if (next.goodSince == null) next.goodSince = now;
+    if (next.bitrate < next.ceiling && now - next.goodSince >= ABR.RECOVER_AFTER) {
+      next.bitrate = Math.min(next.ceiling, Math.round(next.bitrate + next.ceiling * ABR.UP_STEP));
+      return { state: next, changed: next.bitrate !== state.bitrate, action: 'up' };
+    }
     return { state: next, changed: false, action: 'hold' };
   }
 
@@ -1320,6 +1459,10 @@
         o.frames = s.framesDecoded || 0;
         o.recvFrames = s.framesReceived || 0;
         o.dropped = s.framesDropped || 0;
+        o.pli = s.pliCount || 0;
+        o.nack = s.nackCount || 0;
+        o.fir = s.firCount || 0;
+        o.keyFrames = s.keyFramesDecoded || 0;
         o.bytes = s.bytesReceived || 0;
         o.width = s.frameWidth || 0;
         o.height = s.frameHeight || 0;
@@ -1334,7 +1477,8 @@
       } else if (s.type === 'codec') {
         codecs[s.id] = s;
       } else if (s.type === 'transport') {
-        transport = transport || s;
+        // 有多个 transport 时取有选中候选对的那个
+        if (!transport || (!transport.selectedCandidatePairId && s.selectedCandidatePairId)) transport = s;
       } else if (s.type === 'candidate-pair') {
         pairs[s.id] = s;
       }
@@ -1446,6 +1590,11 @@
       var lost = (cur.lost || 0) - (p.lost || 0);
       if (lost > 0) parts.push('丢包 ' + lost);
       if (cur.jitter != null) parts.push('抖动 ' + cur.jitter + 'ms');
+      // 本端解码不了时会不停向对方要关键帧（PLI/FIR），对方画面卡住时先看这里
+      var ikf = (cur.keyFrames || 0) - (p.keyFrames || 0);
+      var ipli = (cur.pli || 0) - (p.pli || 0) + (cur.fir || 0) - (p.fir || 0);
+      var inack = (cur.nack || 0) - (p.nack || 0);
+      if (ikf > 0 || ipli > 0 || inack > 0) parts.push('关键帧 +' + ikf + ' PLI +' + ipli + ' NACK +' + inack);
     }
     if (extra && typeof extra.cursor === 'number' && dt) parts.push('光标 ' + (extra.cursor / dt).toFixed(1) + '次/s');
     if (cur.codec) parts.push(codecName(cur.codec));
@@ -1531,6 +1680,13 @@
   }
 
   /** 当前渲染进程所在系统（被控端 host 窗口没有 platform 字段时用） */
+  /** 控制端是不是手机（手机 App 的 ED.platform 为 android / ios） */
+  function isMobilePlatform(p) {
+    return p === 'android' || p === 'ios';
+  }
+  // vdiag（控制端视频统计行，发给被控端记日志）的最大长度
+  var VDIAG_MAX = 400;
+
   function detectPlatform() {
     var s = '';
     try {
@@ -1680,11 +1836,14 @@
     computeLossRate: computeLossRate,
     createAbrState: createAbrState,
     abrStep: abrStep,
+    rttDisplay: rttDisplay,
     formatBitrate: formatBitrate,
     formatBytes: formatBytes,
     formatDuration: formatDuration,
     platformLabel: platformLabel,
     detectPlatform: detectPlatform,
+    isMobilePlatform: isMobilePlatform,
+    VDIAG_MAX: VDIAG_MAX,
     escapeHtml: escapeHtml,
     byteLength: byteLength
   });
