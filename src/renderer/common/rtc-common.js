@@ -944,11 +944,14 @@
    * 本地不是 relay 但对端是 relay 时也是经 TURN 中转（对端那一段的协议本端看不到）。
    * 返回 {relay, label, localType, remoteType, protocol, via:'local'|'remote'|null}，无候选信息返回 null。
    */
-  function classifyPath(local, remote) {
+  function classifyPath(local, remote, relayAddrs) {
     if (!local && !remote) return null;
     var lt = (local && local.candidateType) || null;
     var rt = (remote && remote.candidateType) || null;
-    var via = lt === 'relay' ? 'local' : rt === 'relay' ? 'remote' : null;
+    // 对方的 prflx 地址正好是 TURN 服务器的地址：对方是经中转发过来的（它的 relay 候选还没到），也算中转（对方）
+    var ra = remote && (remote.address || remote.ip);
+    var remoteViaTurn = rt === 'prflx' && !!relayAddrs && !!ra && relayAddrs[String(ra).toLowerCase()] === 1;
+    var via = lt === 'relay' ? 'local' : (rt === 'relay' || remoteViaTurn) ? 'remote' : null;
     var protocol = null;
     if (via === 'local') {
       protocol = String(local.relayProtocol || local.protocol || '').toLowerCase() || null;
@@ -1069,6 +1072,69 @@
     return c.kind === 'lan' || c.kind === 'ipv6-lan' || c.kind === 'linklocal';
   }
 
+  /** 候选对两端的传输协议对得上（有一端是 relay 时不判：到 TURN 的协议和到对端的不同；不知道的不判） */
+  function pairConsistent(pair, localById, remoteById) {
+    var lc = localById[pair.localCandidateId];
+    var rc = remoteById[pair.remoteCandidateId];
+    if (!lc || !rc) return false;
+    if (lc.candidateType === 'relay' || rc.candidateType === 'relay') return true;
+    var lp = String(lc.protocol || '').toLowerCase();
+    var rp = String(rc.protocol || '').toLowerCase();
+    return !lp || !rp || lp === rp;
+  }
+
+  /** 候选对最近有没有在收发：用于在多个「已提名」的候选对里挑真正在用的那个 */
+  function pairActivity(p) {
+    var t = Math.max(Number(p.lastPacketReceivedTimestamp) || 0, Number(p.lastPacketSentTimestamp) || 0);
+    var b = (Number(p.bytesReceived) || 0) + (Number(p.bytesSent) || 0);
+    return [t, b];
+  }
+
+  /**
+   * 找当前真正在用的候选对：
+   * 1. 有 selectedCandidatePairId 的 transport（可能有多个 transport，不能只看第一个），且该候选对两端都查得到、协议对得上；
+   * 2. 否则（WebKit / 部分 Chromium 不给 selectedCandidatePairId）在 selected → 已提名且成功 → 成功 的候选对里，
+   *    挑最近收发过数据的（以前取「第一个已提名且成功的」，有多个时会挑到早已不用的中转候选对，误显示「中转（对方）」）。
+   */
+  function pickSelectedPair(pairsById, transports, localById, remoteById) {
+    for (var i = 0; i < transports.length; i++) {
+      var id = transports[i].selectedCandidatePairId;
+      var p = id ? pairsById[id] : null;
+      if (p && pairConsistent(p, localById, remoteById)) return p;
+    }
+    var all = Object.keys(pairsById).map(function (k) { return pairsById[k]; })
+      .filter(function (p) { return pairConsistent(p, localById, remoteById); });
+    var tiers = [
+      function (p) { return p.selected === true; },
+      function (p) { return p.nominated && p.state === 'succeeded'; },
+      function (p) { return p.state === 'succeeded'; }
+    ];
+    for (var t = 0; t < tiers.length; t++) {
+      var best = null;
+      var bestAct = null;
+      all.forEach(function (p) {
+        if (!tiers[t](p)) return;
+        var a = pairActivity(p);
+        if (!best || a[0] > bestAct[0] || (a[0] === bestAct[0] && a[1] > bestAct[1])) { best = p; bestAct = a; }
+      });
+      if (best) return best;
+    }
+    return null;
+  }
+
+  /** TURN 服务器的地址：任一端 relay 候选的 IP（对方经中转发来的连通性检查先到时，对方地址会记成这个 IP 的 prflx） */
+  function relayServerAddrs(localById, remoteById) {
+    var m = {};
+    [localById, remoteById].forEach(function (byId) {
+      Object.keys(byId).forEach(function (k) {
+        var c = byId[k];
+        var a = c && (c.address || c.ip);
+        if (c && c.candidateType === 'relay' && a) m[String(a).toLowerCase()] = 1;
+      });
+    });
+    return m;
+  }
+
   /**
    * 从 getStats 报告里整理 ICE 状态：选中的候选对、双方候选的类型统计、候选对状态统计，
    * 以及「双方明明在同一局域网却走了中转」的判断。
@@ -1076,26 +1142,18 @@
    */
   function summarizeIce(report) {
     var pairsById = {};
-    var transport = null;
-    var cands = {};
+    var transports = [];
+    var localById = {};
+    var remoteById = {};
     var locals = [];
     var remotes = [];
     report.forEach(function (s) {
       if (s.type === 'candidate-pair') pairsById[s.id] = s;
-      else if (s.type === 'transport') transport = transport || s;
-      else if (s.type === 'local-candidate' || s.type === 'remote-candidate') {
-        cands[s.id] = s;
-        (s.type === 'local-candidate' ? locals : remotes).push(candInfo(s));
-      }
+      else if (s.type === 'transport') transports.push(s);
+      else if (s.type === 'local-candidate') { localById[s.id] = s; locals.push(candInfo(s)); }
+      else if (s.type === 'remote-candidate') { remoteById[s.id] = s; remotes.push(candInfo(s)); }
     });
-    var pair = null;
-    if (transport && transport.selectedCandidatePairId) pair = pairsById[transport.selectedCandidatePairId] || null;
-    if (!pair) {
-      Object.keys(pairsById).forEach(function (k) {
-        var p = pairsById[k];
-        if (!pair && (p.selected || (p.nominated && p.state === 'succeeded'))) pair = p;
-      });
-    }
+    var pair = pickSelectedPair(pairsById, transports, localById, remoteById);
     var pairs = {};
     Object.keys(pairsById).forEach(function (k) {
       var st = pairsById[k].state || '?';
@@ -1103,9 +1161,9 @@
     });
     var out = { pair: pair, path: null, selected: null, local: locals, remote: remotes, pairs: pairs, lan: null, lanHint: null };
     if (pair) {
-      var lc = cands[pair.localCandidateId];
-      var rc = cands[pair.remoteCandidateId];
-      out.path = classifyPath(lc, rc);
+      var lc = localById[pair.localCandidateId];
+      var rc = remoteById[pair.remoteCandidateId];
+      out.path = classifyPath(lc, rc, relayServerAddrs(localById, remoteById));
       out.selected = {
         local: candInfo(lc),
         remote: candInfo(rc),
@@ -1334,7 +1392,8 @@
       } else if (s.type === 'codec') {
         codecs[s.id] = s;
       } else if (s.type === 'transport') {
-        transport = transport || s;
+        // 有多个 transport 时取有选中候选对的那个
+        if (!transport || (!transport.selectedCandidatePairId && s.selectedCandidatePairId)) transport = s;
       } else if (s.type === 'candidate-pair') {
         pairs[s.id] = s;
       }

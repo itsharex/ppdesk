@@ -291,3 +291,88 @@ test('ICE 摘要：同一局域网、对方地址记成 prflx（连通性检查�
   ]));
   assert.equal(prflxWan.lanHint, '绕公网，未走局域网');
 });
+
+test('ICE 摘要：没有 selectedCandidatePairId 时挑最近在收发的已提名候选对，不取第一个（误显示「中转（对方）」）', () => {
+  // WebKit（Rust 版控制端）不给 transport.selectedCandidatePairId；早先提名过的中转候选对排在前面但早已不用
+  const sum = R.summarizeIce(fakeReport([
+    { type: 'candidate-pair', id: 'old', localCandidateId: 'l', remoteCandidateId: 'rr', state: 'succeeded', nominated: true,
+      lastPacketReceivedTimestamp: 1000, bytesReceived: 5000 },
+    { type: 'candidate-pair', id: 'cur', localCandidateId: 'l', remoteCandidateId: 'rs', state: 'succeeded', nominated: true,
+      lastPacketReceivedTimestamp: 9000, bytesReceived: 900000 },
+    { type: 'local-candidate', id: 'l', candidateType: 'host', protocol: 'udp', address: '192.168.1.94' },
+    { type: 'remote-candidate', id: 'rr', candidateType: 'relay', protocol: 'udp', address: '34.92.156.98' },
+    { type: 'remote-candidate', id: 'rs', candidateType: 'srflx', protocol: 'udp', address: '35.1.2.3' }
+  ]));
+  assert.equal(sum.path.relay, false);
+  assert.equal(R.pathText(sum.path), '直连');
+  // 有 selected:true 的优先
+  const sel = R.summarizeIce(fakeReport([
+    { type: 'candidate-pair', id: 'a', localCandidateId: 'l', remoteCandidateId: 'rs', state: 'succeeded', nominated: true, lastPacketReceivedTimestamp: 9000 },
+    { type: 'candidate-pair', id: 'b', localCandidateId: 'l', remoteCandidateId: 'rr', state: 'succeeded', selected: true, lastPacketReceivedTimestamp: 1 },
+    { type: 'local-candidate', id: 'l', candidateType: 'host', protocol: 'udp', address: '192.168.1.94' },
+    { type: 'remote-candidate', id: 'rr', candidateType: 'relay', protocol: 'udp', address: '34.92.156.98' },
+    { type: 'remote-candidate', id: 'rs', candidateType: 'srflx', protocol: 'udp', address: '35.1.2.3' }
+  ]));
+  assert.equal(R.pathText(sel.path), '中转（对方）');
+});
+
+test('ICE 摘要：多个 transport 时用有选中候选对的那个；两端协议对不上的候选对不用', () => {
+  const sum = R.summarizeIce(fakeReport([
+    { type: 'transport', id: 't0' },
+    { type: 'transport', id: 't1', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded', currentRoundTripTime: 0.056 },
+    { type: 'local-candidate', id: 'l', candidateType: 'srflx', protocol: 'udp', address: '35.1.2.3' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'srflx', protocol: 'udp', address: '111.197.232.1' }
+  ]));
+  assert.equal(sum.selected.rtt, 56);
+  assert.equal(R.pathText(sum.path), '直连');
+  // 现场日志「本地 prflx/tcp ⇄ 对方 srflx/udp」：不可能的组合，改用协议一致、在收发的候选对
+  const bad = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'x' },
+    { type: 'candidate-pair', id: 'x', localCandidateId: 'lt', remoteCandidateId: 'ru', state: 'succeeded' },
+    { type: 'candidate-pair', id: 'y', localCandidateId: 'lu', remoteCandidateId: 'ru', state: 'succeeded', nominated: true, bytesSent: 100 },
+    { type: 'local-candidate', id: 'lt', candidateType: 'prflx', protocol: 'tcp', address: '198.18.2.5' },
+    { type: 'local-candidate', id: 'lu', candidateType: 'srflx', protocol: 'udp', address: '35.1.2.3' },
+    { type: 'remote-candidate', id: 'ru', candidateType: 'srflx', protocol: 'udp', address: '111.197.232.1' }
+  ]));
+  assert.equal(bad.selected.local.type, 'srflx');
+  assert.equal(bad.selected.local.protocol, 'udp');
+  // 本地和对方候选的 id 相同也不会混（分开查）
+  const same = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'c1', remoteCandidateId: 'c1', state: 'succeeded' },
+    { type: 'local-candidate', id: 'c1', candidateType: 'host', protocol: 'udp', address: '192.168.1.94' },
+    { type: 'remote-candidate', id: 'c1', candidateType: 'relay', protocol: 'udp', address: '34.92.156.98' }
+  ]));
+  assert.equal(same.selected.local.type, 'host');
+  assert.equal(same.selected.remote.type, 'relay');
+  assert.equal(R.pathText(same.path), '中转（对方）');
+});
+
+test('ICE 摘要：对方 prflx 地址是 TURN 服务器地址 → 中转（对方）；普通 prflx 仍是直连；本地 TURN TCP/TLS 显示协议', () => {
+  const viaTurn = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded' },
+    { type: 'local-candidate', id: 'l', candidateType: 'srflx', protocol: 'udp', address: '111.197.232.1' },
+    { type: 'local-candidate', id: 'lr', candidateType: 'relay', protocol: 'udp', relayProtocol: 'tcp', address: '34.92.156.98' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'prflx', protocol: 'udp', address: '34.92.156.98' }
+  ]));
+  assert.equal(R.pathText(viaTurn.path), '中转（对方）');
+  const plain = R.summarizeIce(fakeReport([
+    { type: 'transport', selectedCandidatePairId: 'p' },
+    { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded' },
+    { type: 'local-candidate', id: 'l', candidateType: 'srflx', protocol: 'udp', address: '111.197.232.1' },
+    { type: 'local-candidate', id: 'lr', candidateType: 'relay', protocol: 'udp', relayProtocol: 'udp', address: '34.92.156.98' },
+    { type: 'remote-candidate', id: 'r', candidateType: 'prflx', protocol: 'udp', address: '35.1.2.3' }
+  ]));
+  assert.equal(R.pathText(plain.path), '直连');
+  for (const proto of ['tcp', 'tls']) {
+    const s = R.summarizeIce(fakeReport([
+      { type: 'transport', selectedCandidatePairId: 'p' },
+      { type: 'candidate-pair', id: 'p', localCandidateId: 'l', remoteCandidateId: 'r', state: 'succeeded' },
+      { type: 'local-candidate', id: 'l', candidateType: 'relay', protocol: 'udp', relayProtocol: proto, address: '34.92.156.98' },
+      { type: 'remote-candidate', id: 'r', candidateType: 'srflx', protocol: 'udp', address: '35.1.2.3' }
+    ]));
+    assert.equal(R.pathText(s.path), '中转 ' + proto.toUpperCase());
+  }
+});
