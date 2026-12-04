@@ -109,6 +109,58 @@ test('自适应码率：1%~5% 保持并重新计时；样本不足不改变', ()
   assert.deepEqual(same.state, s);
 });
 
+test('自适应码率：随机丢包（降了码率丢包没少、RTT 不涨）退回原码率，之后不再因丢包降', () => {
+  const ceiling = 5000000;
+  let r = R.abrStep(R.createAbrState(ceiling), { loss: 0.12, rtt: 45 }, 0);
+  assert.equal(r.action, 'down');
+  assert.equal(r.state.bitrate, 3500000);
+  r = R.abrStep(r.state, { loss: 0.11, rtt: 46 }, 2000);
+  assert.equal(r.action, 'random', '丢包没随降码率减少：判为随机丢包');
+  assert.equal(r.state.bitrate, ceiling, '退回降之前的码率');
+  let s = r.state;
+  for (let t = 4000; t < 60000; t += 2000) {
+    r = R.abrStep(s, { loss: 0.13, rtt: 47 }, t);
+    assert.notEqual(r.action, 'down', 't=' + t);
+    s = r.state;
+  }
+  assert.equal(s.bitrate, ceiling);
+  // RTT 明显上涨（排队）：照样降，并退出随机丢包状态
+  r = R.abrStep(s, { loss: 0.12, rtt: 120 }, 62000);
+  assert.equal(r.action, 'down');
+  assert.equal(r.state.random, undefined);
+  // 丢包超过 25%：一律当拥塞
+  r = R.abrStep(s, { loss: 0.4, rtt: 45 }, 62000);
+  assert.equal(r.action, 'down');
+});
+
+test('自适应码率：随机丢包采样有起伏（降后 7%）也判为随机；降后 ≤5% 才算拥塞', () => {
+  let r = R.abrStep(R.createAbrState(5000000), { loss: 0.14, rtt: 50 }, 0);
+  r = R.abrStep(r.state, { loss: 0.07, rtt: 51 }, 2000);
+  assert.equal(r.action, 'random');
+  assert.equal(r.state.bitrate, 5000000);
+});
+
+test('自适应码率：降码率后丢包明显减少（拥塞）继续按原规则降', () => {
+  let r = R.abrStep(R.createAbrState(5000000), { loss: 0.15, rtt: 50 }, 0);
+  assert.equal(r.state.bitrate, 3500000);
+  r = R.abrStep(r.state, { loss: 0.06, rtt: 52 }, 2000);
+  assert.equal(r.action, 'down', '丢包随码率下降：拥塞，继续降');
+  assert.equal(r.state.bitrate, 2450000);
+  assert.equal(r.state.random, undefined);
+  r = R.abrStep(r.state, { loss: 0.005, rtt: 50 }, 4000);
+  assert.equal(r.action, 'hold');
+  assert.equal(r.state.random, undefined);
+});
+
+test('自适应码率：随机丢包状态下码率被别的原因降过，没在排队就按好网络回升', () => {
+  let s = { ceiling: 5000000, bitrate: 2000000, goodSince: null, rttBase: 40, random: true };
+  let r = R.abrStep(s, { loss: 0.1, rtt: 42 }, 0);
+  assert.equal(r.changed, false);
+  r = R.abrStep(r.state, { loss: 0.1, rtt: 42 }, 10000);
+  assert.equal(r.action, 'up');
+  assert.equal(r.state.bitrate, 2500000);
+});
+
 test('TURN 临时凭证过半时续期；静态凭证不续期；默认不带 Google STUN', () => {
   assert.deepEqual(DEFAULT_ICE, []);
   assert.equal(iceRefreshDelay(undefined), null);

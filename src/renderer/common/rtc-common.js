@@ -1278,7 +1278,15 @@
     RECOVER_AFTER: 10000,    // 好网络持续 10s 才开始回升
     UP_STEP: 0.1,            // 每次回升档位上限的 10%
     MIN_BITRATE: 300000,     // 下限 300 Kbps（且不低于档位上限的 10%）
-    MIN_PACKETS: 20          // 采样周期内发出的包太少时不判断
+    MIN_PACKETS: 20,         // 采样周期内发出的包太少时不判断
+    // 随机丢包（跨境 / 无线链路：丢包率和发送速率无关）：降了码率丢包却没少、RTT 也没涨，说明不是我们发多了，
+    // 退回降之前的码率，之后只在 RTT 涨（排队）或丢包超过 RANDOM_MAX 时才降。
+    // win188↔gwin 实测：原始 UDP 0.5–8 Mbps 各档都丢约 12%，旧规则把码率压到 500 Kbps，快速滚动 4fps。
+    RANDOM_MAX: 0.25,        // 丢包超过它一律当拥塞
+    RANDOM_KEEP: 0.7,        // 降码率后丢包仍 ≥ 降之前的这么多倍：丢包与速率无关
+    RANDOM_KEEP_HIGH: 0.5,   // 或仍 > LOSS_HIGH 且 ≥ 降之前的一半（随机丢包每 2 秒的采样在 3%–17% 间跳；拥塞时降 30% 丢包一般大幅减少）
+    QUEUE_MS: 30,            // RTT 比最小值高出 max(它, 最小值 × QUEUE_RATIO)：在排队（拥塞）
+    QUEUE_RATIO: 0.3
   };
 
   /**
@@ -1305,31 +1313,66 @@
     return { ceiling: ceiling, bitrate: ceiling, goodSince: null };
   }
 
+  /** RTT 是否明显高于本次连接见过的最小值（在排队 = 拥塞） */
+  function abrQueued(rttBase, rtt) {
+    if (rtt == null || !isFinite(rtt) || rttBase == null) return false;
+    return rtt > rttBase + Math.max(ABR.QUEUE_MS, rttBase * ABR.QUEUE_RATIO);
+  }
+
   /**
    * 纯函数：根据一次采样更新自适应码率。
-   * state: {ceiling, bitrate, goodSince}；sample: {loss: 0..1|null, rtt?: ms}；now: ms
+   * state: {ceiling, bitrate, goodSince, [rttBase, probe, random]}；sample: {loss: 0..1|null, rtt?: ms}；now: ms
    * 规则：丢包 > 5% 立即降 30%（不低于下限）；丢包 < 1% 持续 10s 后每次采样回升档位上限的 10%，直到上限；
    *       介于两者之间保持不变并重新计时。loss 为 null（样本不足）时不改变。
-   * 返回 {state: 新状态, changed: 码率是否变化, action: 'down'|'up'|'hold'}
+   * 随机丢包（有 RTT 时才判断）：降码率后的下一次采样丢包没少（≥ 降之前 × 0.7，或仍 > 5% 且 ≥ 降之前一半）、RTT 没涨、丢包 ≤ RANDOM_MAX，
+   *       就退回降之前的码率、进入 random 状态：之后丢包高也不降（除非 RTT 涨或丢包 > RANDOM_MAX，这时退出 random），
+   *       没在排队就按「好网络」计时回升。
+   * 返回 {state: 新状态, changed: 码率是否变化, action: 'down'|'up'|'hold'|'random'}
    */
   function abrStep(state, sample, now) {
     var next = { ceiling: state.ceiling, bitrate: state.bitrate, goodSince: state.goodSince };
+    if (state.rttBase != null) next.rttBase = state.rttBase;
+    if (state.probe) next.probe = state.probe;
+    if (state.random) next.random = true;
     var loss = sample ? sample.loss : null;
     if (loss == null || !isFinite(loss)) return { state: next, changed: false, action: 'hold' };
+    var rtt = sample && sample.rtt != null && isFinite(sample.rtt) && sample.rtt >= 0 ? sample.rtt : null;
+    if (rtt != null) next.rttBase = next.rttBase == null ? rtt : Math.min(next.rttBase, rtt);
+    var queued = abrQueued(next.rttBase, rtt);
+    if (queued || loss > ABR.RANDOM_MAX) delete next.random;
+    // 上一步刚降过码率：看丢包有没有跟着少
+    if (next.probe) {
+      var pr = next.probe;
+      delete next.probe;
+      if (rtt != null && !queued && loss <= ABR.RANDOM_MAX && (loss >= pr.loss * ABR.RANDOM_KEEP || (loss > ABR.LOSS_HIGH && loss >= pr.loss * ABR.RANDOM_KEEP_HIGH)) && loss > ABR.LOSS_LOW) {
+        next.random = true;
+        next.goodSince = now;
+        next.bitrate = Math.max(next.bitrate, pr.from);
+        return { state: next, changed: next.bitrate !== state.bitrate, action: 'random' };
+      }
+    }
     if (loss > ABR.LOSS_HIGH) {
+      if (next.random) {
+        // 随机丢包：不降；没在排队就当好网络，继续回升计时
+        return recover(next, now, state);
+      }
+      var from = next.bitrate;
       next.bitrate = Math.max(abrFloor(next.ceiling), Math.round(next.bitrate * ABR.DOWN_FACTOR));
       next.goodSince = null;
+      if (rtt != null && !queued && loss <= ABR.RANDOM_MAX && next.bitrate !== from) next.probe = { from: from, loss: loss, at: now };
       return { state: next, changed: next.bitrate !== state.bitrate, action: next.bitrate !== state.bitrate ? 'down' : 'hold' };
     }
-    if (loss < ABR.LOSS_LOW) {
-      if (next.goodSince == null) next.goodSince = now;
-      if (next.bitrate < next.ceiling && now - next.goodSince >= ABR.RECOVER_AFTER) {
-        next.bitrate = Math.min(next.ceiling, Math.round(next.bitrate + next.ceiling * ABR.UP_STEP));
-        return { state: next, changed: true, action: 'up' };
-      }
-      return { state: next, changed: false, action: 'hold' };
-    }
+    if (loss < ABR.LOSS_LOW || (next.random && !queued)) return recover(next, now, state);
     next.goodSince = null;
+    return { state: next, changed: false, action: 'hold' };
+  }
+
+  function recover(next, now, state) {
+    if (next.goodSince == null) next.goodSince = now;
+    if (next.bitrate < next.ceiling && now - next.goodSince >= ABR.RECOVER_AFTER) {
+      next.bitrate = Math.min(next.ceiling, Math.round(next.bitrate + next.ceiling * ABR.UP_STEP));
+      return { state: next, changed: next.bitrate !== state.bitrate, action: 'up' };
+    }
     return { state: next, changed: false, action: 'hold' };
   }
 
