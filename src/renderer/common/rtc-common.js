@@ -1286,7 +1286,10 @@
     RANDOM_KEEP: 0.7,        // 降码率后丢包仍 ≥ 降之前的这么多倍：丢包与速率无关
     RANDOM_KEEP_HIGH: 0.5,   // 或仍 > LOSS_HIGH 且 ≥ 降之前的一半（随机丢包每 2 秒的采样在 3%–17% 间跳；拥塞时降 30% 丢包一般大幅减少）
     QUEUE_MS: 30,            // RTT 比最小值高出 max(它, 最小值 × QUEUE_RATIO)：在排队（拥塞）
-    QUEUE_RATIO: 0.3
+    QUEUE_RATIO: 0.3,
+    // RTT 基准取「上一个 60s 窗口里的最小值」（且随时被更小的值刷新）：线路改道后 RTT 长期抬高（S4 长稳实测 43→89ms 持续 5 分钟），
+    // 若一直拿整场最小值比，会一直当成在排队、每次丢包都降，降到下限后再也回不来
+    RTT_WINDOW: 60000
   };
 
   /**
@@ -1313,7 +1316,6 @@
     return { ceiling: ceiling, bitrate: ceiling, goodSince: null };
   }
 
-  /** RTT 是否明显高于本次连接见过的最小值（在排队 = 拥塞） */
   /**
    * 工具栏显示的 ctrl 往返时延：取最近 3 次 ping/pong 的中位数。ctrl 通道是可靠有序的 SCTP，
    * 随机丢包时偶尔一次 ping 要等重传（约 0.5s），只看最新一次会让数字在 50ms 和 500ms 之间乱跳；
@@ -1329,6 +1331,7 @@
     return s[(s.length - 1) >> 1];
   }
 
+  /** RTT 是否明显高于基准（在排队 = 拥塞） */
   function abrQueued(rttBase, rtt) {
     if (rtt == null || !isFinite(rtt) || rttBase == null) return false;
     return rtt > rttBase + Math.max(ABR.QUEUE_MS, rttBase * ABR.QUEUE_RATIO);
@@ -1341,18 +1344,30 @@
    *       介于两者之间保持不变并重新计时。loss 为 null（样本不足）时不改变。
    * 随机丢包（有 RTT 时才判断）：降码率后的下一次采样丢包没少（≥ 降之前 × 0.7，或仍 > 5% 且 ≥ 降之前一半）、RTT 没涨、丢包 ≤ RANDOM_MAX，
    *       就退回降之前的码率、进入 random 状态：之后丢包高也不降（除非 RTT 涨或丢包 > RANDOM_MAX，这时退出 random），
-   *       没在排队就按「好网络」计时回升。
+   *       没在排队就按「好网络」计时回升。已在下限时直接按随机丢包处理。
+   *       RTT 基准 = min(上一个 RTT_WINDOW 窗口的最小值, 之后见到的更小值)，线路改道 RTT 长期变化时跟着走。
    * 返回 {state: 新状态, changed: 码率是否变化, action: 'down'|'up'|'hold'|'random'}
    */
   function abrStep(state, sample, now) {
     var next = { ceiling: state.ceiling, bitrate: state.bitrate, goodSince: state.goodSince };
     if (state.rttBase != null) next.rttBase = state.rttBase;
+    if (state.rttWin) next.rttWin = { min: state.rttWin.min, since: state.rttWin.since };
     if (state.probe) next.probe = state.probe;
     if (state.random) next.random = true;
     var loss = sample ? sample.loss : null;
     if (loss == null || !isFinite(loss)) return { state: next, changed: false, action: 'hold' };
     var rtt = sample && sample.rtt != null && isFinite(sample.rtt) && sample.rtt >= 0 ? sample.rtt : null;
-    if (rtt != null) next.rttBase = next.rttBase == null ? rtt : Math.min(next.rttBase, rtt);
+    if (rtt != null) {
+      next.rttBase = next.rttBase == null ? rtt : Math.min(next.rttBase, rtt);
+      if (!next.rttWin) next.rttWin = { min: rtt, since: now };
+      else {
+        next.rttWin.min = Math.min(next.rttWin.min, rtt);
+        if (now - next.rttWin.since >= ABR.RTT_WINDOW) {
+          next.rttBase = next.rttWin.min;
+          next.rttWin = { min: rtt, since: now };
+        }
+      }
+    }
     var queued = abrQueued(next.rttBase, rtt);
     if (queued || loss > ABR.RANDOM_MAX) delete next.random;
     // 上一步刚降过码率：看丢包有没有跟着少
@@ -1374,7 +1389,15 @@
       var from = next.bitrate;
       next.bitrate = Math.max(abrFloor(next.ceiling), Math.round(next.bitrate * ABR.DOWN_FACTOR));
       next.goodSince = null;
-      if (rtt != null && !queued && loss <= ABR.RANDOM_MAX && next.bitrate !== from) next.probe = { from: from, loss: loss, at: now };
+      if (rtt != null && !queued && loss <= ABR.RANDOM_MAX) {
+        if (next.bitrate === from) {
+          // 已在下限、降不了了，丢包仍在而 RTT 没涨：降码率不能减少这种丢包，按随机丢包处理（否则会一直卡在下限）
+          next.random = true;
+          next.goodSince = now;
+          return { state: next, changed: false, action: 'random' };
+        }
+        next.probe = { from: from, loss: loss, at: now };
+      }
       return { state: next, changed: next.bitrate !== state.bitrate, action: next.bitrate !== state.bitrate ? 'down' : 'hold' };
     }
     if (loss < ABR.LOSS_LOW || (next.random && !queued)) return recover(next, now, state);

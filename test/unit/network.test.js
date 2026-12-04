@@ -440,3 +440,34 @@ test('工具栏 RTT：最近 3 次取中位数，偶发一次重传不跳到 500
   assert.equal(R.rttDisplay(h, 310), 300);
   assert.equal(h.length, 3);
 });
+
+test('ABR：RTT 长期抬高（线路改道）后基准跟着走，丢包不再一直当拥塞', () => {
+  let st = R.createAbrState(5000000);
+  let t = 0;
+  for (; t < 30000; t += 2000) st = R.abrStep(st, { loss: 0, rtt: 43 }, t).state;
+  // RTT 抬到 89 并保持：起初当排队，会降
+  let r = R.abrStep(st, { loss: 0.06, rtt: 89 }, t); t += 2000;
+  assert.equal(r.action, 'down');
+  st = r.state;
+  for (; t < 200000; t += 2000) st = R.abrStep(st, { loss: 0.12, rtt: 89 }, t).state;
+  assert.equal(st.rttBase, 89, '两个窗口后基准变成 89');
+  assert.ok(st.random, '之后的丢包判为随机');
+  assert.equal(st.bitrate, 5000000, '码率回到上限');
+});
+
+test('ABR：已在下限、丢包高、RTT 没涨 → 判为随机丢包并回升，不会一直卡在下限', () => {
+  const floor = 500000;
+  let st = Object.assign(R.createAbrState(5000000), { bitrate: floor, rttBase: 43, rttWin: { min: 43, since: 0 } });
+  let r = R.abrStep(st, { loss: 0.12, rtt: 44 }, 1000);
+  assert.equal(r.action, 'random');
+  assert.equal(r.changed, false);
+  st = r.state;
+  let t = 3000;
+  for (; t < 40000; t += 2000) st = R.abrStep(st, { loss: 0.12, rtt: 44 }, t).state;
+  assert.ok(st.bitrate > floor, '开始回升：' + st.bitrate);
+  // 下限时 RTT 涨（真拥塞）：保持，不判随机
+  st = Object.assign(R.createAbrState(5000000), { bitrate: floor, rttBase: 43, rttWin: { min: 43, since: 0 } });
+  r = R.abrStep(st, { loss: 0.12, rtt: 130 }, 1000);
+  assert.equal(r.action, 'hold');
+  assert.ok(!r.state.random);
+});
